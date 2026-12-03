@@ -190,6 +190,38 @@ describe('databaseOwner', () => {
       .toBe('different');
   });
 
+  it('is same for an identical UNC path on both sides, without touching the disk', async () => {
+    const fileId = vi.fn();
+    const unc = '\\\\nas\\share\\agenfk\\data.sqlite';
+    expect(await databaseOwner(unc, unc, 'win32', fileId)).toBe('same');
+    expect(fileId).not.toHaveBeenCalled();
+  });
+
+  it('is same for an identical \\\\?\\ path on both sides', async () => {
+    const fileId = vi.fn();
+    const verbatim = '\\\\?\\C:\\Users\\u\\data.sqlite';
+    expect(await databaseOwner(verbatim, verbatim, 'win32', fileId)).toBe('same');
+    expect(fileId).not.toHaveBeenCalled();
+  });
+
+  it('stats \\\\localhost\\c$ against the drive-letter form of the same file', async () => {
+    const share = '\\\\localhost\\c$\\Users\\u\\data.sqlite';
+    const drive = 'C:\\Users\\u\\data.sqlite';
+    const owner = await databaseOwner(share, drive, 'win32',
+      ids({ [share]: { id: '9:4' }, [drive]: { id: '9:4' } }));
+    expect(owner).toBe('same');
+  });
+
+  it('never stats a path whose host is not this machine', async () => {
+    const fileId = vi.fn();
+    expect(await databaseOwner('\\\\attacker\\share\\data.sqlite', 'C:\\Users\\u\\data.sqlite', 'win32', fileId))
+      .toBe('unknown');
+    expect(await databaseOwner('\\\\?\\UNC\\attacker\\share\\d.sqlite', 'C:\\Users\\u\\data.sqlite', 'win32', fileId))
+      .toBe('unknown');
+    expect(await databaseOwner('\\\\.\\pipe\\x', 'C:\\Users\\u\\data.sqlite', 'win32', fileId)).toBe('unknown');
+    expect(fileId).not.toHaveBeenCalled();
+  });
+
   it('ignores case on Windows', async () => {
     expect(await databaseOwner('C:\\Users\\U\\data.sqlite', 'c:\\users\\u\\data.sqlite', 'win32', ids({})))
       .toBe('same');

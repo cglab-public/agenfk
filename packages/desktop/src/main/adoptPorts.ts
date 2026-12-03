@@ -10,6 +10,7 @@
  * its database too, unless AGENFK_DB_PATH (or another home) says otherwise.
  */
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 /** How many ports from the start are checked: a few stale listeners' worth. */
@@ -115,6 +116,34 @@ export type DbFileId = (p: string) => Promise<DbFileAnswer>;
 
 export type DatabaseOwner = 'same' | 'different' | 'unknown';
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * How a server-reported path looks from Windows. stat on `\\host\share` opens
+ * an SMB session to that host, and the path comes from whatever answers on
+ * loopback, so only a UNC path naming this machine may be statted.
+ */
+function classifyWindowsPath(p: string): 'local' | 'foreign' | 'remote' | 'device' | 'relative' {
+  if (/^[a-zA-Z]:[\\/]/.test(p)) return 'local';
+  if (!/^[\\/]/.test(p)) return 'relative';
+  if (!/^[\\/]{2}/.test(p)) return 'foreign'; // \home\u\... : no drive, no host
+  const parts = p.slice(2).split(/[\\/]+/);
+  if (parts[0] === '.') return 'device';
+  if (parts[0] === '?') {
+    // \\?\C:\... is a drive; \\?\UNC\host\share is a share.
+    if (/^[a-zA-Z]:$/.test(parts[1] ?? '')) return 'local';
+    if ((parts[1] ?? '').toLowerCase() !== 'unc') return 'device';
+    return uncHostIsLocal(parts[2]) ? 'local' : 'remote';
+  }
+  return uncHostIsLocal(parts[0]) ? 'local' : 'remote';
+}
+
+function uncHostIsLocal(host: string | undefined): boolean {
+  if (!host) return false;
+  const h = host.toLowerCase();
+  return LOCAL_HOSTS.has(h) || h === os.hostname().toLowerCase();
+}
+
 /**
  * Does a server that reports `serverPath` hold the database the desktop would
  * open at `appPath`?
@@ -132,15 +161,20 @@ export async function databaseOwner(
 ): Promise<DatabaseOwner> {
   const api = platform === 'win32' ? path.win32 : path.posix;
   const fold = (p: string) => (platform === 'win32' || platform === 'darwin' ? p.toLowerCase() : p);
-  const local = platform === 'win32' ? /^[a-zA-Z]:[\\/]/.test(serverPath) : serverPath.startsWith('/');
-  if (!local) {
-    // On Windows a leading slash or a UNC prefix names another filesystem; a
-    // bare relative path names nothing we can resolve.
-    const foreign = platform === 'win32' && /^[\\/]/.test(serverPath);
-    return foreign ? 'different' : 'unknown';
-  }
   if (!api.isAbsolute(appPath)) return 'unknown';
+  // Before any locality judgement: the same text is the same file whatever its
+  // form (UNC, \\?\), and judging the form first called it 'different'.
   if (fold(api.normalize(serverPath)) === fold(api.normalize(appPath))) return 'same';
+
+  if (platform === 'win32') {
+    const kind = classifyWindowsPath(serverPath);
+    // A path that cannot name the app's file (a WSL path seen from Windows) is
+    // proof; one that names a host we will not open, or a device, is doubt.
+    if (kind === 'foreign') return 'different';
+    if (kind !== 'local') return 'unknown';
+  } else if (!serverPath.startsWith('/')) {
+    return 'unknown';
+  }
 
   const [server, app] = await Promise.all([fileId(serverPath), fileId(appPath)]);
   if (server === 'error' || app === 'error') return 'unknown';
