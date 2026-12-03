@@ -162,12 +162,18 @@ export async function databaseOwner(
   const api = platform === 'win32' ? path.win32 : path.posix;
   const fold = (p: string) => (platform === 'win32' || platform === 'darwin' ? p.toLowerCase() : p);
   if (!api.isAbsolute(appPath)) return 'unknown';
+  // Judge the path fs will open, not the text the server sent. On Windows fs
+  // resolves `..` before the call, so `\\?\UNC\localhost\..\evil\share` reads
+  // as this machine and opens `\\evil\share`. POSIX keeps the raw text: `..`
+  // after a symlink names another file once folded, and no path there dials out.
+  const normalized = api.normalize(serverPath);
+  const statPath = platform === 'win32' ? normalized : serverPath;
   // Before any locality judgement: the same text is the same file whatever its
   // form (UNC, \\?\), and judging the form first called it 'different'.
-  if (fold(api.normalize(serverPath)) === fold(api.normalize(appPath))) return 'same';
+  if (fold(normalized) === fold(api.normalize(appPath))) return 'same';
 
   if (platform === 'win32') {
-    const kind = classifyWindowsPath(serverPath);
+    const kind = classifyWindowsPath(normalized);
     // A path that cannot name the app's file (a WSL path seen from Windows) is
     // proof; one that names a host we will not open, or a device, is doubt.
     if (kind === 'foreign') return 'different';
@@ -176,7 +182,7 @@ export async function databaseOwner(
     return 'unknown';
   }
 
-  const [server, app] = await Promise.all([fileId(serverPath), fileId(appPath)]);
+  const [server, app] = await Promise.all([fileId(statPath), fileId(appPath)]);
   if (server === 'error' || app === 'error') return 'unknown';
   if (server === 'missing' && app === 'missing') return 'unknown';
   if (server === 'missing' || app === 'missing') return 'different';

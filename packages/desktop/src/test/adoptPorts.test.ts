@@ -222,6 +222,38 @@ describe('databaseOwner', () => {
     expect(fileId).not.toHaveBeenCalled();
   });
 
+  it('never stats a path that only starts on this machine and climbs out to another host', async () => {
+    /*
+     * fs resolves `..` before it opens a Windows path, so the host that counts
+     * is the one left after normalizing, not the first one in the text.
+     */
+    const fileId = vi.fn();
+    const app = 'C:\\Users\\u\\data.sqlite';
+    for (const escaping of [
+      '\\\\?\\UNC\\localhost\\..\\attacker\\share\\data.sqlite',
+      '//?/UNC/localhost/../attacker/share/data.sqlite',
+      '\\\\?\\UNC\\127.0.0.1\\..\\..\\UNC\\attacker\\share\\data.sqlite',
+    ]) {
+      expect(await databaseOwner(escaping, app, 'win32', fileId), escaping).toBe('unknown');
+    }
+    expect(fileId).not.toHaveBeenCalled();
+  });
+
+  it('stats the normalized Windows path, the one it judged', async () => {
+    const seen: string[] = [];
+    const fileId = async (p: string) => { seen.push(p); return { id: p.toLowerCase() }; };
+    await databaseOwner('\\\\localhost\\c$\\x\\..\\other.sqlite', 'C:\\Users\\u\\data.sqlite', 'win32', fileId);
+    expect(seen).toContain('\\\\localhost\\c$\\other.sqlite');
+    expect(seen.some(p => p.includes('..'))).toBe(false);
+  });
+
+  it('keeps the raw POSIX path for stat: folding `..` after a symlink names another file', async () => {
+    const seen: string[] = [];
+    const fileId = async (p: string) => { seen.push(p); return { id: 'x' }; };
+    await databaseOwner('/srv/link/../data.sqlite', '/home/u/data.sqlite', 'linux', fileId);
+    expect(seen).toContain('/srv/link/../data.sqlite');
+  });
+
   it('ignores case on Windows', async () => {
     expect(await databaseOwner('C:\\Users\\U\\data.sqlite', 'c:\\users\\u\\data.sqlite', 'win32', ids({})))
       .toBe('same');
