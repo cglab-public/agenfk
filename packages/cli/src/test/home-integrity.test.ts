@@ -146,6 +146,11 @@ describe('vitest HOME pin factory (scripts/vitest-home-pin.mjs)', () => {
     expect(a.HOME, 'sandbox name must carry the recognizable prefix')
       .toContain(pin.testHomePrefix());
     expect(a.USERPROFILE, 'Windows parity key').toBe(a.HOME);
+    // The run-level value: what stryker-home-wrap.mjs spreads into a Stryker
+    // run and pinWorkerHome puts back there. A worker that pinWorkerHome gave
+    // its own home never sees it, so the worker tests cannot cover it.
+    expect(a.XDG_CONFIG_HOME, 'git must read its ignore and config from the sandbox')
+      .toBe(path.join(a.HOME, '.config'));
     expect(a.AGENFK_REAL_HOME, 'real home must be preserved for assertions').toBeTruthy();
     expect(a.AGENFK_REAL_HOME).not.toBe(a.HOME);
     // Pre-seeded framework dir: readers of verify-token/server-port see
