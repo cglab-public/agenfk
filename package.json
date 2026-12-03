@@ -61,6 +61,9 @@
     "ip-address": "^10.7.4",
     "socket.io-parser": "4.2.7",
     "qs": "^6.16.1",
+    "engine.io-client": {
+      "ws": "^8.23.0"
+    },
     "@tailwindcss/typography": {
       "postcss-selector-parser": "^6.1.5"
     },

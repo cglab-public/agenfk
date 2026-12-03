@@ -34,7 +34,7 @@ interface Advisory {
 const RUNTIME: Advisory[] = [
   { name: 'dompurify', vulnerable: '<3.4.17', safe: '3.4.17' },
   { name: 'follow-redirects', vulnerable: '<1.16.2', safe: '1.16.2' },
-  { name: 'engine.io', vulnerable: '<6.6.10', safe: '6.6.10' },
+  { name: 'engine.io', vulnerable: '<6.6.12', safe: '6.6.12' },
   {
     name: 'vite',
     vulnerable: '>=7.0.0 <7.3.7 || >=8.0.0 <8.1.6 || >=8.2.0 <8.2.4 || >=8.3.0 <8.3.3',
@@ -49,6 +49,16 @@ const RUNTIME: Advisory[] = [
   { name: 'postcss-selector-parser', vulnerable: '<6.1.5', safe: '6.1.5' },
   // Transitive via @modelcontextprotocol/sdk (Dependabot #145, #147; issue #379).
   { name: '@hono/node-server', vulnerable: '<2.1.6', safe: '2.1.6' },
+  // The CI audit gate (`npm audit --omit=dev --audit-level=high`) went red on
+  // beta's own lockfile for cross-spawn, engine.io (range raised above) and ws.
+  // node-forge was in the same report at moderate, below the gate (INFRA-982).
+  { name: 'cross-spawn', vulnerable: '<6.0.7 || >=7.0.0 <7.1.0', safe: '6.0.7 / 7.1.0' },
+  {
+    name: 'ws',
+    vulnerable: '<5.2.8 || >=6.0.0 <6.2.7 || >=7.0.0 <7.5.14 || >=8.0.0 <8.23.0',
+    safe: '5.2.8 / 6.2.7 / 7.5.14 / 8.23.0',
+  },
+  { name: 'node-forge', vulnerable: '<1.4.4', safe: '1.4.4' },
 ];
 
 // Dev and build tooling (Story 3, card 663fb16b).
@@ -130,6 +140,17 @@ const ADVISORY_AFFECTED: { name: string; version: string; advisory: string }[] =
   { name: 'follow-redirects', version: '1.16.0', advisory: '>= 1.16.0, < 1.16.1' },
   { name: 'engine.io', version: '6.6.0', advisory: '>= 6.6.0, < 6.6.10' },
   { name: 'engine.io', version: '6.6.9', advisory: '>= 6.6.0, < 6.6.10' },
+  { name: 'engine.io', version: '6.6.11', advisory: '< 6.6.12' },
+  { name: 'cross-spawn', version: '6.0.6', advisory: '< 6.0.7' },
+  { name: 'cross-spawn', version: '7.0.0', advisory: '>= 7.0.0, < 7.1.0' },
+  { name: 'cross-spawn', version: '7.0.6', advisory: '>= 7.0.0, < 7.1.0' },
+  { name: 'ws', version: '5.2.7', advisory: '< 5.2.8' },
+  { name: 'ws', version: '6.2.6', advisory: '>= 6.0.0, < 6.2.7' },
+  { name: 'ws', version: '7.5.13', advisory: '>= 7.0.0, < 7.5.14' },
+  { name: 'ws', version: '8.0.0', advisory: '>= 8.0.0, < 8.23.0' },
+  { name: 'ws', version: '8.22.2', advisory: '>= 8.0.0, < 8.23.0' },
+  { name: 'node-forge', version: '0.1.2', advisory: '>= 0.1.2, <= 1.4.2' },
+  { name: 'node-forge', version: '1.4.3', advisory: '<= 1.4.3' },
   { name: 'vite', version: '7.0.0', advisory: '>= 7.0.0, <= 7.3.6' },
   { name: 'vite', version: '7.3.6', advisory: '>= 7.0.0, <= 7.3.6' },
   { name: 'qs', version: '2.2.5', advisory: '>= 2.2.5, < 6.16.0' },
@@ -221,6 +242,50 @@ describe('overridden katex still serves the call mermaid 11 makes', () => {
     expect(() =>
       katex.renderToString('\\frac{', { throwOnError: true, displayMode: true, output: 'mathml' }),
     ).toThrow();
+  });
+});
+
+// The ws override puts engine.io-client 6.6 (which declares ws ~8.21.0, a line
+// with no patched release) on ws >=8.23.0. Pin that a socket.io client and
+// server still exchange a message over the websocket transport on that copy,
+// so a later ws that breaks the board's live connection fails here. Neither
+// socket.io package is a dependency of packages/cli: the imports reach the root
+// hoisted copies, which load the one ws asserted first.
+describe('overridden ws still carries a socket.io message over websocket', () => {
+  it('engine.io-client has no nested ws, so the root copy tested here is the one it loads', () => {
+    const nested = Object.keys(lock.packages).filter(key => key.endsWith('engine.io-client/node_modules/ws'));
+    expect(nested).toEqual([]);
+    expect(installedCopies('ws').map(c => c.at)).toContain('node_modules/ws');
+  });
+
+  it('a client emit is acknowledged by the server, websocket on both ends', async () => {
+    const { createServer } = await import('http');
+    const { Server } = await import('socket.io');
+    const { io } = await import('socket.io-client');
+    const http = createServer();
+    const server = new Server(http, { transports: ['websocket'] });
+    server.on('connection', socket => {
+      socket.on('echo', (text: string, ack: (reply: { text: string; transport: string }) => void) =>
+        ack({ text, transport: socket.conn.transport.name }),
+      );
+    });
+    await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve));
+    const { port } = http.address() as { port: number };
+    const client = io(`http://127.0.0.1:${port}`, { transports: ['websocket'], reconnection: false });
+    try {
+      // A drop after connect must fail the test at once and still reach the
+      // finally, so the ack carries a timeout and a disconnect rejects.
+      const reply = await new Promise<{ text: string; transport: string }>((resolve, reject) => {
+        client.on('connect_error', reject);
+        client.on('disconnect', reason => reject(new Error(`disconnected before the reply: ${reason}`)));
+        client.on('connect', () => client.timeout(5000).emitWithAck('echo', 'hello').then(resolve, reject));
+      });
+      expect(reply).toEqual({ text: 'hello', transport: 'websocket' });
+      expect(client.io.engine.transport.name).toBe('websocket');
+    } finally {
+      client.close();
+      await server.close();
+    }
   });
 });
 
