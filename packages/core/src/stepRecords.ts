@@ -58,11 +58,18 @@ const TEST_PATH = [
   /_test\.(py|go)$/,
   /(Test|Tests)\.(java|kt|cs)$/,
 ];
+function stripTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return s.slice(0, end);
+}
+
 /** A test file by convention, or under one of the project's own test paths. */
 export function isTestPath(file: string, extra: readonly string[] = []): boolean {
   if (TEST_PATH.some(re => re.test(file))) return true;
   return extra.some(p => {
-    const base = p.replace(/^\.\//, '').replace(/\/+$/, '');
+    const trimmed = p.startsWith('./') ? p.slice(2) : p;
+    const base = stripTrailingSlashes(trimmed);
     return file === base || file.startsWith(`${base}/`);
   });
 }
@@ -169,7 +176,13 @@ export function insideRoot(root: string, abs: string): string | null {
 }
 
 function classify(message: string): FailureClass {
-  return /AssertionError|expected .* to /i.test(message) ? 'assertion' : 'error';
+  const lower = message.toLowerCase();
+  if (lower.includes('assertionerror')) return 'assertion';
+  for (const line of lower.split('\n')) {
+    const idx = line.indexOf('expected ');
+    if (idx >= 0 && line.indexOf(' to ', idx + 9) >= 0) return 'assertion';
+  }
+  return 'error';
 }
 
 /** An exception class, as a runner names one: a dotted name, or one ending in Error/Exception. */
@@ -234,9 +247,51 @@ function decodeEntities(s: string): string {
   });
 }
 
+function isAttrNameChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) // 0-9
+    || (code >= 65 && code <= 90) // A-Z
+    || (code >= 97 && code <= 122) // a-z
+    || code === 95 // _
+    || code === 58 // :
+    || code === 46 // .
+    || code === 45 // -
+  );
+}
+
+function isWsChar(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
 function attributes(tag: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const m of tag.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) out[m[1]] = decodeEntities(m[2] ?? m[3] ?? '');
+  const len = tag.length;
+  let i = 0;
+  while (i < len) {
+    if (!isAttrNameChar(tag.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    const nameStart = i;
+    while (i < len && isAttrNameChar(tag.charCodeAt(i))) i++;
+    const name = tag.slice(nameStart, i);
+    const afterName = i;
+    while (i < len && isWsChar(tag.charCodeAt(i))) i++;
+    if (i >= len || tag.charCodeAt(i) !== 61 /* '=' */) {
+      i = afterName;
+      continue;
+    }
+    i++;
+    while (i < len && isWsChar(tag.charCodeAt(i))) i++;
+    if (i >= len) break;
+    const q = tag.charCodeAt(i);
+    if (q !== 34 /* '"' */ && q !== 39 /* "'" */) continue;
+    const quoteChar = q === 34 ? '"' : "'";
+    const closeIdx = tag.indexOf(quoteChar, i + 1);
+    if (closeIdx === -1) break;
+    out[name] = decodeEntities(tag.slice(i + 1, closeIdx));
+    i = closeIdx + 1;
+  }
   return out;
 }
 

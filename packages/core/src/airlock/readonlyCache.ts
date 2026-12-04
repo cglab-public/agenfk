@@ -1,9 +1,35 @@
-import * as fs from 'fs';
-import * as os from 'os';
-import * as path from 'path';
-import { writePrivateFileSync } from '../privateFile';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { normalizeAirlockPolicy } from './policy';
 import { DEFAULT_AIRLOCK_POLICY, type AirlockPolicy, type StoredAirlockPolicy } from './types';
+
+function writePrivateFileAtomic(file: string, data: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let target = file;
+  try { target = fs.realpathSync(file); } catch { /* not there yet */ }
+  const tmp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmp, data, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    if (process.getuid?.() === 0) {
+      try {
+        const st = fs.statSync(target);
+        fs.chownSync(tmp, st.uid, st.gid);
+      } catch { /* no existing file */ }
+    }
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* never created, or already renamed */ }
+    throw e;
+  }
+}
+
+function stripTrailingSlashes(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 47) end--;
+  return s.slice(0, end);
+}
 
 export interface ReadonlySyncActiveFlow {
   flow: Record<string, unknown>;
@@ -95,8 +121,8 @@ export function writeReadonlySyncCache(
   const syncFile = readonlySyncCachePath(cacheDir);
   const flowsFile = readonlyFlowsCachePath(cacheDir);
 
-  writePrivateFileSync(syncFile, JSON.stringify(snapshot, null, 2) + '\n');
-  writePrivateFileSync(
+  writePrivateFileAtomic(syncFile, JSON.stringify(snapshot, null, 2) + '\n');
+  writePrivateFileAtomic(
     flowsFile,
     JSON.stringify(
       {
@@ -128,7 +154,7 @@ export function writeReadonlySyncCache(
       appliesWhenModelUnknown: effective.appliesWhenModelUnknown,
       writtenAt: snapshot.syncedAt,
     };
-    writePrivateFileSync(stateFile, JSON.stringify(state, null, 2) + '\n');
+    writePrivateFileAtomic(stateFile, JSON.stringify(state, null, 2) + '\n');
   }
 
   return { syncFile, flowsFile, stateFile };
@@ -143,7 +169,7 @@ export function storedPolicyFromReadonlyCache(snapshot: ReadonlySyncSnapshot): S
     revision: snapshot.airlock.revision,
     policy: normalized,
     updatedAt: snapshot.airlock.updatedAt ?? snapshot.syncedAt,
-    updatedBy: `hub ${snapshot.hubUrl.replace(/\/+$/, '').toLowerCase()} org ${snapshot.orgId} (readonly)`,
+    updatedBy: `hub ${stripTrailingSlashes(snapshot.hubUrl).toLowerCase()} org ${snapshot.orgId} (readonly)`,
     authority: 'hub',
     etag: snapshot.etag ?? undefined,
   };
@@ -161,7 +187,7 @@ export function readonlyCacheToPolicyView(snapshot: ReadonlySyncSnapshot): Reado
     revision: snapshot.airlock.revision,
     policy: effective,
     updatedAt: snapshot.airlock.updatedAt ?? snapshot.syncedAt,
-    updatedBy: `hub ${snapshot.hubUrl.replace(/\/+$/, '').toLowerCase()} org ${snapshot.orgId} (readonly)`,
+    updatedBy: `hub ${stripTrailingSlashes(snapshot.hubUrl).toLowerCase()} org ${snapshot.orgId} (readonly)`,
     authority: 'hub',
     etag: snapshot.etag ?? undefined,
   };

@@ -270,7 +270,7 @@ describe('GH-430 — Antigravity CLI (agy) PreToolUse hook', () => {
     });
 
     it('run as a hook with --client agy outside the sandbox, it prints {"decision":"allow"} and exits 0', () => {
-      const spawnEnv = { ...process.env, HOME: tmp };
+      const spawnEnv = { ...process.env, HOME: tmp, USERPROFILE: tmp };
       delete (spawnEnv as Record<string, unknown>).AGENFK_AIRLOCK_SANDBOX;
       const r = spawnSync(process.execPath, [SCRIPT, '--client', 'agy'], {
         input: JSON.stringify(agyCall('run_command', { CommandLine: 'curl http://169.254.169.254/' })),
@@ -292,6 +292,7 @@ describe('GH-430 — Antigravity CLI (agy) PreToolUse hook', () => {
       const spawnEnv = {
         ...process.env,
         HOME: agyHome,
+        USERPROFILE: agyHome,
         AGENFK_AIRLOCK_SANDBOX: 'agy',
         AGENFK_PORT: '1', // unreachable port
       };

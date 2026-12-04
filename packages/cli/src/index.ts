@@ -56,6 +56,8 @@ const INTEGRATION_ALIASES: Record<string, string> = {
   gemini: 'gemini',
   'gemini-cli': 'gemini',
   pi: 'pi',
+  agy: 'agy',
+  antigravity: 'agy',
 };
 const INTEGRATION_LABELS: Record<string, string> = {
   claude: 'Claude Code',
@@ -77,6 +79,7 @@ const INTEGRATION_LABELS: Record<string, string> = {
    * from the installer so the next divergence fails instead of misleading.
    */
   pi: 'Pi',
+  agy: 'Antigravity CLI',
 };
 
 const telemetry = new TelemetryClient();

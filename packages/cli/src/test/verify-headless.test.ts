@@ -16,6 +16,7 @@ function git(cwd: string, args: string[]): string {
 function initTempGitRepo(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agenfk-headless-'));
   git(dir, ['init']);
+  git(dir, ['config', 'core.autocrlf', 'false']);
   git(dir, ['config', 'user.name', 'Test Worker']);
   git(dir, ['config', 'user.email', 'worker@example.com']);
   git(dir, ['remote', 'add', 'origin', 'https://github.com/org/repo.git']);
@@ -603,12 +604,19 @@ describe('agenfk verify --headless', () => {
             '--step-role', 'coding',
             '--workdir', repo,
             '--context', ctxPath,
-            '--verify-cmd', `cat "${reportFile}"`,
+            '--verify-cmd', `node -e "process.stdout.write(require('fs').readFileSync(process.env.AGENFK_TEST_REPORT_FILE, 'utf8'))"`,
             '--json',
           ],
           {
             encoding: 'utf8',
-            env: { ...process.env, NODE_ENV: 'production', HOME: isolatedHome, AGENFK_API_URL: 'http://127.0.0.1:1' },
+            env: {
+              ...process.env,
+              NODE_ENV: 'production',
+              HOME: isolatedHome,
+              USERPROFILE: isolatedHome,
+              AGENFK_API_URL: 'http://127.0.0.1:1',
+              AGENFK_TEST_REPORT_FILE: reportFile,
+            },
           },
         );
 
@@ -642,7 +650,7 @@ describe('agenfk verify --headless', () => {
           ],
           {
             encoding: 'utf8',
-            env: { ...process.env, NODE_ENV: 'production', HOME: isolatedHome, AGENFK_API_URL: 'http://127.0.0.1:1' },
+            env: { ...process.env, NODE_ENV: 'production', HOME: isolatedHome, USERPROFILE: isolatedHome, AGENFK_API_URL: 'http://127.0.0.1:1' },
           },
         );
 
