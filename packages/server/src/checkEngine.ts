@@ -21,6 +21,8 @@ export {
   needsNetwork,
   checksDeferredToApproval,
   needsEntryRecord,
+  needsFullEntryRecord,
+  isLightweightEntryTransition,
   formatCheckResults,
   capturedGreen,
   describeCapture,
