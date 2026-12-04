@@ -18,6 +18,8 @@ import { userKeyFor } from '../util/userKey.js';
 import { loadAliasMap, resolveAliasKey } from '../util/userKeyAlias.js';
 import { UsageGroup, tokenWeight, installationLabel, chunks, zeroTotals, addTotals, modelsOf, summaryFromModels, CardLedger } from '../util/usageGroup.js';
 import { canonicalOccurredAt } from '../util/occurredAt.js';
+import { ACTOR_KINDS, parseActorKind, type ActorKind } from '../util/actorKind.js';
+import { TOKEN_EVENT_TYPE } from './serviceIngest.js';
 
 /**
  * A query parameter that is not the shape the route reads. Express parses
@@ -67,6 +69,7 @@ interface EventFilters {
    * reserved value that selects this hub's own events.
    */
   childHubs: string[] | null;
+  actorKinds: ActorKind[] | null;
   from: string | null;
   to: string | null;
 }
@@ -127,6 +130,23 @@ async function peopleNames(db: HubServerContext['db'], orgId: string): Promise<R
   return names;
 }
 
+function readActorKindFilter(req: Request): ActorKind[] | null {
+  const raw = [
+    ...(parseList(req, 'actorKind') ?? []),
+    ...(parseList(req, 'actor_kind') ?? []),
+  ];
+  if (raw.length === 0) return null;
+  const parsed: ActorKind[] = [];
+  for (const v of raw) {
+    const k = parseActorKind(v);
+    if (!k) {
+      throw new BadQuery(`Query parameter 'actorKind' must be one of: ${ACTOR_KINDS.join(', ')}.`);
+    }
+    if (!parsed.includes(k)) parsed.push(k);
+  }
+  return parsed;
+}
+
 function readEventFilters(req: Request): EventFilters {
   return {
     users: parseList(req, 'users'),
@@ -134,6 +154,7 @@ function readEventFilters(req: Request): EventFilters {
     projects: parseList(req, 'projects'),
     itemTypes: parseList(req, 'itemTypes'),
     childHubs: parseList(req, 'childHubId'),
+    actorKinds: readActorKindFilter(req),
     from: timeBound(singleValue(req, 'from')),
     to: timeBound(singleValue(req, 'to')),
   };
@@ -163,6 +184,10 @@ function applyEventFilters(orgId: string, f: EventFilters, timeCol: 'occurred_at
   // timeCol already tells the two tables apart; the hub column follows it.
   const hub = childHubPredicate(f.childHubs, timeCol === 'day' ? HUB_COL_ROLLUPS : HUB_COL_EVENTS);
   if (hub)         { where.push(hub.sql); params.push(...hub.params); }
+  if (f.actorKinds && timeCol === 'occurred_at') {
+    where.push(`actor_kind IN (${f.actorKinds.map(() => '?').join(',')})`);
+    params.push(...f.actorKinds);
+  }
   // rollups_daily.day is 'YYYY-MM-DD'; events.occurred_at is a full instant. A
   // bound is compared as a STRING, so '2026-05-03' >= '2026-05-03T00:00:00.000Z'
   // is FALSE — the shorter string sorts first — and the rollups branch silently
@@ -377,7 +402,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
     const pageParams = before ? [...params, before.at, before.at, before.at, before.id] : params;
 
     const rows = await ctx.db.all<any>(
-      `SELECT event_id, occurred_at, received_at, type, project_id, item_id, item_type, remote_url, item_title, external_id, user_key, reporting_version, payload
+      `SELECT event_id, occurred_at, received_at, type, project_id, item_id, item_type, remote_url, item_title, external_id, user_key, reporting_version, actor_kind, payload
        FROM events WHERE ${pageWhere.join(' AND ')}
        ORDER BY occurred_at DESC, event_id DESC
        LIMIT ? OFFSET ?`,
@@ -498,10 +523,11 @@ export function queriesRouter(ctx: HubServerContext): Router {
     const all = new UsageGroup();
     const byInstallation = new Map<string, UsageGroup>();
     const byUser = new Map<string, UsageGroup>();
+    const byActorKind = new Map<string, UsageGroup>();
     // The timeline: each credit on the viewer's day (an IANA zone, else an offset, else UTC).
     const dayOf = dayKeyer(singleValue(req, 'tz'), readTzOffsetMin(req));
     const byDay = new Map<string, UsageGroup>();
-    const credit = (r: { installation_id: unknown; user_key: unknown; item_id: string | null; occurred_at: unknown }, usage: unknown) => {
+    const credit = (r: { installation_id: unknown; user_key: unknown; item_id: string | null; occurred_at: unknown; actor_kind?: unknown }, usage: unknown) => {
       all.add(r.item_id, usage);
       const day = dayOf(iso(r.occurred_at));
       if (!byDay.has(day)) byDay.set(day, new UsageGroup());
@@ -512,12 +538,15 @@ export function queriesRouter(ctx: HubServerContext): Router {
       const user = String(r.user_key);
       if (!byUser.has(user)) byUser.set(user, new UsageGroup());
       byUser.get(user)!.add(r.item_id, usage);
+      const ak = typeof r.actor_kind === 'string' && r.actor_kind ? r.actor_kind : 'human';
+      if (!byActorKind.has(ak)) byActorKind.set(ak, new UsageGroup());
+      byActorKind.get(ak)!.add(r.item_id, usage);
     };
 
     // 1. The usage events in the window.
     const winF = applyEventFilters(orgId, { ...base, types: USAGE_TYPES });
     const winRows = await ctx.db.all<any>(
-      `SELECT event_id, type, installation_id, user_key, item_id, occurred_at, payload
+      `SELECT event_id, type, installation_id, user_key, item_id, occurred_at, actor_kind, payload
          FROM events WHERE ${winF.where.join(' AND ')}
         ORDER BY occurred_at DESC, event_id DESC
         LIMIT ?`,
@@ -598,6 +627,42 @@ export function queriesRouter(ctx: HubServerContext): Router {
     const noCardByDay = new Map<string, UsageGroup>();
     const noCardByInstallation = new Map<string, UsageGroup>();
     const noCardByUser = new Map<string, UsageGroup>();
+    const noCardByActorKind = new Map<string, UsageGroup>();
+
+    // 2b. Autonomous standalone token events (GH-433): each event is an idempotent
+    //     delta keyed by event_id, already normalized through modelMapping + priceTable.
+    {
+      const tokF = applyEventFilters(orgId, { ...base, types: [TOKEN_EVENT_TYPE] });
+      const tokRows = await ctx.db.all<any>(
+        `SELECT event_id, installation_id, user_key, item_id, occurred_at, actor_kind, payload
+           FROM events WHERE ${tokF.where.join(' AND ')}
+          ORDER BY occurred_at DESC, event_id DESC
+          LIMIT ?`,
+        [...tokF.params, USAGE_OVERVIEW_LIMIT + 1],
+      );
+      if (tokRows.length > USAGE_OVERVIEW_LIMIT) truncated = true;
+      const group = (m: Map<string, UsageGroup>, k: string) => {
+        if (!m.has(k)) m.set(k, new UsageGroup());
+        return m.get(k)!;
+      };
+      for (const r of tokRows.slice(0, USAGE_OVERVIEW_LIMIT)) {
+        if (!usable(r)) continue;
+        const usage = parse(r.payload)?.payload?.usage;
+        if (!usage || typeof usage !== 'object') { malformed.add(String(r.event_id)); continue; }
+        const sum = summaryFromModels(modelsOf(usage));
+        if (r.item_id) {
+          credit(r, sum);
+        } else if (!base.itemTypes) {
+          noCardAll.add(null, sum);
+          group(noCardByDay, dayOf(iso(r.occurred_at))).add(null, sum);
+          group(noCardByInstallation, String(r.installation_id)).add(null, sum);
+          group(noCardByUser, String(r.user_key)).add(null, sum);
+          const ak = typeof r.actor_kind === 'string' && r.actor_kind ? r.actor_kind : 'human';
+          group(noCardByActorKind, ak).add(null, sum);
+          group(byActorKind, ak).add(null, sum);
+        }
+      }
+    }
     if (!base.itemTypes) {
       const ncF = applyEventFilters(orgId, { ...base, types: [NO_CARD_EVENT] });
       const ncRows = await ctx.db.all<any>(
@@ -699,6 +764,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
       recoveredAtClose: recovered,
       byInstallation: ordered(byInstallation, 'installation_id', id => ({ label: installationLabel(identities.get(id)) })),
       byUser: ordered(byUser, 'user_key'),
+      byActorKind: ordered(byActorKind, 'actor_kind'),
       byModel: all.byModel(),
       byDay: [...byDay.entries()].sort(([a], [b]) => a.localeCompare(b))
         .map(([day, g]) => ({ day, cards: g.cards, total: g.total, byModel: g.byModel() })),
@@ -940,13 +1006,28 @@ export function queriesRouter(ctx: HubServerContext): Router {
       tf.params,
     ));
 
+    const actorKindRows = await ctx.db.all<Record<string, unknown>>(
+      `SELECT actor_kind,
+              COUNT(*) AS events_count,
+              COUNT(DISTINCT ${CLOSED_ITEM}) AS items_closed,
+              SUM(CASE WHEN type = 'validate.passed' THEN 1 ELSE 0 END) AS validate_passes,
+              SUM(CASE WHEN type = 'validate.failed' THEN 1 ELSE 0 END) AS validate_fails,
+              SUM(CASE WHEN type = 'pr.opened' THEN 1 ELSE 0 END) AS prs_opened
+       FROM events WHERE ${tf.where.join(' AND ')}
+       GROUP BY actor_kind
+       ORDER BY actor_kind ASC`,
+      tf.params,
+    );
+    const byActorKind: Record<string, ReturnType<typeof coerceMetricsTotals>> = {};
+    for (const r of actorKindRows) {
+      byActorKind[String(r.actor_kind || 'human')] = coerceMetricsTotals(r);
+    }
+
     // The rollups branch below cannot answer these. rollups_daily is keyed by
     // (org, person, day, hub) and carries counters — it has no `type`,
-    // `remote_url` or `item_type` column at all, so any filter on those has to
-    // be answered from the raw events. `types` was missing from this condition,
-    // which is why ?types= never worked here (BUG 61bdbd45): the query reached
-    // rollups_daily and failed on 'no such column: type'.
-    if (f.projects || f.itemTypes || f.types) {
+    // `remote_url`, `item_type` or `actor_kind` column at all, so any filter on
+    // those has to be answered from the raw events.
+    if (f.projects || f.itemTypes || f.types || f.actorKinds) {
       const { where, params } = applyEventFilters(orgId, f);
       const rows = await ctx.db.all<Record<string, unknown>>(
         `SELECT user_key, date(occurred_at) AS day,
@@ -962,7 +1043,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
          ORDER BY day ASC, user_key ASC`,
         params,
       );
-      res.json({ bucket: 'day', series: rows.map(coerceMetricsRow), totals });
+      res.json({ bucket: 'day', series: rows.map(coerceMetricsRow), totals, byActorKind });
       return;
     }
 
@@ -985,7 +1066,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
        ORDER BY day ASC, user_key ASC`,
       params,
     );
-    res.json({ bucket: 'day', series: rows.map(coerceMetricsRow), totals });
+    res.json({ bucket: 'day', series: rows.map(coerceMetricsRow), totals, byActorKind });
   }));
 
   // Org-level flow adherence: of the transitions the server could judge against
@@ -998,10 +1079,25 @@ export function queriesRouter(ctx: HubServerContext): Router {
     const f = readEventFilters(req);
     const orgId = req.session!.orgId;
 
-    // rollups_daily has no type/remote_url/item_type column, so any filter on
-    // those has to be answered from the raw events — the same rule /v1/metrics
-    // documents (BUG 61bdbd45). Everything else reads the counters S2 added.
-    if (f.projects || f.itemTypes || f.types) {
+    const akFilter = applyEventFilters(orgId, f);
+    const akRows = await ctx.db.all<Record<string, unknown>>(
+      `SELECT actor_kind,
+              SUM(CASE WHEN ${JUDGED_TRANSITION} THEN 1 ELSE 0 END) AS judged,
+              SUM(CASE WHEN ${COMPLIANT_TRANSITION} THEN 1 ELSE 0 END) AS compliant
+       FROM events WHERE ${akFilter.where.join(' AND ')}
+       GROUP BY actor_kind
+       ORDER BY actor_kind ASC`,
+      akFilter.params,
+    );
+    const byActorKind: Record<string, ReturnType<typeof adherenceOf>> = {};
+    for (const r of akRows) {
+      byActorKind[String(r.actor_kind || 'human')] = adherenceOf(r);
+    }
+
+    // rollups_daily has no type/remote_url/item_type/actor_kind column, so any
+    // filter on those has to be answered from the raw events — the same rule
+    // /v1/metrics documents (BUG 61bdbd45). Everything else reads the counters S2 added.
+    if (f.projects || f.itemTypes || f.types || f.actorKinds) {
       const { where, params } = applyEventFilters(orgId, f);
       const rows = await ctx.db.all<Record<string, unknown>>(
         `SELECT date(occurred_at) AS day,
@@ -1012,7 +1108,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
          ORDER BY day ASC`,
         params,
       );
-      res.json(adherencePayload(rows));
+      res.json({ ...adherencePayload(rows), byActorKind });
       return;
     }
 
@@ -1026,7 +1122,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
        ORDER BY day ASC`,
       params,
     );
-    res.json(adherencePayload(rows));
+    res.json({ ...adherencePayload(rows), byActorKind });
   }));
 
   router.get('/event-types', guard, asyncRoute(async (req: Request, res: Response) => {
@@ -1127,7 +1223,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
     // strand the reader on one hub with no visible control to leave it.
     const { where, params } = applyEventFilters(
       orgId,
-      { users: null, types: null, projects: null, itemTypes: null, childHubs: null, from: f.from, to: f.to },
+      { users: null, types: null, projects: null, itemTypes: null, childHubs: null, actorKinds: null, from: f.from, to: f.to },
     );
 
     // One grouped pass over the window rather than a scan per question: the
@@ -1269,7 +1365,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
     // events that happen to fall after `to` and report a stale size for the very
     // PR the user asked about.
     const fetchRows = async (upTo: string | null): Promise<PrEventRow[]> => {
-      const base = applyEventFilters(orgId, { ...f, types: null, itemTypes: null, users: null, from: null, to: upTo });
+      const base = applyEventFilters(orgId, { ...f, types: null, itemTypes: null, users: null, actorKinds: null, from: null, to: upTo });
       const where = [...base.where, `type IN ('pr.opened', 'pr.updated')`];
       return ctx.db.all<PrEventRow>(
         `SELECT user_key, occurred_at, type,
@@ -1280,7 +1376,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
                 json_extract(payload, '$.payload.sizingShadow.bug') AS bug,
                 json_extract(payload, '$.payload.model') AS model,
                 json_extract(payload, '$.payload.harness') AS harness,
-                remote_url, child_hub_id
+                remote_url, child_hub_id, actor_kind
          FROM events WHERE ${where.join(' AND ')}
          ORDER BY occurred_at ASC`,
         base.params,
@@ -1302,7 +1398,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
       // keeping them out — a caller reading this route sees the intent too.
       ...(prNumber != null
         ? { prNumber }
-        : { from: f.from, to: f.to, models, developers: f.users }),
+        : { from: f.from, to: f.to, models, developers: f.users, actorKinds: f.actorKinds }),
       modelMapping,
       // Keyed by the canonical name, for callers that filter that way, AND by
       // the raw reported id, which is what the aggregator needs to attach
@@ -1347,7 +1443,7 @@ export function queriesRouter(ctx: HubServerContext): Router {
         const span = toMs - fromMs;
         const prevFrom = new Date(fromMs - span).toISOString();
         const prevTo = new Date(fromMs - 1).toISOString();
-        const prev = aggregatePrOverview(await fetchRows(prevTo), { from: prevFrom, to: prevTo, models, developers: f.users, modelMapping });
+        const prev = aggregatePrOverview(await fetchRows(prevTo), { from: prevFrom, to: prevTo, models, developers: f.users, actorKinds: f.actorKinds, modelMapping });
         previous = { prs: prev.totals.prs, sizePoints: prev.totals.sizePoints };
       }
     }

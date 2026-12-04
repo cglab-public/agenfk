@@ -178,16 +178,16 @@ describe('engine boundaries', () => {
   });
 });
 
-describe('Airlock clients: Claude Code and Codex (GH-356)', () => {
-  it('the client set is pi, opencode, claude and codex, in that order, and frozen', () => {
-    expect(core.AIRLOCK_CLIENTS).toEqual(['pi', 'opencode', 'claude', 'codex']);
+describe('Airlock clients: Claude Code, Codex and Antigravity CLI (GH-356, GH-429)', () => {
+  it('the client set is pi, opencode, claude, codex and agy, in that order, and frozen', () => {
+    expect(core.AIRLOCK_CLIENTS).toEqual(['pi', 'opencode', 'claude', 'codex', 'agy']);
     expect(Object.isFrozen(core.AIRLOCK_CLIENTS)).toBe(true);
   });
 
-  it('a model selector may name claude or codex; the normaliser keeps it and the validator accepts it', () => {
-    const n = normalizeAirlockPolicy({ mode: 'enforce', models: [{ client: 'claude' }, { client: 'codex', provider: 'openai' }] });
-    expect(n.models).toEqual([{ client: 'claude' }, { client: 'codex', provider: 'openai' }]);
-    expect(airlockPolicyErrors({ ...DEFAULT_AIRLOCK_POLICY, mode: 'enforce', models: [{ client: 'claude' }, { client: 'codex' }] })).toEqual([]);
+  it('a model selector may name claude, codex or agy; the normaliser keeps it and the validator accepts it', () => {
+    const n = normalizeAirlockPolicy({ mode: 'enforce', models: [{ client: 'claude' }, { client: 'codex', provider: 'openai' }, { client: 'agy', provider: 'google' }] });
+    expect(n.models).toEqual([{ client: 'claude' }, { client: 'codex', provider: 'openai' }, { client: 'agy', provider: 'google' }]);
+    expect(airlockPolicyErrors({ ...DEFAULT_AIRLOCK_POLICY, mode: 'enforce', models: [{ client: 'claude' }, { client: 'codex' }, { client: 'agy' }] })).toEqual([]);
   });
 
   it('a client outside the set is still refused (claude-code is the hub\'s event client name, not an Airlock one)', () => {

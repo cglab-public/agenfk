@@ -8,7 +8,14 @@ import { execFileSync, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { getApiUrl } from '@agenfk/telemetry';
-import { resolveProjectIdentity, linkedWorktreeOf, AIRLOCK_CLIENTS, type AirlockClient } from '@agenfk/core';
+import {
+  resolveProjectIdentity,
+  linkedWorktreeOf,
+  AIRLOCK_CLIENTS,
+  readReadonlySyncCache,
+  readonlyCacheToPolicyView,
+  type AirlockClient,
+} from '@agenfk/core';
 import { resolveDashboardUrl } from '../uiUrl.js';
 import { runAirlockLaunch, AirlockLaunchError, workspaceOf, type LaunchDeps, type LaunchOptions } from '../airlock/launch.js';
 import { runAirlockExec, scopedCommandEnv, EXEC_CANNOT_SANDBOX, type ExecDeps } from '../airlock/exec.js';
@@ -172,6 +179,30 @@ export function ensureProjectRootVia(
 const policyUrl = (apiUrl: string, projectId?: string | null): string =>
   `${apiUrl}/airlock/policy${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`;
 
+/**
+ * Fetch Airlock policy from the local AgEnFK server, falling back to the local
+ * read-only Hub sync cache (`agenfk hub sync --readonly`) when the local server
+ * is not running (e.g. ephemeral workers without `agenfk hub join`).
+ */
+export async function fetchAirlockPolicyWithFallback(
+  url: string,
+  get: (url: string, opts?: any) => Promise<{ data: any }> = axios.get,
+  opts?: object,
+  cacheDir?: string,
+): Promise<any> {
+  try {
+    const res = opts !== undefined ? await get(url, opts) : await get(url);
+    return res.data;
+  } catch (e: any) {
+    // Only fall back on transport/connection failure (no HTTP response from a running server).
+    if (!e?.response) {
+      const cached = readReadonlySyncCache(cacheDir);
+      if (cached) return readonlyCacheToPolicyView(cached);
+    }
+    throw e;
+  }
+}
+
 /** The real launcher's dependencies: this machine, this server, smolvm. */
 export function defaultLaunchDeps(): LaunchDeps {
   const home = os.homedir();
@@ -179,7 +210,7 @@ export function defaultLaunchDeps(): LaunchDeps {
   const agenfkVersion = () => (typeof __AGENFK_VERSION__ === 'string' ? __AGENFK_VERSION__
     : JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8')).version);
   return {
-    fetchPolicy: async (projectId) => (await axios.get(policyUrl(getApiUrl(), projectId), { timeout: 5000 })).data,
+    fetchPolicy: async (projectId) => fetchAirlockPolicyWithFallback(policyUrl(getApiUrl(), projectId), axios.get, { timeout: 5000 }),
     projectId: () => { try { return resolveProjectIdentity(process.cwd())?.projectId ?? null; } catch { return null; } },
     projectRoot: () => {
       try {
@@ -265,7 +296,7 @@ export function defaultExecDeps(apiUrl: string, get: (url: string, opts: object)
     directServerPort = undefined;
   }
   return {
-    fetchPolicy: async (projectId) => (await get(policyUrl(apiUrl, projectId), { timeout: 5000 })).data as any,
+    fetchPolicy: async (projectId) => fetchAirlockPolicyWithFallback(policyUrl(apiUrl, projectId), get, { timeout: 5000 }),
     runtime: l.runtime, home: l.home, tmpDir: l.tmpDir, installDirs: l.installDirs,
     runtimePackageDir: l.runtimePackageDir, directServerPort, listDir: l.listDir, realpath: l.realpath,
     isDirectory: l.isDirectory, exists: l.exists, platform: l.platform, ensurePrivateDir: l.ensurePrivateDir,
@@ -331,7 +362,7 @@ export function registerAirlockCommands(
   const install = overrides.install ?? ((opts: { ifEnabled: boolean }) => runAirlockInstall(opts, {
     ...installDeps(os.homedir()),
     log: (m) => console.log(m),
-    fetchPolicy: async () => (await axios.get(`${getApiUrl()}/airlock/policy`, { timeout: 5000 })).data,
+    fetchPolicy: async () => fetchAirlockPolicyWithFallback(`${getApiUrl()}/airlock/policy`, axios.get, { timeout: 5000 }),
   }));
   const reset = overrides.reset ?? ((workspace: string) => {
     const l = defaultLaunchDeps();
@@ -349,9 +380,15 @@ export function registerAirlockCommands(
     .command('status')
     .description('Show the Airlock policy in force: mode, coverage, source (hub or local) and revision. MCP: airlock_status.')
     .option('--json', 'Print the server answer as JSON')
+    .option('--cache-dir <dir>', 'Read-only Hub sync cache directory (fallback when local server is not running)')
     .action(async (options) => {
       try {
-        const { data } = await axios.get(`${getApiUrl()}/airlock/policy`);
+        const data = await fetchAirlockPolicyWithFallback(
+          `${getApiUrl()}/airlock/policy`,
+          axios.get,
+          undefined,
+          options.cacheDir,
+        );
         if (options.json) {
           console.log(JSON.stringify(data, null, 2));
           return;

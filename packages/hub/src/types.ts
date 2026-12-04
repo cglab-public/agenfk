@@ -1,6 +1,21 @@
+import type { PricesData } from '@agenfk/core';
+import type { ServiceTokenConfig } from './auth/serviceToken.js';
+
 export interface HubServerConfig {
   /** Injected in tests so the child's join route needs no parent on the network. */
   federationClient?: unknown;
+  /**
+   * Static scoped service tokens (GH-432 / GH-433), typically loaded from
+   * `AGENFK_HUB_SERVICE_TOKENS` or injected in tests. Checked alongside DB-backed
+   * `service_tokens`.
+   */
+  serviceTokens?: ServiceTokenConfig[];
+  /**
+   * Optional LLM price table (or getter) used to normalize and price autonomous
+   * token events ingested via `POST /v1/ingest/autonomous` (GH-433). Falls back
+   * to the Hub's built-in default table when omitted.
+   */
+  priceTable?: PricesData | (() => PricesData | null | undefined);
   dbPath: string;
   secretKey: string;          // AES-256-GCM key (hex or base64, 32 bytes)
   sessionSecret: string;      // HMAC key for session JWTs

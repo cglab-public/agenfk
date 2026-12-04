@@ -1464,9 +1464,11 @@ describePosix('guestPlanOf: what the session cannot move aside or plant', () => 
 
   // GH-356: what the host's Claude Code and Codex run or load next from the workspace (project
   // hooks, settings, skills) is held read-only for every client's session, as .claude/commands is.
+  // GH-429: Antigravity CLI's workspace dirs (.gemini, .agents, .agent) likewise.
   it.each([
     ['.claude/settings.json', 'file'], ['.claude/settings.local.json', 'file'], ['.claude/hooks', 'dir'],
     ['.claude/skills', 'dir'], ['.codex', 'dir'],
+    ['.gemini', 'dir'], ['.agents', 'dir'], ['.agent', 'dir'],
   ] as const)('holds the workspace\'s %s read-only', (rel, kind) => {
     const p0 = path.join(workspace, rel);
     if (kind === 'dir') fs.mkdirSync(p0, { recursive: true });
@@ -1531,6 +1533,22 @@ describePosix('guestPlanOf: what the session cannot move aside or plant', () => 
     expect(p.readOnly).toContain(local);
     expect(p.placeholders).toContainEqual({ path: path.join(workspace, '.codex'), kind: 'dir' });
     expect(p.readOnly).toContain(path.join(workspace, '.codex'));
+  });
+
+  // GH-429: untrusted repos cannot plant agy hooks/settings in .gemini, .agents, or .agent;
+  // and missing agy config files in ~/.gemini/antigravity-cli are held as file placeholders.
+  it('holds missing .gemini, .agents, .agent as read-only dir placeholders and missing agy settings/statusline as file placeholders', () => {
+    const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(agyDir, { recursive: true });
+    const p = guestPlanOf(specOf({ client: 'agy', piAgentDir: undefined }), workspace);
+    for (const dir of ['.gemini', '.agents', '.agent']) {
+      expect(p.placeholders).toContainEqual({ path: path.join(workspace, dir), kind: 'dir' });
+      expect(p.readOnly).toContain(path.join(workspace, dir));
+    }
+    expect(p.placeholders).toContainEqual({ path: path.join(agyDir, 'settings.json'), kind: 'file', content: '{}\n' });
+    expect(p.placeholders).toContainEqual({ path: path.join(agyDir, 'statusline.js'), kind: 'file', content: '' });
+    expect(p.readOnly).toContain(path.join(agyDir, 'settings.json'));
+    expect(p.readOnly).toContain(path.join(agyDir, 'statusline.js'));
   });
 
   it('a login file that is a symbolic link is refused: the bind would land where it points', () => {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as zlib from 'node:zlib';
 import type { HubDb } from '../db/types.js';
 import { sanitizeRemoteUrl } from '../util/remoteUrl.js';
+import { DEFAULT_SPOKE_ACTOR_KIND, type ActorKind } from '../util/actorKind.js';
 import { producerCheckOf } from './repoSettings.js';
 
 /**
@@ -296,13 +297,27 @@ function decideReusability(opts: {
  * allowlist the reusability decision is made against, and reading it outside
  * would let an admin's removal land between the read and the write.
  */
+export interface StoreReceiptOptions {
+  /** Producer actor kind ('human' for installation spokes, 'automation' / 'factory' for service-token ingestion). */
+  actorKind?: ActorKind;
+  /**
+   * When true (autonomous service-token ingestion), allow storing a receipt even if the
+   * repository has no `repo_settings` row yet. Such receipts are stored as non-reusable
+   * (`producer_not_allowed`) so CI skip trust is never granted for an unclaimed repo.
+   */
+  allowUnclaimedRepo?: boolean;
+}
+
 export async function storeReceipt(
   db: HubDb,
   orgId: string,
   installationId: string,
   body: unknown,
   capBytes: number,
+  opts?: StoreReceiptOptions,
 ): Promise<StoredReceipt> {
+  const actorKind = opts?.actorKind ?? DEFAULT_SPOKE_ACTOR_KIND;
+  const allowUnclaimedRepo = opts?.allowUnclaimedRepo === true;
   if (!body || typeof body !== 'object') throw new ReceiptError('invalid_receipt', 'receipt is required');
   const receipt = (body as { receipt?: unknown }).receipt;
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
@@ -357,13 +372,15 @@ export async function storeReceipt(
       'SELECT remote_url FROM repo_settings WHERE org_id = ? AND remote_url = ?',
       [orgId, remoteUrl],
     );
-    if (!settings) throw new ReceiptError('repo_unknown', 'this repository has no settings for this organisation');
+    if (!settings && !allowUnclaimedRepo) {
+      throw new ReceiptError('repo_unknown', 'this repository has no settings for this organisation');
+    }
 
     const inserted = await db.run(
       `INSERT OR IGNORE INTO receipts
          (id, org_id, remote_url, kind, installation_id, card_id, content_tree, command_revision,
-          body_json, body_hash, reusable, not_reusable_reason, report_gz_b64, report_bytes, received_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+          body_json, body_hash, reusable, not_reusable_reason, report_gz_b64, report_bytes, received_at, actor_kind)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)`,
       [
         id, orgId, remoteUrl, kind, installationId, cardId, contentTree, commandRevision,
         bodyJson, bodyHash,
@@ -373,14 +390,17 @@ export async function storeReceipt(
         // a report dropped for being big still says how big it was.
         report.bytes,
         at,
+        actorKind,
       ],
     );
 
     if (inserted.changes === 1) {
       // OUR row. The repository's producer rule as it stands inside the lock:
       // its allowlist, or under 'all' whether this installation is a live one
-      // of the org (RFC-002 Amendment 1).
-      const producerAllowed = (await producerCheckOf(db, orgId, remoteUrl, [installationId]))(installationId);
+      // of the org (RFC-002 Amendment 1). Unclaimed repos are never reusable.
+      const producerAllowed = settings
+        ? (await producerCheckOf(db, orgId, remoteUrl, [installationId]))(installationId)
+        : false;
       const overCap = report.overCap || report.tooBig;
       const decision = decideReusability({
         producerAllowed,

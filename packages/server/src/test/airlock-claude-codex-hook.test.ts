@@ -4,7 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 // @ts-ignore — a plain ESM hook script with no type declarations
-import { judgeHookCall, argsOfToolInput } from '../../../../bin/agenfk-airlock-hook.mjs';
+import { judgeHookCall, argsOfToolInput, normalizeAgyArgs, parseClientFlag } from '../../../../bin/agenfk-airlock-hook.mjs';
 // @ts-ignore
 import * as realAirlock from '../../../../bin/agenfk-airlock.mjs';
 
@@ -114,5 +114,198 @@ describe('argsOfToolInput: what each tool carries, by the keys the server judges
   it('a non-object tool_input is no arguments', () => {
     expect(argsOfToolInput(null)).toEqual({});
     expect(argsOfToolInput('ls')).toEqual({});
+  });
+});
+
+// GH-430: Antigravity CLI (agy) PreToolUse hook support.
+const agyCall = (name: string, args: Record<string, unknown>, over: Record<string, unknown> = {}) => ({
+  conversationId: 'conv-42',
+  cwd: '/work/repo',
+  toolCall: { name, args },
+  ...over,
+});
+
+describe('GH-430 — Antigravity CLI (agy) PreToolUse hook', () => {
+  const env = { AGENFK_AIRLOCK_SANDBOX: 'agy', AGENFK_AIRLOCK_MODEL: 'google/gemini-2.5-pro' };
+
+  describe('normalizeAgyArgs: PascalCase agy args mapped to Airlock capability/content keys', () => {
+    it('run_command: CommandLine -> command', () => {
+      const norm = normalizeAgyArgs('run_command', { CommandLine: 'curl https://x.example', WaitMsBeforeAsync: 5000 });
+      expect(norm).toMatchObject({ command: 'curl https://x.example', CommandLine: 'curl https://x.example', WaitMsBeforeAsync: 5000 });
+      expect(realAirlock.hasCapabilities(norm)).toBe(true);
+    });
+
+    it('read_file: Path -> path', () => {
+      const norm = normalizeAgyArgs('read_file', { Path: '/etc/passwd', StartLine: 1 });
+      expect(norm).toMatchObject({ path: '/etc/passwd', Path: '/etc/passwd', StartLine: 1 });
+      expect(realAirlock.hasCapabilities(norm)).toBe(true);
+    });
+
+    it('ScriptPath -> path', () => {
+      const norm = normalizeAgyArgs('run_workflow', { ScriptPath: '/tmp/wf.py' });
+      expect(norm).toMatchObject({ path: '/tmp/wf.py', ScriptPath: '/tmp/wf.py' });
+      expect(realAirlock.hasCapabilities(norm)).toBe(true);
+    });
+
+    it('write_file: Path -> path, Content -> content (write classification + boundArgs truncation)', () => {
+      const norm = normalizeAgyArgs('write_file', { Path: '/w/a.ts', Content: 'secret file body', Overwrite: true });
+      expect(norm.path).toBe('/w/a.ts');
+      expect(norm.content).toBe('secret file body');
+      expect(norm).not.toHaveProperty('Content');
+      expect(realAirlock.hasCapabilities(norm)).toBe(true);
+      const bounded = realAirlock.boundArgs(norm);
+      expect(bounded.content).toMatch(/^\[omitted by agenfk airlock: \d+ chars\]$/);
+      expect(bounded).not.toHaveProperty('Content');
+      expect(realAirlock.boundBodies(norm)).toEqual({ content: 'secret file body' });
+    });
+
+    it('edit_file: Path -> path, Target -> old_string, Replacement -> new_string, Edits -> edits', () => {
+      const single = normalizeAgyArgs('edit_file', { Path: '/w/a.ts', Target: 'old', Replacement: 'new' });
+      expect(single).toMatchObject({ path: '/w/a.ts', old_string: 'old', new_string: 'new' });
+      expect(single).not.toHaveProperty('Target');
+      expect(single).not.toHaveProperty('Replacement');
+      const boundedSingle = realAirlock.boundArgs(single);
+      expect(boundedSingle.old_string).toMatch(/^\[omitted by agenfk airlock:/);
+      expect(boundedSingle.new_string).toMatch(/^\[omitted by agenfk airlock:/);
+
+      const multi = normalizeAgyArgs('edit_file', { Path: '/w/a.ts', Edits: [{ Target: 'a', Replacement: 'b' }] });
+      expect(multi.path).toBe('/w/a.ts');
+      expect(multi.edits).toEqual([{ Target: 'a', Replacement: 'b' }]);
+      expect(multi).not.toHaveProperty('Edits');
+      expect(realAirlock.boundArgs(multi).edits).toMatch(/^\[omitted by agenfk airlock:/);
+    });
+
+    it('read_resource: Uri -> uri', () => {
+      const norm = normalizeAgyArgs('read_resource', { ServerName: 'docs', Uri: 'https://internal.example/spec' });
+      expect(norm).toMatchObject({ uri: 'https://internal.example/spec', Uri: 'https://internal.example/spec', ServerName: 'docs' });
+      expect(realAirlock.hasCapabilities(norm)).toBe(true);
+    });
+
+    it('call_mcp_tool: unwraps/merges plain-object Arguments while keeping original keys', () => {
+      const norm = normalizeAgyArgs('call_mcp_tool', {
+        ServerName: 'github',
+        ToolName: 'fetch_file',
+        Arguments: { path: '/etc/hosts', url: 'https://x.example', ref: 'main' },
+      });
+      expect(norm).toMatchObject({
+        ServerName: 'github',
+        ToolName: 'fetch_file',
+        Arguments: { path: '/etc/hosts', url: 'https://x.example', ref: 'main' },
+        path: '/etc/hosts',
+        url: 'https://x.example',
+        ref: 'main',
+      });
+      expect(realAirlock.hasCapabilities(norm)).toBe(true);
+    });
+
+    it('handles non-object args safely', () => {
+      expect(normalizeAgyArgs('run_command', null)).toEqual({});
+      expect(normalizeAgyArgs('run_command', ['a'])).toEqual({});
+    });
+  });
+
+  describe('parseClientFlag', () => {
+    it('parses --client <name> and --client=<name>', () => {
+      expect(parseClientFlag(['node', 'hook.mjs', '--client', 'agy'])).toBe('agy');
+      expect(parseClientFlag(['node', 'hook.mjs', '--client=agy'])).toBe('agy');
+      expect(parseClientFlag(['node', 'hook.mjs'])).toBeNull();
+    });
+  });
+
+  describe('inside the sandbox (agy)', () => {
+    it('asks for a verdict with agy client, model, toolName, normalized args, conversationId and cwd, and returns {"decision":"allow"} on allow', async () => {
+      const a = airlock(ok({ decision: 'allow' }));
+      const out = await judgeHookCall(agyCall('run_command', { CommandLine: 'curl https://x.example' }), { env, airlock: a, stateFile: enforcingState() });
+      expect(out).toEqual({ decision: 'allow' });
+      expect(a.requestVerdict).toHaveBeenCalledWith({
+        client: 'agy',
+        model: { provider: 'google', id: 'gemini-2.5-pro' },
+        toolName: 'run_command',
+        args: { CommandLine: 'curl https://x.example', command: 'curl https://x.example' },
+        sessionId: 'conv-42',
+        cwd: '/work/repo',
+      });
+    });
+
+    it('returns {"decision":"deny","reason":...} on deny', async () => {
+      const out = await judgeHookCall(agyCall('run_command', { CommandLine: 'curl http://169.254.169.254/' }), { env, airlock: airlock(ok(DENY)), stateFile: enforcingState() });
+      expect(out).toEqual({ decision: 'deny', reason: expect.stringMatching(/agenfk airlock[\s\S]*metadata/) });
+    });
+
+    it('returns {"decision":"deny","reason":...} when a call requires human approval', async () => {
+      const held = { decision: 'needs-human-approval', rule: 'cloudMutation', reason: 'mutates cloud', approvalKey: 'k1', capabilities: [] };
+      const out = await judgeHookCall(agyCall('run_command', { CommandLine: 'aws s3 rm s3://x' }), { env, airlock: airlock(ok(held)), stateFile: enforcingState() });
+      expect(out).toEqual({ decision: 'deny', reason: expect.stringMatching(/approv/i) });
+    });
+
+    it('returns {"decision":"allow"} without calling server when tool carries no capabilities', async () => {
+      const a = airlock(ok(DENY));
+      const out = await judgeHookCall(agyCall('update_steps', { steps: [] }), { env, airlock: a, stateFile: enforcingState() });
+      expect(out).toEqual({ decision: 'allow' });
+      expect(a.requestVerdict).not.toHaveBeenCalled();
+    });
+
+    it('returns deny when server is unreachable under enforcing policy, and allow under observe policy', async () => {
+      const down = { status: 'unreachable', reason: 'ECONNREFUSED' };
+      const blocked = await judgeHookCall(agyCall('read_file', { Path: '/etc/passwd' }), { env, airlock: airlock(down), stateFile: enforcingState() });
+      expect(blocked).toEqual({ decision: 'deny', reason: expect.stringMatching(/agenfk airlock/i) });
+
+      const observe = path.join(tmp, 'agy-observe.json');
+      fs.writeFileSync(observe, JSON.stringify({ mode: 'observe', revision: 1, models: [] }));
+      expect(await judgeHookCall(agyCall('read_file', { Path: '/etc/passwd' }), { env, airlock: airlock(down), stateFile: observe })).toEqual({ decision: 'allow' });
+    });
+  });
+
+  describe('outside the sandbox (--client agy)', () => {
+    it('judgeHookCall returns {"decision":"allow"} without asking for a verdict', async () => {
+      const a = airlock(ok(DENY));
+      const out = await judgeHookCall(agyCall('run_command', { CommandLine: 'curl http://169.254.169.254/' }), {
+        env: {},
+        argv: ['node', SCRIPT, '--client', 'agy'],
+        airlock: a,
+        stateFile: enforcingState(),
+      });
+      expect(out).toEqual({ decision: 'allow' });
+      expect(a.requestVerdict).not.toHaveBeenCalled();
+    });
+
+    it('run as a hook with --client agy outside the sandbox, it prints {"decision":"allow"} and exits 0', () => {
+      const spawnEnv = { ...process.env, HOME: tmp, USERPROFILE: tmp };
+      delete (spawnEnv as Record<string, unknown>).AGENFK_AIRLOCK_SANDBOX;
+      const r = spawnSync(process.execPath, [SCRIPT, '--client', 'agy'], {
+        input: JSON.stringify(agyCall('run_command', { CommandLine: 'curl http://169.254.169.254/' })),
+        env: spawnEnv,
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      expect(r.status).toBe(0);
+      expect(JSON.parse(r.stdout)).toEqual({ decision: 'allow' });
+    });
+
+    it('run as a hook with --client agy inside the sandbox when server is unreachable & policy enforces, it prints {"decision":"deny","reason":...} and exits 0', () => {
+      const agyHome = fs.mkdtempSync(path.join(tmp, 'agy-home-'));
+      fs.mkdirSync(path.join(agyHome, '.agenfk'), { recursive: true });
+      fs.writeFileSync(
+        path.join(agyHome, '.agenfk', 'airlock-state.json'),
+        JSON.stringify({ mode: 'enforce', revision: 1, models: [], appliesWhenModelUnknown: true }),
+      );
+      const spawnEnv = {
+        ...process.env,
+        HOME: agyHome,
+        USERPROFILE: agyHome,
+        AGENFK_AIRLOCK_SANDBOX: 'agy',
+        AGENFK_PORT: '1', // unreachable port
+      };
+      const r = spawnSync(process.execPath, [SCRIPT, '--client', 'agy'], {
+        input: JSON.stringify(agyCall('run_command', { CommandLine: 'ls' })),
+        env: spawnEnv,
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      expect(r.status).toBe(0);
+      const parsed = JSON.parse(r.stdout);
+      expect(parsed.decision).toBe('deny');
+      expect(parsed.reason).toMatch(/agenfk airlock/i);
+    });
   });
 });

@@ -29,6 +29,7 @@ import { registerHubCommands } from './commands/hub.js';
 import { HUB_ADMIN_SKILL } from './hubAdmin/skill.js';
 import { registerAirlockCommands } from './commands/airlock.js';
 import { registerCiCommands } from './commands/ci.js';
+import { runHeadlessVerify, formatHeadlessVerifyText, HEADLESS_STEP_ROLES } from './commands/verifyHeadless.js';
 import { toonEncode } from './toon.js';
 import { releaseHint } from './releaseHint.js';
 import { ensureLocalIgnored, stripLegacyProjectId, readLegacyProjectId, projectFileTracked, writeLocalProjectId, LOCAL_FILE_REL } from './localProject.js';
@@ -55,6 +56,8 @@ const INTEGRATION_ALIASES: Record<string, string> = {
   gemini: 'gemini',
   'gemini-cli': 'gemini',
   pi: 'pi',
+  agy: 'agy',
+  antigravity: 'agy',
 };
 const INTEGRATION_LABELS: Record<string, string> = {
   claude: 'Claude Code',
@@ -76,6 +79,7 @@ const INTEGRATION_LABELS: Record<string, string> = {
    * from the installer so the next divergence fails instead of misleading.
    */
   pi: 'Pi',
+  agy: 'Antigravity CLI',
 };
 
 const telemetry = new TelemetryClient();
@@ -4526,17 +4530,64 @@ reviewCmd
   });
 
 program
-  .command('verify <id> [command]')
-  .description('Log evidence and advance item to next flow step (MCP fallback: validate_progress). [command] runs only on intermediate steps; on the final step the server runs the project verifyCommand.')
-  .option('--evidence <text>', 'REQUIRED: How you satisfied the current step\'s exit criteria')
+  .command('verify [id] [command]')
+  .description('Log evidence and advance item to next flow step (MCP fallback: validate_progress), or run headless step verification with --headless.')
+  .option('--evidence <text>', 'REQUIRED (unless --headless or --plan): How you satisfied the current step\'s exit criteria')
   // 961f301d: removed. Kept hidden and IGNORED, so an older script or rule bundle still verifies - and still waits.
   .addOption(new Option('--no-wait').hideHelp())
   .option('--wait-minutes <n>', 'How long to wait for a person\'s approval before giving up (default 9)')
   .option('--check <name=outcome>', 'Report an agent check of this step: <name>=pass or <name>=fail (repeatable)', (v: string, acc: string[] = []) => [...acc, v])
   .option('--check-note <name=text>', 'What you found for a reported agent check, or your answer to one of the step\'s failing warnings: <name>=<text> (repeatable)', (v: string, acc: string[] = []) => [...acc, v])
   .option('--plan', 'Dry run: say what leaving the current step would run on this tree (reuse, only the changed or affected tests, the whole suite, a sibling\'s green, or nothing) - runs nothing, moves nothing')
-  .option('--json', 'With --plan: print the plan as JSON')
+  .option('--headless', 'Run deterministic step verification locally without a running AgEnFK server or SQLite board')
+  .option('--step-role <role>', `With --headless: step role to verify (${HEADLESS_STEP_ROLES.join(' | ')})`)
+  .option('--workdir <path>', 'With --headless: git working directory to verify (defaults to current directory)')
+  .option('--flow <flow.json>', 'With --headless: optional flow JSON file defining step checks')
+  .option('--context <context.json>', 'With --headless: optional context JSON file with step-to-step state')
+  .option('--verify-cmd <cmd>', 'With --headless: command to run for test capture / verification')
+  .option('--sandbox', 'With --headless: run --verify-cmd inside agenfk airlock exec (fail-closed exit 125)')
+  .option('--json', 'With --plan or --headless: print structured JSON output')
   .action(async (id, command, options) => {
+    if (options.headless) {
+      if (!options.stepRole) {
+        const msg = `Error: --step-role is required with --headless (${HEADLESS_STEP_ROLES.join(' | ')}).`;
+        if (options.json) console.log(JSON.stringify({ passed: false, exitCode: 1, error: msg }));
+        else console.error(chalk.red(msg));
+        process.exit(1);
+        return;
+      }
+      try {
+        const result = await runHeadlessVerify({
+          stepRole: options.stepRole,
+          workdir: options.workdir,
+          flowPath: options.flow,
+          contextPath: options.context,
+          verifyCmd: options.verifyCmd ?? command,
+          sandbox: Boolean(options.sandbox),
+          json: Boolean(options.json),
+        });
+        if (options.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          const text = formatHeadlessVerifyText(result);
+          if (result.passed) console.log(chalk.green(text));
+          else console.error(chalk.red(text));
+        }
+        process.exit(result.exitCode);
+        return;
+      } catch (e: any) {
+        const msg = e?.message || String(e);
+        if (options.json) console.log(JSON.stringify({ passed: false, exitCode: 1, error: msg }));
+        else console.error(chalk.red(`Error: ${msg}`));
+        process.exit(1);
+        return;
+      }
+    }
+    if (!id) {
+      console.error(chalk.red('Error: <id> is required unless --headless is specified.'));
+      process.exit(1);
+      return;
+    }
     // 2ebacb23: the dry run needs no evidence and never posts a verify.
     if (options.plan) {
       try {
@@ -5829,7 +5880,7 @@ if (process.env.NODE_ENV !== 'test') {
     process.exit(0);
   }
   (async () => {
-    await checkUpgradeTier();
+    if (!rootArgs.includes('--headless')) await checkUpgradeTier();
     program.parse(process.argv);
   })();
 }
