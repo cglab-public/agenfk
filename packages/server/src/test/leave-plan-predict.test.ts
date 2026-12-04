@@ -233,6 +233,43 @@ describe('GET /items/:id/leave-plan?predict=1', () => {
     expect(p.prediction.advice).toMatch(/lib\.js/);
   });
 
+  it('predicts affected-tests for Python .py changes and falls back to full on whole-suite files, deleted files, and surface paths', async () => {
+    const t = await setup();
+    const pid = (await storage.getItem(t.id) as any).projectId;
+    const proj: any = await storage.getProject(pid);
+    await storage.updateProject(pid, {
+      testReport: { ...proj.testReport, surface: ['tests/helpers'], relatedCommand: 'pytest --testmon --junitxml=report.xml {files}' },
+    } as never);
+    fs.mkdirSync(path.join(t.repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(t.repo, 'tests/helpers'), { recursive: true });
+    fs.writeFileSync(path.join(t.repo, 'src/app.py'), 'x = 1\n');
+    fs.writeFileSync(path.join(t.repo, 'tests/conftest.py'), '# conf\n');
+    fs.writeFileSync(path.join(t.repo, 'tests/helpers/factory.py'), 'def make(): return 1\n');
+    gitSync(t.repo, 'add', '.');
+    gitSync(t.repo, 'commit', '-qm', 'python files');
+    await enterTests(t);
+
+    fs.writeFileSync(path.join(t.repo, 'src/app.py'), 'x = 2\n');
+    const pyPlan = await predict(t.id);
+    expect(pyPlan.narrowing).toContain('affected-tests');
+    expect(pyPlan.prediction).toMatchObject({ mode: 'affected-tests', files: ['src/app.py'] });
+    expect(pyPlan.prediction.advice).toMatch(/src\/app\.py/);
+
+    // Surface helper change -> full suite
+    fs.writeFileSync(path.join(t.repo, 'tests/helpers/factory.py'), 'def make(): return 2\n');
+    expect((await predict(t.id)).prediction.mode).toBe('full');
+    gitSync(t.repo, 'checkout', '--', 'tests/helpers/factory.py');
+
+    // conftest.py change -> full suite
+    fs.writeFileSync(path.join(t.repo, 'tests/conftest.py'), '# updated\n');
+    expect((await predict(t.id)).prediction.mode).toBe('full');
+    gitSync(t.repo, 'checkout', '--', 'tests/conftest.py');
+
+    // Deleted .py file -> full suite
+    fs.rmSync(path.join(t.repo, 'src/app.py'));
+    expect((await predict(t.id)).prediction.mode).toBe('full');
+  });
+
   it('a final step with a capture but no verify command: predicts the capture, then the refusal - not "nothing"', async () => {
     const f = await agent().post('/flows').send({ name: `pr-${++seq}`, steps: [s('START', 0, { isAnchor: true }), s('PLAN', 1), s('TEST', 2, { role: 'testing' }), s('END', 3, { isAnchor: true })] });
     const t = await setup();

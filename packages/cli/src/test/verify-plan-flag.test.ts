@@ -79,4 +79,22 @@ describe('agenfk verify --plan', () => {
     const json = JSON.parse(text.split('\n').find(l => l.startsWith('{')) ?? 'null');
     expect(json).toMatchObject({ runs: 'suite', prediction: { mode: 'test-files' } });
   });
+
+  it('--plan --json reports affected-tests narrowing and changed .py files for Python projects', async () => {
+    mockedAxios.get.mockResolvedValueOnce({
+      data: {
+        ...PLAN,
+        narrowing: ['affected-tests', 'reuse'],
+        prediction: {
+          mode: 'affected-tests',
+          files: ['src/service.py'],
+          advice: 'On this tree it would run only the tests the related-tests command picks for the changed files src/service.py.',
+        },
+      },
+    } as any);
+    const text = await run('--plan', '--json');
+    const json = JSON.parse(text.split('\n').find(l => l.startsWith('{')) ?? 'null');
+    expect(json.narrowing).toContain('affected-tests');
+    expect(json.prediction).toMatchObject({ mode: 'affected-tests', files: ['src/service.py'] });
+  });
 });

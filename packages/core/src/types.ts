@@ -632,6 +632,12 @@ export interface TestReportSetting {
    * over its entry results; without it, the whole suite.
    */
   relatedCommand?: string;
+  /**
+   * Optional list of source file extensions (e.g. `[".py"]` or `[".go"]`) that
+   * `relatedCommand` can trace through imports. When omitted, defaults to
+   * JS/TS and Python (`GRAPH_FILE`).
+   */
+  relatedExtensions?: string[];
 }
 
 /**
