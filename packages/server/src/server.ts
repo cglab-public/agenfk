@@ -3903,7 +3903,7 @@ async function recordDeclaredVerifyCommand(projectId: string, selected?: string 
 // ── Test reports and step records (CGLAB-379) ────────────────────────────────
 
 const TEST_REPORT_FORMATS = new Set(['vitest-json', 'junit-xml']);
-type TestReportSetting = { format: string; command: string; reportPath: string | string[]; surface?: string[]; reuseIgnore?: string[]; relatedCommand?: string };
+type TestReportSetting = { format: string; command: string; reportPath: string | string[]; surface?: string[]; reuseIgnore?: string[]; relatedCommand?: string; sandbox?: boolean };
 /**
  * d26832d6 #6: a project may write several reports (a pytest suite and a
  * vitest suite, each its own JUnit file); they are read as one. A single path
@@ -3928,7 +3928,7 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
   if (Object.prototype.hasOwnProperty.call(body, 'testReport') && body.testReport === null) {
     next = null;
   } else {
-    const { format, command, reportPath, surface, reuseIgnore, relatedCommand } = body;
+    const { format, command, reportPath, surface, reuseIgnore, relatedCommand, sandbox } = body;
     const text = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
     const paths = Array.isArray(reportPath) ? reportPath : [reportPath];
     if (!TEST_REPORT_FORMATS.has(format) || !text(command) || !paths.length || !paths.every(text)) {
@@ -3945,7 +3945,11 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
     if (relatedCommand !== undefined && !(text(relatedCommand) && String(relatedCommand).includes('{files}'))) {
       return res.status(400).json({ error: 'testReport.relatedCommand must be the runner\'s related-tests command with {files} where the changed files go, e.g. "npx vitest related --run {files}".' });
     }
-    next = { format, command, reportPath: paths.length === 1 ? paths[0] : paths, ...(surface !== undefined ? { surface } : {}), ...(reuseIgnore !== undefined ? { reuseIgnore } : {}), ...(relatedCommand !== undefined ? { relatedCommand } : {}) };
+    // GH-438: declarative Airlock sandboxing around the (optionally narrowed) test command.
+    if (sandbox !== undefined && typeof sandbox !== 'boolean') {
+      return res.status(400).json({ error: 'testReport.sandbox must be a boolean (true to wrap the test command in agenfk airlock exec at execution time).' });
+    }
+    next = { format, command, reportPath: paths.length === 1 ? paths[0] : paths, ...(surface !== undefined ? { surface } : {}), ...(reuseIgnore !== undefined ? { reuseIgnore } : {}), ...(relatedCommand !== undefined ? { relatedCommand } : {}), ...(sandbox ? { sandbox: true } : {}) };
   }
   const before: any = await storage.getProject(req.params.id);
   if (!before) return res.status(404).json({ error: "Project not found" });
@@ -3956,7 +3960,7 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
     ...(changed ? { testReportChanges: [...(before.testReportChanges ?? []), { from: previous, to: next, at: new Date().toISOString() }] } : {}),
   } as any);
   if (changed) {
-    const shown = (t: TestReportSetting | null) => (t ? `${t.format} from \`${t.command}\` (${reportPathsOf(t).join(', ')})${t.surface?.length ? `, test paths ${t.surface.join(', ')}` : ''}` : '(none)');
+    const shown = (t: TestReportSetting | null) => (t ? `${t.format} from \`${t.command}\` (${reportPathsOf(t).join(', ')})${t.surface?.length ? `, test paths ${t.surface.join(', ')}` : ''}${t.sandbox ? ', sandboxed (airlock exec)' : ''}` : '(none)');
     await noteGateChangeOnCards(before, 'Project test report changed', `From ${shown(previous)} to ${shown(next)}. Checks that read per-test results now use it.`);
   }
   io.emit('items_updated');
@@ -5589,6 +5593,8 @@ async function runAndRead(item: any, root: string, setting: TestReportSetting | 
     command, root,
     // ...and read from the same reports: a green that read one of two never stands for both (d26832d6 review).
     ...(setting ? { reportPaths: reportPathsOf(setting) } : {}),
+    // GH-438: record whether the project's declarative Airlock sandbox was enabled for this capture.
+    ...(setting?.sandbox ? { sandbox: true } : {}),
   };
   // Inside the tree lexically AND through symlinks: a report path is never a
   // way to delete or read a file somewhere else.
@@ -5628,10 +5634,25 @@ async function runAndRead(item: any, root: string, setting: TestReportSetting | 
       opts?.onOutput?.(`[agenfk] ${lazy.changed.length} file(s) changed since this step began: running the tests they affect over the entry results\n`);
     } else opts?.onOutput?.(`[agenfk] only test files changed since this step began: running ${lazy.ran.length} of them over the entry results\n`);
   }
-  // SX-3: in the Airlock sandbox when an Airlock sandbox touched this card's tree and the policy enforces.
-  const airlockRun = await airlockCommandFor(airlockRunDeps, item.id, lazy ? lazy.command : command, root);
-  if (airlockRun.sandboxed) opts?.onOutput?.('[agenfk] An Airlock sandbox touched this card, so this run is in the Airlock sandbox (agenfk airlock exec).\n');
+  // SX-3 / GH-438: in the Airlock sandbox when project testReport.sandbox is enabled,
+  // or when an Airlock sandbox touched this card's tree and the policy enforces.
+  // Narrowing (`lazy.command`) has already run on the clean command; wrap it only here.
+  const forceSandbox = setting?.sandbox === true;
+  const airlockRun = await airlockCommandFor(airlockRunDeps, item.id, lazy ? lazy.command : command, root, {
+    forceSandbox,
+    projectId: item.projectId,
+  });
+  if (airlockRun.sandboxed) {
+    opts?.onOutput?.(forceSandbox
+      ? '[agenfk] Project testReport.sandbox is enabled, so this run is in the Airlock sandbox (agenfk airlock exec).\n'
+      : '[agenfk] An Airlock sandbox touched this card, so this run is in the Airlock sandbox (agenfk airlock exec).\n');
+  }
   record.exitCode = await runForExitCode(airlockRun.command, root, verifyMaxMs(), opts?.onOutput);
+  if (airlockRun.refused) {
+    // Fail-closed: never fall back from a lazy run to a second refused full-suite run.
+    record.parseError = airlockRun.refused;
+    return record;
+  }
   // de5e5a03: one read for the fence AND everything the record says the run saw - a later read may see a later tree.
   const after = treeContentRead(root, owned, git);
   const stateAfter = after?.state ?? null;
@@ -5791,6 +5812,7 @@ function resurfacedGreen(candidates: any[], setting: TestReportSetting, root: st
   const sameRun = (r: any) => r?.kind === 'capture' && r.root === root && r.available === true && !r.reusedFrom && !r.lazy && capturedGreen(r)
     && r.command === setting.command && r.format === setting.format && r.surfaceScope === 'declared' && Array.isArray(r.tests)
     && JSON.stringify(r.reportPaths ?? null) === JSON.stringify(reportPathsOf(setting))
+    && Boolean(r.sandbox) === Boolean(setting.sandbox)
     && ((sha !== null && r.clean === true && r.head === sha) || (state !== null && stateOfRecord(r) === state) || (suite !== null && suiteStateOfRecord(r) === suite));
   let best: { card: any; r: any } | null = null;
   for (const card of candidates) for (const r of [...(card.stepRecords ?? []), ...(card.supersededRecords ?? [])]) if (sameRun(r) && (!best || String(r.at) > String(best.r.at))) best = { card, r };
@@ -5817,7 +5839,8 @@ function isOwnRun(r: any, setting: TestReportSetting, root: string): boolean {
 function ranAsSetNow(r: any, setting: TestReportSetting): boolean {
   return r.command === setting.command && r.format === setting.format && r.surfaceScope === 'declared'
     && JSON.stringify(r.reportPaths ?? null) === JSON.stringify(reportPathsOf(setting))
-    && JSON.stringify(r.surfaceDeclared ?? []) === JSON.stringify(setting.surface ?? []);
+    && JSON.stringify(r.surfaceDeclared ?? []) === JSON.stringify(setting.surface ?? [])
+    && Boolean(r.sandbox) === Boolean(setting.sandbox);
 }
 
 /**
@@ -9707,6 +9730,8 @@ export interface LeavePlan {
   refuses?: typeof NO_VERIFY_COMMAND | 'COMMAND_UNREADABLE' | 'DEFERRED_CHILD_UNMERGED' | 'NO_TREE';
   /** How a run may be smaller than the whole suite: 'affected-tests' (a related-tests command), 'reuse' (an unchanged tree's green). */
   narrowing: string[];
+  /** GH-438: true when the command is wrapped in `agenfk airlock exec` at execution time via project `testReport.sandbox`. */
+  sandboxed?: boolean;
   /** One line for the agent. */
   advice: string;
 }
@@ -9791,6 +9816,7 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
     ...(closesOnCapture ? { closesOnCapture: true } : {}),
     ...(toParent ? { deferredTo: { id: toParent.id, title: toParent.title } } : {}),
     waitsOnPerson: waiting, ...(held ? { held } : {}), ...(refuses ? { refuses } : {}), narrowing,
+    ...(runs !== 'nothing' && project?.testReport?.sandbox ? { sandboxed: true } : {}),
     advice: parts.join(' '),
   };
 }
@@ -11201,9 +11227,18 @@ async function handleValidateProgress(itemId: string, command: string | undefine
   // occurrence with no recovery short of a restart. capture.end() is idempotent
   // and owns the close.
   let settledCapture: CapturedOutput | null = null;
-  // SX-3: in the Airlock sandbox when an Airlock sandbox touched this card's tree and the policy enforces.
-  const airlockRun = await airlockCommandFor(airlockRunDeps, itemId, resolvedCommand, runRoot ?? process.cwd());
-  if (airlockRun.sandboxed) capture.note('[agenfk] An Airlock sandbox touched this card, so this command runs in the Airlock sandbox (agenfk airlock exec).\n');
+  // SX-3 / GH-438: in the Airlock sandbox when project testReport.sandbox is enabled,
+  // or when an Airlock sandbox touched this card's tree and the policy enforces.
+  const forceSandbox = project?.testReport?.sandbox === true;
+  const airlockRun = await airlockCommandFor(airlockRunDeps, itemId, resolvedCommand, runRoot ?? process.cwd(), {
+    forceSandbox,
+    projectId: item.projectId,
+  });
+  if (airlockRun.sandboxed) {
+    capture.note(forceSandbox
+      ? '[agenfk] Project testReport.sandbox is enabled, so this command runs in the Airlock sandbox (agenfk airlock exec).\n'
+      : '[agenfk] An Airlock sandbox touched this card, so this command runs in the Airlock sandbox (agenfk airlock exec).\n');
+  }
   const { captured, code, timedOut, signal, spawnError } = await (async () => {
    try {
     return await new Promise<{

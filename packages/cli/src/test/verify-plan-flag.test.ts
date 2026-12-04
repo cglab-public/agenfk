@@ -79,4 +79,11 @@ describe('agenfk verify --plan', () => {
     const json = JSON.parse(text.split('\n').find(l => l.startsWith('{')) ?? 'null');
     expect(json).toMatchObject({ runs: 'suite', prediction: { mode: 'test-files' } });
   });
+
+  it('GH-438: --plan --json reports sandboxed: true alongside test-files narrowing', async () => {
+    mockedAxios.get.mockResolvedValueOnce({ data: { ...PLAN, sandboxed: true } } as any);
+    const text = await run('--plan', '--json');
+    const json = JSON.parse(text.split('\n').find(l => l.startsWith('{')) ?? 'null');
+    expect(json).toMatchObject({ runs: 'suite', sandboxed: true, prediction: { mode: 'test-files', files: ['b.test.js'] } });
+  });
 });

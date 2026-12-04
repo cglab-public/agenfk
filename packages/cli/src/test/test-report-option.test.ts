@@ -202,3 +202,42 @@ describe('agenfk update-project --test-report-related-command (a36047ea)', () =>
   });
 });
 
+describe('agenfk update-project --test-report-sandbox (GH-438)', () => {
+  it('exposes the option', () => {
+    const cmd = program.commands.find(c => c.name() === 'update-project');
+    expect((cmd as any).options.map((o: any) => o.long)).toContain('--test-report-sandbox');
+  });
+
+  it('"on" enables sandbox, keeping the rest of the stored setting', async () => {
+    withToken();
+    mockedAxios.get.mockResolvedValue({ data: { id: PROJECT, testReport: stored } });
+    mockedAxios.put.mockResolvedValue({ data: { id: PROJECT } });
+    await program.parseAsync(['node', 'agenfk', 'update-project', PROJECT, '--test-report-sandbox', 'on']);
+    expect(sentTestReport()?.[1]).toEqual({ ...stored, sandbox: true });
+  });
+
+  it('"off" clears sandbox', async () => {
+    withToken();
+    mockedAxios.get.mockResolvedValue({ data: { id: PROJECT, testReport: { ...stored, sandbox: true } } });
+    mockedAxios.put.mockResolvedValue({ data: { id: PROJECT } });
+    await program.parseAsync(['node', 'agenfk', 'update-project', PROJECT, '--test-report-sandbox', 'off']);
+    expect(sentTestReport()?.[1]).toEqual(stored);
+  });
+
+  it('changing the command keeps sandbox enabled', async () => {
+    withToken();
+    mockedAxios.get.mockResolvedValue({ data: { id: PROJECT, testReport: { ...stored, sandbox: true } } });
+    mockedAxios.put.mockResolvedValue({ data: { id: PROJECT } });
+    await program.parseAsync(['node', 'agenfk', 'update-project', PROJECT, '--test-report-command', 'pytest -q --junitxml=r.xml']);
+    expect(sentTestReport()?.[1]).toEqual({ ...stored, command: 'pytest -q --junitxml=r.xml', sandbox: true });
+  });
+
+  it('rejects invalid values before sending anything', async () => {
+    withToken();
+    mockedAxios.get.mockResolvedValue({ data: { id: PROJECT, testReport: stored } });
+    await program.parseAsync(['node', 'agenfk', 'update-project', PROJECT, '--test-report-sandbox', 'maybe']);
+    expect(sentTestReport()).toBeUndefined();
+    expect(outputText()).toMatch(/--test-report-sandbox must be on or off/);
+  });
+});
+

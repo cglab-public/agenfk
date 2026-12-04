@@ -632,6 +632,13 @@ export interface TestReportSetting {
    * over its entry results; without it, the whole suite.
    */
   relatedCommand?: string;
+  /**
+   * GH-438: wrap the test command (after `withTestFiles()` / `relatedPlan()`
+   * narrowing) in `agenfk airlock exec --cwd <root> -- <cmd>` at execution
+   * time (fail-closed if Airlock is unavailable), keeping `command` a clean
+   * runner invocation so narrowing still applies.
+   */
+  sandbox?: boolean;
 }
 
 /**

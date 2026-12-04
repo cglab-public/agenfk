@@ -60,40 +60,65 @@ const refusedLine = (why: string, platform: NodeJS.Platform): AirlockRun => {
   return { command, sandboxed: false, refused: why };
 };
 
-export async function airlockCommandFor(deps: AirlockRunDeps, itemId: string | null | undefined, command: string, cwd: string): Promise<AirlockRun> {
+export interface AirlockCommandOpts {
+  /**
+   * GH-438: declaratively require Airlock sandboxing (e.g. `testReport.sandbox: true`),
+   * independent of whether an Airlock sandbox previously touched the card or the
+   * policy mode is `enforce`. Still fails closed (exit 125) if Airlock is unavailable.
+   */
+  forceSandbox?: boolean;
+  /** Optional project id override when the caller already knows it. */
+  projectId?: string | null;
+}
+
+export async function airlockCommandFor(
+  deps: AirlockRunDeps,
+  itemId: string | null | undefined,
+  command: string,
+  cwd: string,
+  opts?: AirlockCommandOpts,
+): Promise<AirlockRun> {
   const plain: AirlockRun = { command, sandboxed: false };
   const platform = deps.platform ?? process.platform;
   const refuse = (why: string): AirlockRun => refusedLine(why, platform);
-  if (!itemId) return plain;
-  let covered: boolean;
-  try {
-    covered = await airlockTreeCovered(deps.storage(), itemId);
-  } catch (e) {
-    // Coverage could not be read: the card may well be covered, so not plain.
-    return refuse(`Could not tell whether an Airlock sandbox touched this card (${(e as Error)?.message ?? e}).`);
+  const forceSandbox = opts?.forceSandbox === true;
+  if (!forceSandbox) {
+    if (!itemId) return plain;
+    let covered: boolean;
+    try {
+      covered = await airlockTreeCovered(deps.storage(), itemId);
+    } catch (e) {
+      // Coverage could not be read: the card may well be covered, so not plain.
+      return refuse(`Could not tell whether an Airlock sandbox touched this card (${(e as Error)?.message ?? e}).`);
+    }
+    if (!covered) return plain;
+    let mode: AirlockMode;
+    try {
+      mode = await deps.effectiveMode();
+    } catch (e) {
+      return refuse(`An Airlock sandbox touched this card, and the Airlock policy could not be read (${(e as Error)?.message ?? e}).`);
+    }
+    if (mode !== 'enforce') return plain;
   }
-  if (!covered) return plain;
-  let mode: AirlockMode;
-  try {
-    mode = await deps.effectiveMode();
-  } catch (e) {
-    return refuse(`An Airlock sandbox touched this card, and the Airlock policy could not be read (${(e as Error)?.message ?? e}).`);
-  }
-  if (mode !== 'enforce') return plain;
+  const reasonPrefix = forceSandbox
+    ? 'Project testReport.sandbox is enabled'
+    : 'An Airlock sandbox touched this card and the policy enforces';
   if (platform === 'win32') {
-    return refuse('An Airlock sandbox touched this card and the policy enforces, but Airlock has no sandbox on Windows to run its commands in.');
+    return refuse(`${reasonPrefix}, but Airlock has no sandbox on Windows to run its commands in.`);
   }
   const cli = deps.cliPath();
   if (!fs.existsSync(cli)) {
-    return refuse(`An Airlock sandbox touched this card and the policy enforces, but the agenfk CLI that runs commands in the sandbox is not at ${cli}.`);
+    return refuse(`${reasonPrefix}, but the agenfk CLI that runs commands in the sandbox is not at ${cli}.`);
   }
   // The card's project, so exec runs under that project's overrides (PO-1).
-  let projectId: string | null;
-  try {
-    const item: any = await deps.storage().getItem(itemId);
-    projectId = typeof item?.projectId === 'string' && item.projectId ? item.projectId : null;
-  } catch (e) {
-    return refuse(`An Airlock sandbox touched this card, and its project could not be read (${(e as Error)?.message ?? e}).`);
+  let projectId: string | null = typeof opts?.projectId === 'string' && opts.projectId ? opts.projectId : null;
+  if (!projectId && itemId) {
+    try {
+      const item: any = await deps.storage().getItem(itemId);
+      projectId = typeof item?.projectId === 'string' && item.projectId ? item.projectId : null;
+    } catch (e) {
+      return refuse(`${reasonPrefix}, and its project could not be read (${(e as Error)?.message ?? e}).`);
+    }
   }
   // exec reads the policy from THIS server, never one it would rediscover.
   const url = deps.apiUrl?.() ?? null;

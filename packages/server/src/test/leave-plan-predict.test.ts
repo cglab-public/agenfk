@@ -257,4 +257,80 @@ describe('GET /items/:id/leave-plan?predict=1', () => {
     expect(res.body.refuses).toBeUndefined();
     expect(res.body.prediction.mode).toBe('full');
   });
+
+  it('GH-438: testReport.sandbox=true preserves tests-only narrowing in leave-plan and wraps the narrowed command in agenfk airlock exec', async () => {
+    if (process.platform === 'win32') return;
+    const t = await setup();
+    const pid = (await storage.getItem(t.id) as any).projectId as string;
+    const proj: any = await storage.getProject(pid);
+
+    // PUT /projects/:id/test-report validates and persists `sandbox: true`.
+    const bad = await agent().put(`/projects/${pid}/test-report`).set(internal()).send({ ...proj.testReport, sandbox: 'yes' });
+    expect(bad.status).toBe(400);
+    const ok = await agent().put(`/projects/${pid}/test-report`).set(internal()).send({ ...proj.testReport, sandbox: true });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect((await storage.getProject(pid) as any).testReport.sandbox).toBe(true);
+
+    // Stand-in for the agenfk CLI: logs the `airlock exec` argv and runs the command after `--` inside /bin/sh.
+    const tools = tmp('agenfk-pr-airlock-');
+    const execLog = path.join(tools, 'airlock-exec.log');
+    const fakeCli = path.join(tools, 'agenfk.js');
+    fs.writeFileSync(fakeCli, `
+      const fs = require('fs');
+      const { spawnSync } = require('child_process');
+      const args = process.argv.slice(2);
+      fs.appendFileSync(${JSON.stringify(execLog)}, JSON.stringify(args) + '\\n');
+      const dash = args.indexOf('--');
+      const cwdIdx = args.indexOf('--cwd');
+      const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : process.cwd();
+      const cmd = args[dash + 1];
+      const r = spawnSync('/bin/sh', ['-c', cmd], { cwd, stdio: 'inherit' });
+      process.exit(r.status ?? 1);
+    `);
+
+    const prevCli = process.env.AGENFK_AIRLOCK_EXEC_CLI;
+    process.env.AGENFK_AIRLOCK_EXEC_CLI = fakeCli;
+    try {
+      // Entry capture runs in Airlock sandbox.
+      await enterTests(t);
+
+      // Author a new test file on the test-authoring step.
+      fs.writeFileSync(path.join(t.repo, 'b.test.js'), 'pass divides\n');
+
+      // `agenfk verify --plan --json` (GET /items/:id/leave-plan?predict=1) reports tests-only narrowing AND sandboxed: true.
+      const p = await predict(t.id);
+      expect(p.sandboxed).toBe(true);
+      expect(p.prediction).toMatchObject({ mode: 'test-files', files: ['b.test.js'] });
+
+      // Running verify executes the narrowed command inside `agenfk airlock exec`.
+      const res = await validate(t.id);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(t.runs().slice(1)).toEqual([['b.test.js']]);
+
+      const execCalls: string[][] = fs.readFileSync(execLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+      // 1: entry full-suite capture, 2: narrowed tests-only capture, 3: final verifyCommand (`exit 0`).
+      expect(execCalls).toHaveLength(3);
+      const narrowedCall = execCalls[1];
+      expect(narrowedCall.slice(0, 7)).toEqual(['airlock', 'exec', '--no-process-group', '--project-id', pid, '--cwd', t.repo]);
+      expect(narrowedCall[7]).toBe('--');
+      expect(narrowedCall[8]).toContain(`'b.test.js'`);
+      expect(execCalls[2][8]).toBe('exit 0');
+
+      // Fail-closed: when the Airlock CLI is missing, the command never runs unsandboxed.
+      process.env.AGENFK_AIRLOCK_EXEC_CLI = path.join(tools, 'missing-agenfk.js');
+      await storage.updateItem(t.id, { status: 'TESTS' } as any);
+      fs.writeFileSync(path.join(t.repo, 'c.test.js'), 'pass multiplies\n');
+      const runsBefore = t.runs().length;
+      const refused = await validate(t.id);
+      expect(refused.status).toBe(422);
+      expect(t.runs().length).toBe(runsBefore);
+      const afterItem: any = await storage.getItem(t.id);
+      const lastCap = [...(afterItem.stepRecords ?? [])].reverse().find((r: any) => r.kind === 'capture');
+      expect(lastCap).toMatchObject({ available: false, exitCode: 125 });
+      expect(lastCap.parseError).toMatch(/testReport\.sandbox/);
+    } finally {
+      if (prevCli === undefined) delete process.env.AGENFK_AIRLOCK_EXEC_CLI;
+      else process.env.AGENFK_AIRLOCK_EXEC_CLI = prevCli;
+    }
+  });
 });
