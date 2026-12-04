@@ -910,6 +910,21 @@ const SCHEMA_SQLITE = `
     revoked_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_ci_tokens_org ON ci_tokens(org_id);
+
+  -- Scoped service tokens (GH-432 / GH-433). A svc_ token is used by ephemeral
+  -- headless workers for scoped operations (e.g. readonly:sync, events:ingest)
+  -- without creating a persistent installation record. Lives in its own table
+  -- so installation api_key routes never accept it.
+  CREATE TABLE IF NOT EXISTS service_tokens (
+    token_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL,
+    created_by_email TEXT,
+    revoked_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_service_tokens_org ON service_tokens(org_id);
 `;
 
 class SqliteAdapter implements HubDb {

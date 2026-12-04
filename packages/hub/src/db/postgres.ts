@@ -788,6 +788,18 @@ const SCHEMA_PG = `
     revoked_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_ci_tokens_org ON ci_tokens(org_id);
+
+  -- Scoped service tokens (GH-432 / GH-433). Mirrors SQLite DDL above.
+  CREATE TABLE IF NOT EXISTS service_tokens (
+    token_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL,
+    created_by_email TEXT,
+    revoked_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_service_tokens_org ON service_tokens(org_id);
 `;
 
 /**
