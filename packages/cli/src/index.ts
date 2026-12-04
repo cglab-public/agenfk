@@ -2283,6 +2283,7 @@ program
   .option('--test-report-surface <paths>', 'Comma-separated test paths (files or directories) the report cannot name, so test-surface-frozen can see them; "none" clears them')
   .option('--test-report-related-command <cmd>', 'The runner\'s related-tests command with {files} (e.g. "npx vitest related --run {files}"): a step that changed code runs only the tests it affects; "none" clears it')
   .option('--test-report-reuse-ignore <globs>', 'Comma-separated globs a re-run skips when only they changed, unless a test names the file (default: **/*.md); "none" ignores nothing. The final step skips the verify command for them too: do not cover files that command checks (a markdown lint, prettier --check)')
+  .option('--test-report-sandbox <on|off>', 'Wrap the test command (after tests-only / related narrowing) in agenfk airlock exec at execution time (fail-closed if unavailable)')
   .option('--test-report <none>', 'Pass "none" to clear the test report setting')
   .option('--verify-at-scope <scope>', 'With the flow\'s verifyAt "parent": "project" lets a card in another worktree defer its suite run to its parent (whose verify then waits until that work is merged), "worktree" only one in the parent\'s tree; "none" goes back to the flow\'s setting')
   .option('--exclusive-suite <on|off>', 'Run at most one of this project\'s suites at a time (for suites that share a database or fixed ports); other projects are not held back')
@@ -2311,7 +2312,7 @@ program
       const wantsTestReport = options.testReport !== undefined || options.testReportFormat !== undefined
         || options.testReportCommand !== undefined || options.testReportPath !== undefined
         || options.testReportSurface !== undefined || options.testReportReuseIgnore !== undefined
-        || options.testReportRelatedCommand !== undefined;
+        || options.testReportRelatedCommand !== undefined || options.testReportSandbox !== undefined;
       if (options.name !== undefined) updates.name = options.name;
       if (options.description !== undefined) updates.description = options.description;
       if (options.verifyCommand === undefined && options.projectRoot === undefined
@@ -2341,6 +2342,22 @@ program
           process.exit(1);
           return;
         }
+        if (options.testReport === 'none' && options.testReportSandbox !== undefined) {
+          console.error(chalk.red('Error: --test-report none clears the whole setting, sandbox included; pass --test-report-sandbox on its own to change only sandboxing.'));
+          process.exit(1);
+          return;
+        }
+        let parsedSandbox: boolean | undefined;
+        if (options.testReportSandbox !== undefined) {
+          const val = String(options.testReportSandbox).trim().toLowerCase();
+          if (val === 'on' || val === 'true') parsedSandbox = true;
+          else if (val === 'off' || val === 'false') parsedSandbox = false;
+          else {
+            console.error(chalk.red(`--test-report-sandbox must be on or off, not "${options.testReportSandbox}".`));
+            process.exit(1);
+            return;
+          }
+        }
         if (options.testReport === 'none') {
           body = { testReport: null };
         } else {
@@ -2368,6 +2385,9 @@ program
           const relatedCommand = options.testReportRelatedCommand === undefined ? stored.relatedCommand
             : options.testReportRelatedCommand === 'none' ? undefined : String(options.testReportRelatedCommand);
           if (relatedCommand !== undefined) merged.relatedCommand = relatedCommand;
+          // GH-438: declarative Airlock sandboxing, kept across other changes.
+          const sandbox = parsedSandbox === undefined ? stored.sandbox : (parsedSandbox ? true : undefined);
+          if (sandbox) merged.sandbox = true;
           if (!merged.format || !merged.command || !merged.reportPath) {
             console.error(chalk.red('Error: this project has no test report to change yet. Set one with --test-report-format, --test-report-command and --test-report-path.'));
             process.exit(1);

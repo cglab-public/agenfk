@@ -13,6 +13,7 @@ import * as fs from 'fs';
 import { spawnSync } from 'child_process';
 import { SQLiteStorageProvider } from '@agenfk/storage-sqlite';
 import { airlockCommandFor, airlockArgvFor, airlockHooksOff, noHooksGitEnv, serverUrlFor, AIRLOCK_REFUSED_EXIT, type AirlockRunDeps } from '../airlock/execWrap';
+import { withTestFiles } from '../testReportHint';
 import { runArgv } from '../commandChecks';
 import { judgeCommandChecks } from '../commandChecks';
 
@@ -253,5 +254,72 @@ describe('PO-1: exec is told the card\'s project', () => {
     const r = await airlockCommandFor(deps(), 't1', 'npm test', '/w');
     const out = spawnSync('/bin/sh', ['-c', r.command], { encoding: 'utf8' });
     expect(JSON.parse(out.stdout)).toEqual(['airlock', 'exec', '--no-process-group', '--project-id', 'p', '--cwd', '/w', '--', 'npm test']);
+  });
+});
+
+describe('GH-438: declarative forceSandbox wraps narrowed commands without shell injection', () => {
+  it('wraps uncovered cards and runs even when policy mode is observe or off', async () => {
+    for (mode of ['enforce', 'observe', 'off']) {
+      const r = await airlockCommandFor(deps(), 's2', 'pytest --junitxml=r.xml', '/w', { forceSandbox: true });
+      expect(r.sandboxed, mode).toBe(true);
+      expect(r.refused).toBeUndefined();
+      expect(r.command).toContain('airlock exec --no-process-group');
+    }
+    const noItem = await airlockCommandFor(deps(), null, 'pytest --junitxml=r.xml', '/w', { forceSandbox: true, projectId: 'proj-1' });
+    expect(noItem.sandboxed).toBe(true);
+    expect(noItem.command).toContain("--project-id 'proj-1'");
+  });
+
+  it('fails closed (exit 125) when Airlock is unavailable on Windows or CLI is missing', async () => {
+    const win = await airlockCommandFor(deps({ platform: 'win32' }), 's2', 'pytest', '/w', { forceSandbox: true });
+    expect(win.sandboxed).toBe(false);
+    expect(win.refused).toMatch(/testReport\.sandbox.*Windows/);
+    expect(win.command).toContain(`exit /b ${AIRLOCK_REFUSED_EXIT}`);
+
+    const noCli = await airlockCommandFor(deps({ cliPath: () => path.join(tmp, 'missing.js') }), 's2', 'pytest', '/w', { forceSandbox: true });
+    expect(noCli.sandboxed).toBe(false);
+    expect(noCli.refused).toMatch(/testReport\.sandbox.*agenfk CLI/);
+    if (process.platform !== 'win32') {
+      const out = spawnSync('/bin/sh', ['-c', noCli.command], { encoding: 'utf8' });
+      expect(out.status).toBe(AIRLOCK_REFUSED_EXIT);
+      expect(out.stderr).toMatch(/testReport\.sandbox/);
+    }
+  });
+
+  it('withTestFiles() narrows the clean runner command first and Airlock wraps the result safely against shell injection', async () => {
+    if (process.platform === 'win32') return;
+    const markerOuter = path.join(tmp, 'outer_pwned');
+    const markerInner = path.join(tmp, 'inner_pwned');
+    const maliciousFiles = [
+      `tests/it's.test.py`,
+      `tests/$(touch ${markerOuter}).test.py`,
+      `tests/\`touch ${markerInner}\`;echo_hi.test.py`,
+      `tests/a b$HOME.test.py`,
+    ];
+    const cleanCmd = 'uv run --frozen pytest -q --junitxml=.reports/junit.xml';
+    const narrowed = withTestFiles(cleanCmd, {}, maliciousFiles, 'linux');
+    expect(narrowed).not.toBeNull();
+
+    const cwd = path.join(tmp, "work's $(touch pwn)");
+    const wrapped = await airlockCommandFor(deps(), 's2', narrowed!, cwd, { forceSandbox: true });
+    expect(wrapped.sandboxed).toBe(true);
+
+    // Outer shell: executes the wrapped line; our stand-in CLI prints the exact argv it received.
+    const outer = spawnSync('/bin/sh', ['-c', wrapped.command], { encoding: 'utf8' });
+    expect(outer.status, outer.stderr).toBe(0);
+    const cliArgv: string[] = JSON.parse(outer.stdout);
+    expect(cliArgv).toEqual(['airlock', 'exec', '--no-process-group', '--project-id', 'p', '--cwd', cwd, '--', narrowed]);
+    expect(fs.existsSync(markerOuter)).toBe(false);
+    expect(fs.existsSync(markerInner)).toBe(false);
+
+    // Inner shell (what `agenfk airlock exec` runs inside the sandbox): replace the clean prefix
+    // with a node arg-printer to verify the inner /bin/sh passes every malicious filename verbatim.
+    const innerCmd = cliArgv[cliArgv.length - 1];
+    const argPrinter = `node -e "process.stdout.write(JSON.stringify(process.argv.slice(1)))" --`;
+    const inner = spawnSync('/bin/sh', ['-c', innerCmd.replace(cleanCmd, argPrinter)], { encoding: 'utf8' });
+    expect(inner.status, inner.stderr).toBe(0);
+    expect(JSON.parse(inner.stdout)).toEqual(maliciousFiles);
+    expect(fs.existsSync(markerOuter)).toBe(false);
+    expect(fs.existsSync(markerInner)).toBe(false);
   });
 });
