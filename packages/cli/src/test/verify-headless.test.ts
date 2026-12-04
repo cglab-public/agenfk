@@ -620,7 +620,7 @@ describe('agenfk verify --headless', () => {
           },
         );
 
-        expect(proc.status).toBe(0);
+        expect(proc.status, `stdout=${proc.stdout}\nstderr=${proc.stderr}`).toBe(0);
         const parsed = JSON.parse(proc.stdout) as HeadlessVerifyResult;
         expect(parsed.passed).toBe(true);
         expect(parsed.stepRole).toBe('coding');

@@ -264,10 +264,11 @@ function defaultExecCommand(req: HeadlessCommandRequest): Promise<HeadlessComman
         windowsHide: true,
       });
     } else if (process.platform === 'win32') {
-      child = spawn('cmd.exe', ['/d', '/s', '/c', req.command], {
+      child = spawn('cmd.exe', ['/d', '/s', '/c', `"${req.command}"`], {
         cwd: req.cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        windowsVerbatimArguments: true,
       });
     } else {
       child = spawn('/bin/sh', ['-c', req.command], {
