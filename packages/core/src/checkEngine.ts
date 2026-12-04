@@ -305,10 +305,170 @@ function authoredTests(ctx: EngineContext): ReportedTest[] | Verdict {
 
 const JIRA_KEY = /^[A-Z][A-Z0-9]+-\d+$/;
 
+const normalizeRelPath = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '');
+
+/** Extract quoted string literals of length >= 2 from source text (for matching Vitest/Jest titles). */
+function stringLiterals(text: string): Set<string> {
+  const out = new Set<string>();
+  const re = /'([^'\\\n]{2,})'|"([^"\\\n]{2,})"|`([^`\\\n$]{2,})`/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) out.add(m[1] ?? m[2] ?? m[3]);
+  return out;
+}
+
+const endsWithAtBoundary = (haystack: string, needle: string): boolean =>
+  haystack === needle
+  || haystack.endsWith(` ${needle}`)
+  || haystack.endsWith(` > ${needle}`)
+  || haystack.endsWith(`/${needle}`)
+  || haystack.endsWith(`::${needle}`);
+
+function testNameParts(t: ReportedTest): { label: string; leaf: string; base: string; param: string | null } {
+  const prefix = `${t.file} > `;
+  const label = t.name.startsWith(prefix) ? t.name.slice(prefix.length) : t.name;
+  const leaf = label.split(/::| > |\//).pop() ?? label;
+  const bracket = leaf.indexOf('[');
+  if (bracket > 0 && leaf.endsWith(']')) {
+    return { label, leaf, base: leaf.slice(0, bracket), param: leaf.slice(bracket + 1, -1) };
+  }
+  return { label, leaf, base: leaf, param: null };
+}
+
+function existedInOldSource(
+  parts: ReturnType<typeof testNameParts>,
+  oldContent: string,
+  oldLiterals: Set<string>,
+  addedText: string,
+  addedLiterals: Set<string>,
+): boolean {
+  const { label, leaf, base, param } = parts;
+  if (oldContent.includes(label)) return true;
+  if (param && oldContent.includes(base)) {
+    // Existing parametrized test: new only if this parameter value was newly added.
+    if (oldContent.includes(param)) return true;
+    if (addedText.includes(param)) return false;
+  }
+  if (leaf !== label && oldContent.includes(leaf)) return true;
+  for (const lit of oldLiterals) {
+    if (!endsWithAtBoundary(label, lit)) continue;
+    if (!addedLiterals.has(lit)) return true;
+    const prefix = label.slice(0, label.length - lit.length).trim();
+    if (!prefix || oldContent.includes(prefix)) return true;
+  }
+  return false;
+}
+
+function appearedInAddedSource(
+  parts: ReturnType<typeof testNameParts>,
+  addedText: string,
+  addedLiterals: Set<string>,
+): boolean {
+  const { label, leaf, base, param } = parts;
+  if (addedText.includes(label)) return true;
+  if (leaf !== label && addedText.includes(leaf)) return true;
+  if (param && (addedText.includes(base) || addedText.includes(param))) return true;
+  for (const lit of addedLiterals) {
+    if (endsWithAtBoundary(label, lit)) return true;
+  }
+  return false;
+}
+
+/**
+ * GH-440: identify tests added since `ctx.entryHead` using git diff when no
+ * full-suite entry capture was taken (lightweight `planning -> test-authoring`
+ * transition with `existing-tests-still-green` disabled).
+ *  - Every test in a newly added or untracked test file counts as added.
+ *  - In a modified test file, tests are matched against the file's content at
+ *    `entryHead` and the lines added in the diff so pre-existing tests are not
+ *    misclassified as new.
+ */
+function newTestsFromGit(
+  ctx: EngineContext,
+  now: { tests: ReportedTest[]; capture: CaptureRecord },
+): { added: ReportedTest[]; now: ReportedTest[]; was: Set<string>; capture: CaptureRecord } | Verdict {
+  const run = (args: string[]) => ctx.git(['-C', ctx.root!, ...args], { maxBuffer: DIFF_MAX_BUFFER });
+  const addedFiles = new Set<string>();
+  const modifiedFiles = new Map<string, string>(); // newPath -> oldPath at entryHead
+  try {
+    const entries = run(['diff', '--name-status', '-z', '-M', '--relative', '--no-ext-diff', ctx.entryHead!]).split('\0');
+    for (let i = 0; i < entries.length; i++) {
+      const status = entries[i];
+      if (!status) continue;
+      if (/^[RC]/.test(status)) {
+        const oldPath = normalizeRelPath(entries[++i] ?? '');
+        const newPath = normalizeRelPath(entries[++i] ?? '');
+        if (newPath) modifiedFiles.set(newPath, oldPath || newPath);
+        continue;
+      }
+      const file = normalizeRelPath(entries[++i] ?? '');
+      if (!file) continue;
+      if (status === 'A') addedFiles.add(file);
+      else if (status !== 'D') modifiedFiles.set(file, file);
+    }
+    for (const f of run(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)) {
+      addedFiles.add(normalizeRelPath(f));
+    }
+  } catch (e: any) {
+    return { outcome: 'unavailable', detail: `git could not list the changes since ${ctx.entryHead!.slice(0, 12)}: ${e?.message ?? e}` };
+  }
+  const ownAdded = new Set(cardsOwn(ctx, [...addedFiles]));
+  const ownModified = new Set(cardsOwn(ctx, [...modifiedFiles.keys()]));
+
+  const added: ReportedTest[] = [];
+  const byModifiedFile = new Map<string, ReportedTest[]>();
+  for (const t of now.tests) {
+    const rel = normalizeRelPath(t.file);
+    if (ownAdded.has(rel)) {
+      added.push(t);
+    } else if (ownModified.has(rel)) {
+      const listForFile = byModifiedFile.get(rel);
+      if (listForFile) listForFile.push(t);
+      else byModifiedFile.set(rel, [t]);
+    }
+  }
+
+  for (const [file, testsInFile] of byModifiedFile) {
+    const oldPath = modifiedFiles.get(file) ?? file;
+    let oldContent = '';
+    try { oldContent = run(['show', `${ctx.entryHead}:${oldPath}`]); } catch { /* treat as empty */ }
+    if (!oldContent.trim()) {
+      added.push(...testsInFile);
+      continue;
+    }
+    let addedText = '';
+    try {
+      const patch = run(['diff', '-U0', '-M', '--text', '--relative', '--no-color', '--no-ext-diff', '--no-textconv', ctx.entryHead!, '--', `:(literal)${file}`]);
+      addedText = patch.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++ ')).map(l => l.slice(1)).join('\n');
+    } catch { /* no diff lines */ }
+    if (!addedText.trim()) continue;
+    const oldLiterals = stringLiterals(oldContent);
+    const addedLiterals = stringLiterals(addedText);
+    const evaluated = testsInFile.map(t => {
+      const parts = testNameParts(t);
+      const inOld = existedInOldSource(parts, oldContent, oldLiterals, addedText, addedLiterals);
+      const inAdded = !inOld && appearedInAddedSource(parts, addedText, addedLiterals);
+      return { t, inOld, inAdded };
+    });
+    const hasOldMatches = evaluated.some(e => e.inOld);
+    const hasAddedCode = addedText.split('\n').some(l => {
+      const s = l.trim();
+      return !!s && !s.startsWith('//') && !s.startsWith('#') && !s.startsWith('/*') && !s.startsWith('*');
+    });
+    for (const { t, inOld, inAdded } of evaluated) {
+      if (inAdded || (!inOld && hasOldMatches && hasAddedCode)) added.push(t);
+    }
+  }
+
+  const addedNames = new Set(added.map(t => t.name));
+  const was = new Set(now.tests.filter(t => !addedNames.has(t.name)).map(t => t.name));
+  return { added, now: now.tests, was, capture: now.capture };
+}
+
 /** The tests this step added: named now, not at the step's entry. */
 function newTests(ctx: EngineContext): { added: ReportedTest[]; now: ReportedTest[]; was: Set<string>; capture: CaptureRecord } | Verdict {
   const now = currentTests(ctx);
   if (isVerdict(now)) return now;
+  if (!ctx.entry && ctx.entryHead && ctx.root) return newTestsFromGit(ctx, now);
   const before = entryTests(ctx);
   if (isVerdict(before)) return before;
   const was = new Set(before.map(t => t.name));
@@ -1035,8 +1195,50 @@ export function checksDeferredToApproval(resolved: readonly ResolvedCheck[], wai
     .map(c => c.id);
 }
 
+/**
+ * GH-440: test-authoring checks that only need to identify newly added tests
+ * (which can be derived from git diff against `entryHead`) rather than the
+ * pre-existing pass/fail status, full test set, count, or surface of the suite.
+ */
+const DIFF_ONLY_ENTRY_CHECKS: ReadonlySet<string> = new Set([
+  'new-tests-exist',
+  'some-new-test-red',
+  'new-tests-born-green',
+  'red-is-assertion',
+]);
+
+/**
+ * GH-440: true when leaving a `planning` step into a `test-authoring` step that
+ * explicitly disables `existing-tests-still-green`, allowing a lightweight
+ * entry (no full-suite capture on exit) if no remaining check on the next step
+ * strictly requires a full-suite baseline.
+ */
+export function isLightweightEntryTransition(
+  current: { name?: unknown; role?: unknown } | null | undefined,
+  next: { name?: unknown; role?: unknown; disabledChecks?: unknown } | null | undefined,
+): boolean {
+  return current?.role === 'planning'
+    && next?.role === 'test-authoring'
+    && Array.isArray(next.disabledChecks)
+    && next.disabledChecks.includes('existing-tests-still-green');
+}
+
+/**
+ * Does any applicable check strictly require a full-suite entry capture
+ * (pre-existing pass/fail status, complete test set, step-entry count, or
+ * step-entry surface)?
+ */
+export function needsFullEntryRecord(resolved: readonly ResolvedCheck[]): boolean {
+  return resolved.some(c =>
+    c.applicable
+    && !DIFF_ONLY_ENTRY_CHECKS.has(c.id)
+    && checkDef(c.id)?.requires(c.params).includes('stepEntryTests'),
+  );
+}
+
 /** Does any applicable check read the step's entry record? */
-export function needsEntryRecord(resolved: readonly ResolvedCheck[]): boolean {
+export function needsEntryRecord(resolved: readonly ResolvedCheck[], opts?: { lightweight?: boolean }): boolean {
+  if (opts?.lightweight) return needsFullEntryRecord(resolved);
   return resolved.some(c => c.applicable && checkDef(c.id)?.requires(c.params).includes('stepEntryTests'));
 }
 

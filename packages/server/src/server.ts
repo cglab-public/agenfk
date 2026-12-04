@@ -12,7 +12,7 @@ import { argvHash, awaitsPersonApproval, judgeCommandChecks, type CommandApprova
 import { suggestTestReport, withTestFiles, quoteArg } from './testReportHint';
 import { SuiteSlots, suiteRunLimit, waitingLine, projectWaitingLine, type SuiteWait } from './suiteSlots';
 import { DEFAULT_REUSE_IGNORE, namedByTests, reuseIgnoreMatcher } from './reuseIgnore';
-import { capturedGreen, checksDeferredToApproval, countedApproval, evaluateChecks, needsNetwork, judgeReview, formatCheckResults, describeCapture, TEST_FILE_PATTERN, ANY_TEST_FILE_PATTERN, needsCapture, needsEntryRecord, parseAgentReports, parseCheckAnswers, describeTreeWarnings, MAX_UNREVIEWED_LINES, type AgentReport, type CheckResult, type TreeWarning } from './checkEngine';
+import { capturedGreen, checksDeferredToApproval, countedApproval, evaluateChecks, needsNetwork, judgeReview, formatCheckResults, describeCapture, TEST_FILE_PATTERN, ANY_TEST_FILE_PATTERN, needsCapture, needsEntryRecord, isLightweightEntryTransition, parseAgentReports, parseCheckAnswers, describeTreeWarnings, MAX_UNREVIEWED_LINES, type AgentReport, type CheckResult, type TreeWarning } from './checkEngine';
 import { retainSuperseded, withRecordRetention } from './recordRetention';
 import { compactAuthored, expandAuthored } from './authoredRecord';
 import { pruneStepRecords } from './pruneRecords';
@@ -9713,13 +9713,16 @@ const entryHoldDetailOf = (next: any) => next ? `${next.name} judges its tests a
 
 function captureOnLeave(flow: { steps: any[] }, status: string, project: any, deferToCommand: string[], opts: { personFirst?: boolean; holdOverridden?: boolean } = {}) {
   const sorted = sortedFlowSteps(flow as any);
-  const next = sorted[sorted.findIndex(st => st.name === status) + 1];
+  const index = sorted.findIndex(st => st.name === status);
+  const current = sorted[index];
+  const next = sorted[index + 1];
   const resolved = resolveStepChecks(flow.steps, status);
   const nextChecks = next ? resolveStepChecks(flow.steps, next.name) : [];
-  const nextNeedsPerTestEntry = !!next && needsEntryRecord(nextChecks.filter(c => c.severity === 'block'));
+  const lightweight = isLightweightEntryTransition(current, next);
+  const nextNeedsPerTestEntry = !!next && needsEntryRecord(nextChecks.filter(c => c.severity === 'block'), { lightweight });
   const entryHeld = !opts.personFirst && nextNeedsPerTestEntry && !project?.testReport && !opts.holdOverridden;
   const checks = resolved.filter(c => !deferToCommand.includes(c.id) && needsCapture([c])).map(c => c.id);
-  const entryBaseline = next && !entryHeld && needsEntryRecord(nextChecks) ? next.name as string : null;
+  const entryBaseline = next && !entryHeld && needsEntryRecord(nextChecks, { lightweight }) ? next.name as string : null;
   return { runs: !opts.personFirst && (checks.length > 0 || !!entryBaseline), checks, entryBaseline, entryHeld, nextNeedsPerTestEntry, next };
 }
 
@@ -10617,10 +10620,12 @@ async function handleValidateProgress(itemId: string, command: string | undefine
       const waiting = await runStepGate(item, activeFlow, effectiveRoot ?? null, opts?.actor, opts?.agentReports, { personFirst: true, answers: opts?.answers, git: vgit });
       if (waiting.blocked) return refuseOnChecks(res, item, waiting);
     }
-    const nextName = sorted[currentFlowStep.index + 1]?.name;
+    const nextStep = sorted[currentFlowStep.index + 1];
+    const nextName = nextStep?.name;
+    const lightweight = isLightweightEntryTransition(currentFlowStep.step, nextStep);
     const deferred = deferredToCommand(activeFlow, item.status, project);
     const slow = needsCapture(resolveStepChecks(activeFlow.steps, item.status).filter(c => !deferred.includes(c.id)))
-      || (!!nextName && needsEntryRecord(resolveStepChecks(activeFlow.steps, nextName)))
+      || (!!nextName && needsEntryRecord(resolveStepChecks(activeFlow.steps, nextName), { lightweight }))
       // A fetch may take seconds: never inside the request either (1049ce52 review).
       || resolveStepChecks(activeFlow.steps, item.status).some(c => c.applicable && needsNetwork(c))
       // A command check may run for minutes: never inside the request (efcacdeb).
