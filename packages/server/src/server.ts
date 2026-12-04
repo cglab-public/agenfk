@@ -3903,7 +3903,7 @@ async function recordDeclaredVerifyCommand(projectId: string, selected?: string 
 // ── Test reports and step records (CGLAB-379) ────────────────────────────────
 
 const TEST_REPORT_FORMATS = new Set(['vitest-json', 'junit-xml']);
-type TestReportSetting = { format: string; command: string; reportPath: string | string[]; surface?: string[]; reuseIgnore?: string[]; relatedCommand?: string; sandbox?: boolean };
+type TestReportSetting = { format: string; command: string; reportPath: string | string[]; surface?: string[]; reuseIgnore?: string[]; relatedCommand?: string; sandbox?: boolean; relatedExtensions?: string[] };
 /**
  * d26832d6 #6: a project may write several reports (a pytest suite and a
  * vitest suite, each its own JUnit file); they are read as one. A single path
@@ -3928,8 +3928,9 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
   if (Object.prototype.hasOwnProperty.call(body, 'testReport') && body.testReport === null) {
     next = null;
   } else {
-    const { format, command, reportPath, surface, reuseIgnore, relatedCommand, sandbox } = body;
+    const { format, command, reportPath, surface, reuseIgnore, relatedCommand, sandbox, relatedExtensions } = body;
     const text = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
+    const ext = (v: unknown) => typeof v === 'string' && /^\.?[a-z0-9]+$/i.test(v.trim());
     const paths = Array.isArray(reportPath) ? reportPath : [reportPath];
     if (!TEST_REPORT_FORMATS.has(format) || !text(command) || !paths.length || !paths.every(text)) {
       return res.status(400).json({ error: `testReport needs format (${[...TEST_REPORT_FORMATS].join(' | ')}), command and reportPath, or { "testReport": null } to clear it.` });
@@ -3949,7 +3950,13 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
     if (sandbox !== undefined && typeof sandbox !== 'boolean') {
       return res.status(400).json({ error: 'testReport.sandbox must be a boolean (true to wrap the test command in agenfk airlock exec at execution time).' });
     }
-    next = { format, command, reportPath: paths.length === 1 ? paths[0] : paths, ...(surface !== undefined ? { surface } : {}), ...(reuseIgnore !== undefined ? { reuseIgnore } : {}), ...(relatedCommand !== undefined ? { relatedCommand } : {}), ...(sandbox ? { sandbox: true } : {}) };
+    if (relatedExtensions !== undefined && !(Array.isArray(relatedExtensions) && relatedExtensions.length > 0 && relatedExtensions.every(ext))) {
+      return res.status(400).json({ error: 'testReport.relatedExtensions must be a non-empty array of file extensions (e.g. [".py", ".ts"]).' });
+    }
+    const normalizedRelatedExtensions = relatedExtensions !== undefined
+      ? Array.from(new Set((relatedExtensions as string[]).map(e => { const s = e.trim().toLowerCase(); return s.startsWith('.') ? s : `.${s}`; })))
+      : undefined;
+    next = { format, command, reportPath: paths.length === 1 ? paths[0] : paths, ...(surface !== undefined ? { surface } : {}), ...(reuseIgnore !== undefined ? { reuseIgnore } : {}), ...(relatedCommand !== undefined ? { relatedCommand } : {}), ...(sandbox ? { sandbox: true } : {}), ...(normalizedRelatedExtensions !== undefined ? { relatedExtensions: normalizedRelatedExtensions } : {}) };
   }
   const before: any = await storage.getProject(req.params.id);
   if (!before) return res.status(404).json({ error: "Project not found" });
@@ -5281,9 +5288,21 @@ interface LazyPlan { entry: any; ran: string[]; changed: string[]; command: stri
  * a36047ea: a change to one of these can move ANY test's result - the runner
  * config, the dependencies, a setup file - so it always means the whole suite.
  */
-export const WHOLE_SUITE_FILE = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|tsconfig[^/]*\.json|jsconfig\.json|\.babelrc[^/]*|babel\.config\.[^/]+|[^/]*\.config\.[cm]?[jt]s|vitest\.workspace\.[^/]+|[^/]*setup[^/]*\.[cm]?[jt]sx?|conftest\.py|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|requirements[^/]*\.txt|poetry\.lock|uv\.lock|Pipfile(\.lock)?)$/i;
-/** A file a related-tests command follows through imports: JS and TS sources (de5e5a03). */
-export const GRAPH_FILE = /\.[cm]?[jt]sx?$/i;
+export const WHOLE_SUITE_FILE = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|tsconfig[^/]*\.json|jsconfig\.json|\.babelrc[^/]*|babel\.config\.[^/]+|[^/]*\.config\.[cm]?[jt]s|vitest\.workspace\.[^/]+|[^/]*setup[^/]*\.[cm]?[jt]sx?|conftest\.py|pytest\.ini|pyproject\.toml|setup\.py|setup\.cfg|tox\.ini|requirements[^/]*\.txt|poetry\.lock|uv\.lock|Pipfile(\.lock)?)$/i;
+/** A file a related-tests command follows through imports: JS, TS and Python sources by default (de5e5a03, #439). */
+export const GRAPH_FILE = /(\.[cm]?[jt]sx?|\.py)$/i;
+
+/** True when `file` has an extension the project's related-tests runner follows through imports. */
+export function isGraphFile(file: string, relatedExtensions?: readonly string[]): boolean {
+  if (!relatedExtensions?.length) return GRAPH_FILE.test(file);
+  const lower = file.toLowerCase();
+  return relatedExtensions.some(ext => {
+    const norm = ext.trim().toLowerCase();
+    if (!norm) return false;
+    const suffix = norm.startsWith('.') ? norm : `.${norm}`;
+    return lower.endsWith(suffix) && lower.length > suffix.length && !lower.endsWith(`/${suffix}`);
+  });
+}
 
 /**
  * a36047ea — when a step changed code, not just tests: the project's related-
@@ -5294,7 +5313,7 @@ export const GRAPH_FILE = /\.[cm]?[jt]sx?$/i;
  * files run is the runner's to say; every changed test file must be among
  * them, or the run cannot stand for the suite (runAndRead falls back).
  */
-function relatedPlan(root: string, setting: TestReportSetting, entry: any, changed: string[]): LazyPlan | null {
+export function relatedPlan(root: string, setting: TestReportSetting, entry: any, changed: string[]): LazyPlan | null {
   const template = setting.relatedCommand;
   if (typeof template !== 'string' || !template.includes('{files}')) return null;
   const surface = setting.surface ?? [];
@@ -5302,7 +5321,7 @@ function relatedPlan(root: string, setting: TestReportSetting, entry: any, chang
   if (changed.some(f => !fs.existsSync(path.join(root, f)) || WHOLE_SUITE_FILE.test(f) || declared(f) || f.startsWith('-'))) return null;
   const tests = changed.filter(f => isTestPath(f, surface) && TEST_FILE_NAME.test(f));
   // de5e5a03: a related run follows imports. A snapshot, a fixture read from disk, a template: it traces no test to them.
-  if (changed.some(f => !tests.includes(f) && !GRAPH_FILE.test(f))) return null;
+  if (changed.some(f => !tests.includes(f) && !isGraphFile(f, setting.relatedExtensions))) return null;
   // One argument per file, whatever its name holds, quoted for the shell that runs it (cmd.exe on Windows, #208).
   const words = changed.map(f => quoteArg(f));
   if (words.some(w => w === null)) return null;

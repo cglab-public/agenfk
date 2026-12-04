@@ -241,3 +241,26 @@ describe('agenfk update-project --test-report-sandbox (GH-438)', () => {
   });
 });
 
+describe('agenfk update-project --test-report-related-extensions (GH-439)', () => {
+  it('exposes the option', () => {
+    const cmd = program.commands.find(c => c.name() === 'update-project');
+    expect((cmd as any).options.map((o: any) => o.long)).toContain('--test-report-related-extensions');
+  });
+
+  it('sets the extension list, keeping the rest of the stored setting', async () => {
+    withToken();
+    mockedAxios.get.mockResolvedValue({ data: { id: PROJECT, testReport: { ...stored, relatedCommand: 'pytest --testmon {files}' } } });
+    mockedAxios.put.mockResolvedValue({ data: { id: PROJECT } });
+    await program.parseAsync(['node', 'agenfk', 'update-project', PROJECT, '--test-report-related-extensions', '.py,.go']);
+    expect(sentTestReport()?.[1]).toEqual({ ...stored, relatedCommand: 'pytest --testmon {files}', relatedExtensions: ['.py', '.go'] });
+  });
+
+  it('"none" clears relatedExtensions', async () => {
+    withToken();
+    mockedAxios.get.mockResolvedValue({ data: { id: PROJECT, testReport: { ...stored, relatedExtensions: ['.py'] } } });
+    mockedAxios.put.mockResolvedValue({ data: { id: PROJECT } });
+    await program.parseAsync(['node', 'agenfk', 'update-project', PROJECT, '--test-report-related-extensions', 'none']);
+    expect(sentTestReport()?.[1]).toEqual(stored);
+  });
+});
+

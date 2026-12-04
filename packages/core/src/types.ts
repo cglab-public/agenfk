@@ -639,6 +639,12 @@ export interface TestReportSetting {
    * runner invocation so narrowing still applies.
    */
   sandbox?: boolean;
+  /**
+   * Optional list of source file extensions (e.g. `[".py"]` or `[".go"]`) that
+   * `relatedCommand` can trace through imports. When omitted, defaults to
+   * JS/TS and Python (`GRAPH_FILE`).
+   */
+  relatedExtensions?: string[];
 }
 
 /**

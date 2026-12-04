@@ -2282,6 +2282,7 @@ program
   .option('--test-report-path <path>', 'Where that command writes the report, relative to the project root; several reports (one per suite) as a comma list')
   .option('--test-report-surface <paths>', 'Comma-separated test paths (files or directories) the report cannot name, so test-surface-frozen can see them; "none" clears them')
   .option('--test-report-related-command <cmd>', 'The runner\'s related-tests command with {files} (e.g. "npx vitest related --run {files}"): a step that changed code runs only the tests it affects; "none" clears it')
+  .option('--test-report-related-extensions <exts>', 'Comma-separated source file extensions the related-tests command traces (e.g. ".py,.go"); "none" reverts to default (JS/TS/Python)')
   .option('--test-report-reuse-ignore <globs>', 'Comma-separated globs a re-run skips when only they changed, unless a test names the file (default: **/*.md); "none" ignores nothing. The final step skips the verify command for them too: do not cover files that command checks (a markdown lint, prettier --check)')
   .option('--test-report-sandbox <on|off>', 'Wrap the test command (after tests-only / related narrowing) in agenfk airlock exec at execution time (fail-closed if unavailable)')
   .option('--test-report <none>', 'Pass "none" to clear the test report setting')
@@ -2312,7 +2313,8 @@ program
       const wantsTestReport = options.testReport !== undefined || options.testReportFormat !== undefined
         || options.testReportCommand !== undefined || options.testReportPath !== undefined
         || options.testReportSurface !== undefined || options.testReportReuseIgnore !== undefined
-        || options.testReportRelatedCommand !== undefined || options.testReportSandbox !== undefined;
+        || options.testReportRelatedCommand !== undefined || options.testReportSandbox !== undefined
+        || options.testReportRelatedExtensions !== undefined;
       if (options.name !== undefined) updates.name = options.name;
       if (options.description !== undefined) updates.description = options.description;
       if (options.verifyCommand === undefined && options.projectRoot === undefined
@@ -2388,6 +2390,11 @@ program
           // GH-438: declarative Airlock sandboxing, kept across other changes.
           const sandbox = parsedSandbox === undefined ? stored.sandbox : (parsedSandbox ? true : undefined);
           if (sandbox) merged.sandbox = true;
+          // GH-439: kept across other changes; "none" reverts to default GRAPH_FILE.
+          const relatedExtensions = options.testReportRelatedExtensions === undefined
+            ? stored.relatedExtensions
+            : options.testReportRelatedExtensions === 'none' ? undefined : String(options.testReportRelatedExtensions).split(',').map(p => p.trim()).filter(Boolean);
+          if (relatedExtensions !== undefined) merged.relatedExtensions = relatedExtensions;
           if (!merged.format || !merged.command || !merged.reportPath) {
             console.error(chalk.red('Error: this project has no test report to change yet. Set one with --test-report-format, --test-report-command and --test-report-path.'));
             process.exit(1);
