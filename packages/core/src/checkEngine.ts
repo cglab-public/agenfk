@@ -61,6 +61,11 @@ export interface CheckMeta {
   /** e2ab4ced (red-set-passes-by-name): red tests renamed or removed - answerable - and ones still not passing - never. */
   missing?: string[];
   notPassing?: string[];
+  exitCode?: number | null;
+  durationMs?: number;
+  output?: string;
+  timedOut?: boolean;
+  notFound?: boolean;
 }
 
 /** A failing warning a card left a step with (CGLAB-420). */
@@ -225,7 +230,7 @@ export interface EngineContext {
   /** Approvals of the same step on the card's ancestors, nearest first: a breakdown approved at its parent. */
   inheritedApprovals?: Array<{ by: string; at: string; note?: string; authority?: string; from: string }>;
   /** The step's command checks, already run by the server, by resolved id (efcacdeb). */
-  commandResults?: Record<string, { outcome: 'pass' | 'fail' | 'unavailable'; detail: string }>;
+  commandResults?: Record<string, { outcome: 'pass' | 'fail' | 'unavailable'; detail: string; meta?: CheckMeta }>;
   /** The coding agent's reports of the step's agent checks, by name (efcacdeb). */
   agentReports?: Record<string, AgentReport>;
   /** People's overrides of the current step's checks, by check id (CGLAB-382). */

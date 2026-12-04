@@ -662,5 +662,592 @@ describe('agenfk verify --headless', () => {
         fs.rmSync(isolatedHome, { recursive: true, force: true });
       }
     });
+
+    it('runs warn and block command-checks end-to-end via --flow and returns output, exitCode, and durationMs in JSON', () => {
+      const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agenfk-no-home-cmd-'));
+      try {
+        const reportFile = path.join(auxDir, 'report-cmd.json');
+        fs.writeFileSync(reportFile, vitestReport(repo, [{
+          relPath: 'src/math.test.ts',
+          assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+        }]));
+        const flowPath = writeJson(auxDir, 'cmd-flow.json', {
+          steps: [
+            {
+              name: 'IMPLEMENT',
+              order: 1,
+              role: 'coding',
+              checks: [
+                {
+                  id: 'command-check',
+                  severity: 'warn',
+                  params: {
+                    name: 'advisory-check',
+                    argv: [process.execPath, '-e', 'console.log("advisory finding line"); process.exit(2)'],
+                  },
+                },
+                {
+                  id: 'command-check',
+                  severity: 'block',
+                  params: {
+                    name: 'gate-check',
+                    argv: [process.execPath, '-e', 'console.log("gate ok"); process.exit(0)'],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+
+        const proc = spawnSync(
+          process.execPath,
+          [
+            cliBin,
+            'verify',
+            '--headless',
+            '--step-role', 'coding',
+            '--workdir', repo,
+            '--flow', flowPath,
+            '--verify-cmd', `node -e "process.stdout.write(require('fs').readFileSync(process.env.AGENFK_TEST_REPORT_FILE, 'utf8'))"`,
+            '--json',
+          ],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              NODE_ENV: 'production',
+              HOME: isolatedHome,
+              USERPROFILE: isolatedHome,
+              AGENFK_API_URL: 'http://127.0.0.1:1',
+              AGENFK_TEST_REPORT_FILE: reportFile,
+            },
+          },
+        );
+
+        expect(proc.status, `stdout=${proc.stdout}\nstderr=${proc.stderr}`).toBe(0);
+        const parsed = JSON.parse(proc.stdout) as HeadlessVerifyResult;
+        expect(parsed.passed).toBe(true);
+        const warnCheck = parsed.results.find((r) => r.id === 'command-check:advisory-check');
+        expect(warnCheck?.severity).toBe('warn');
+        expect(warnCheck?.outcome).toBe('fail');
+        expect(warnCheck?.blocking).toBe(false);
+        expect(warnCheck?.meta?.exitCode).toBe(2);
+        expect(typeof warnCheck?.meta?.durationMs).toBe('number');
+        expect(warnCheck?.meta?.output).toContain('advisory finding line');
+
+        const gateCheck = parsed.results.find((r) => r.id === 'command-check:gate-check');
+        expect(gateCheck?.severity).toBe('block');
+        expect(gateCheck?.outcome).toBe('pass');
+        expect(gateCheck?.blocking).toBe(false);
+        expect(gateCheck?.meta?.exitCode).toBe(0);
+        expect(typeof gateCheck?.meta?.durationMs).toBe('number');
+      } finally {
+        fs.rmSync(isolatedHome, { recursive: true, force: true });
+      }
+    });
+
+    it('exits 125 fail-closed when --sandbox cannot reach Airlock policy for a command-check', () => {
+      const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agenfk-no-home-cmd-sbx-'));
+      try {
+        const marker = path.join(repo, 'should-not-exist-sbx.txt');
+        const flowPath = writeJson(auxDir, 'cmd-sbx-flow.json', {
+          steps: [
+            {
+              name: 'IMPLEMENT',
+              order: 1,
+              role: 'coding',
+              checks: [
+                {
+                  id: 'command-check',
+                  severity: 'warn',
+                  params: {
+                    name: 'sandboxed-check',
+                    argv: [process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`],
+                  },
+                },
+              ],
+            },
+          ],
+        });
+
+        const proc = spawnSync(
+          process.execPath,
+          [
+            cliBin,
+            'verify',
+            '--headless',
+            '--step-role', 'coding',
+            '--workdir', repo,
+            '--flow', flowPath,
+            '--sandbox',
+            '--json',
+          ],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              NODE_ENV: 'production',
+              HOME: isolatedHome,
+              USERPROFILE: isolatedHome,
+              AGENFK_API_URL: 'http://127.0.0.1:1',
+            },
+          },
+        );
+
+        expect(proc.status, `stdout=${proc.stdout}\nstderr=${proc.stderr}`).toBe(125);
+        const parsed = JSON.parse(proc.stdout) as HeadlessVerifyResult;
+        expect(parsed.passed).toBe(false);
+        expect(parsed.exitCode).toBe(125);
+        expect(fs.existsSync(marker)).toBe(false);
+      } finally {
+        fs.rmSync(isolatedHome, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('command-check execution in headless mode (GH-437)', () => {
+    it('supports severity: warn returning findings, output, exitCode, and durationMs without failing passed', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+      const flowPath = writeJson(auxDir, 'warn-flow.json', {
+        steps: [
+          {
+            name: 'IMPLEMENT',
+            order: 1,
+            role: 'coding',
+            checks: [
+              {
+                id: 'command-check',
+                severity: 'warn',
+                params: {
+                  name: 'style-audit',
+                  argv: [process.execPath, '-e', 'console.log("cwd=" + process.cwd()); console.error("warning: unused symbol"); process.exit(3)'],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const res = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        flowPath,
+        verifyCmd: 'vitest run --reporter=json',
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+      });
+
+      expect(res.passed).toBe(true);
+      expect(res.exitCode).toBe(0);
+      const check = res.results.find((r) => r.id === 'command-check:style-audit');
+      expect(check).toBeDefined();
+      expect(check?.severity).toBe('warn');
+      expect(check?.outcome).toBe('fail');
+      expect(check?.blocking).toBe(false);
+      expect(check?.detail).toContain('exited 3');
+      expect(check?.meta?.ran).toBe(true);
+      expect(check?.meta?.exitCode).toBe(3);
+      expect(typeof check?.meta?.durationMs).toBe('number');
+      expect(check!.meta!.durationMs!).toBeGreaterThanOrEqual(0);
+      expect(check?.meta?.output).toContain(`cwd=${fs.realpathSync(repo)}`);
+      expect(check?.meta?.output).toContain('warning: unused symbol');
+    });
+
+    it('supports severity: block failing passed on non-zero exit code and passing on exit 0', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+      const failFlowPath = writeJson(auxDir, 'block-fail-flow.json', {
+        steps: [
+          {
+            name: 'IMPLEMENT',
+            order: 1,
+            role: 'coding',
+            checks: [
+              {
+                id: 'command-check',
+                severity: 'block',
+                params: {
+                  name: 'strict-gate',
+                  argv: [process.execPath, '-e', 'console.error("blocking violation"); process.exit(1)'],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const failRes = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        flowPath: failFlowPath,
+        verifyCmd: 'vitest run --reporter=json',
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+      });
+
+      expect(failRes.passed).toBe(false);
+      expect(failRes.exitCode).toBe(1);
+      const failedCheck = failRes.results.find((r) => r.id === 'command-check:strict-gate');
+      expect(failedCheck?.severity).toBe('block');
+      expect(failedCheck?.outcome).toBe('fail');
+      expect(failedCheck?.blocking).toBe(true);
+      expect(failedCheck?.meta?.exitCode).toBe(1);
+      expect(failedCheck?.meta?.output).toContain('blocking violation');
+      expect(typeof failedCheck?.meta?.durationMs).toBe('number');
+
+      const passFlowPath = writeJson(auxDir, 'block-pass-flow.json', {
+        steps: [
+          {
+            name: 'IMPLEMENT',
+            order: 1,
+            role: 'coding',
+            checks: [
+              {
+                id: 'command-check',
+                severity: 'block',
+                params: {
+                  name: 'strict-gate',
+                  argv: [process.execPath, '-e', 'console.log("all clean"); process.exit(0)'],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const passRes = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        flowPath: passFlowPath,
+        verifyCmd: 'vitest run --reporter=json',
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+      });
+
+      expect(passRes.passed).toBe(true);
+      expect(passRes.exitCode).toBe(0);
+      const passedCheck = passRes.results.find((r) => r.id === 'command-check:strict-gate');
+      expect(passedCheck?.outcome).toBe('pass');
+      expect(passedCheck?.blocking).toBe(false);
+      expect(passedCheck?.meta?.exitCode).toBe(0);
+      expect(passedCheck?.meta?.output).toContain('all clean');
+    });
+
+    it('runs argv directly without a shell and strips AGENFK_* environment variables', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+      const pwnFile = path.join(repo, 'pwned.txt');
+      const trickyArg = `literal; touch ${pwnFile}`;
+      const ctxPath = writeJson(auxDir, 'argv-no-shell-ctx.json', {
+        checks: [
+          {
+            id: 'command-check',
+            severity: 'block',
+            params: {
+              name: 'argv-check',
+              argv: [
+                process.execPath,
+                '-e',
+                'console.log(JSON.stringify({ arg: process.argv[1], hasAgenfk: Object.keys(process.env).some(k => k.startsWith("AGENFK_")) }))',
+                trickyArg,
+              ],
+            },
+          },
+        ],
+      } satisfies HeadlessContext);
+
+      const prevSecret = process.env.AGENFK_SECRET_TEST_437;
+      process.env.AGENFK_SECRET_TEST_437 = 'must-not-leak';
+      try {
+        const res = await runHeadlessVerify({
+          stepRole: 'coding',
+          workdir: repo,
+          contextPath: ctxPath,
+          verifyCmd: 'vitest run --reporter=json',
+          execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+        });
+
+        expect(res.passed).toBe(true);
+        expect(fs.existsSync(pwnFile)).toBe(false);
+        const check = res.results.find((r) => r.id === 'command-check:argv-check');
+        expect(check?.outcome).toBe('pass');
+        const payload = JSON.parse(check!.meta!.output!);
+        expect(payload.arg).toBe(trickyArg);
+        expect(payload.hasAgenfk).toBe(false);
+      } finally {
+        if (prevSecret === undefined) delete process.env.AGENFK_SECRET_TEST_437;
+        else process.env.AGENFK_SECRET_TEST_437 = prevSecret;
+      }
+    });
+
+    it('handles command-check timeout and ENOENT program-not-found errors', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+
+      const timeoutCtx = writeJson(auxDir, 'timeout-ctx.json', {
+        checks: [
+          {
+            id: 'command-check',
+            severity: 'block',
+            params: {
+              name: 'slow-cmd',
+              argv: [process.execPath, '-e', 'setTimeout(() => {}, 10000)'],
+            },
+          },
+        ],
+      } satisfies HeadlessContext);
+
+      const timeoutRes = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        contextPath: timeoutCtx,
+        verifyCmd: 'vitest run --reporter=json',
+        commandTimeoutMs: 150,
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+      });
+
+      expect(timeoutRes.passed).toBe(false);
+      const timedOutCheck = timeoutRes.results.find((r) => r.id === 'command-check:slow-cmd');
+      expect(timedOutCheck?.outcome).toBe('fail');
+      expect(timedOutCheck?.blocking).toBe(true);
+      expect(timedOutCheck?.detail).toContain('timed out');
+      expect(timedOutCheck?.meta?.timedOut).toBe(true);
+      expect(timedOutCheck?.meta?.exitCode).toBeNull();
+      expect(timedOutCheck!.meta!.durationMs!).toBeGreaterThanOrEqual(100);
+
+      const enoentCtx = writeJson(auxDir, 'enoent-ctx.json', {
+        checks: [
+          {
+            id: 'command-check',
+            severity: 'warn',
+            params: {
+              name: 'missing-bin',
+              argv: ['__agenfk_nonexistent_binary_437__', '--version'],
+            },
+          },
+        ],
+      } satisfies HeadlessContext);
+
+      const enoentRes = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        contextPath: enoentCtx,
+        verifyCmd: 'vitest run --reporter=json',
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+      });
+
+      expect(enoentRes.passed).toBe(true);
+      const missingCheck = enoentRes.results.find((r) => r.id === 'command-check:missing-bin');
+      expect(missingCheck?.outcome).toBe('fail');
+      expect(missingCheck?.blocking).toBe(false);
+      expect(missingCheck?.detail).toContain('program not found');
+      expect(missingCheck?.meta?.notFound).toBe(true);
+      expect(missingCheck?.meta?.exitCode).toBeNull();
+    });
+
+    it('preserves fail-closed exit 125 when --sandbox fails for a command-check', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+      const ctxPath = writeJson(auxDir, 'sandbox-cmd-ctx.json', {
+        card: { projectId: 'proj-437' },
+        checks: [
+          {
+            id: 'command-check',
+            severity: 'warn',
+            params: {
+              name: 'sandboxed-lint',
+              argv: ['my-linter', '--strict'],
+            },
+          },
+        ],
+      } satisfies HeadlessContext);
+
+      const seenReqs: Array<{ argv: string[]; cwd: string; sandbox: boolean; projectId?: string }> = [];
+      const res = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        contextPath: ctxPath,
+        verifyCmd: 'vitest run --reporter=json',
+        sandbox: true,
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+        execArgv: async (req) => {
+          seenReqs.push({ argv: req.argv, cwd: req.cwd, sandbox: req.sandbox, projectId: req.projectId });
+          return {
+            exitCode: EXEC_CANNOT_SANDBOX,
+            stdout: '',
+            stderr: '[agenfk airlock] sandbox unavailable for command-check. The command was not run.',
+            durationMs: 12,
+          };
+        },
+      });
+
+      expect(seenReqs).toEqual([{ argv: ['my-linter', '--strict'], cwd: repo, sandbox: true, projectId: 'proj-437' }]);
+      expect(res.passed).toBe(false);
+      expect(res.exitCode).toBe(EXEC_CANNOT_SANDBOX);
+      expect(res.error).toContain('sandbox unavailable');
+    });
+
+    it('refuses to run command-checks from a community registry flow', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+      const flowPath = writeJson(auxDir, 'registry-flow.json', {
+        origin: 'registry',
+        steps: [
+          {
+            name: 'IMPLEMENT',
+            order: 1,
+            role: 'coding',
+            checks: [
+              {
+                id: 'command-check',
+                severity: 'block',
+                params: {
+                  name: 'untrusted',
+                  argv: [process.execPath, '-e', 'process.exit(0)'],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      let ran = false;
+      const res = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        flowPath,
+        verifyCmd: 'vitest run --reporter=json',
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+        execArgv: async () => {
+          ran = true;
+          return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+        },
+      });
+
+      expect(ran).toBe(false);
+      expect(res.passed).toBe(false);
+      const check = res.results.find((r) => r.id === 'command-check:untrusted');
+      expect(check?.outcome).toBe('fail');
+      expect(check?.detail).toContain('community registry');
+    });
+
+    it('refuses approval:person command-checks without running them in headless mode', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+      const ctxPath = writeJson(auxDir, 'person-approval-ctx.json', {
+        checks: [
+          {
+            id: 'command-check',
+            severity: 'block',
+            params: {
+              name: 'privileged',
+              argv: [process.execPath, '-e', 'process.exit(0)'],
+              approval: 'person',
+            },
+          },
+        ],
+      } satisfies HeadlessContext);
+
+      let ran = false;
+      const res = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        contextPath: ctxPath,
+        verifyCmd: 'vitest run --reporter=json',
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+        execArgv: async () => {
+          ran = true;
+          return { exitCode: 0, stdout: '', stderr: '', durationMs: 1 };
+        },
+      });
+
+      expect(ran).toBe(false);
+      expect(res.passed).toBe(false);
+      const check = res.results.find((r) => r.id === 'command-check:privileged');
+      expect(check?.outcome).toBe('fail');
+      expect(check?.meta?.ran).toBe(false);
+      expect(check?.detail).toContain('approval: person');
+    });
+
+    it('rejects invalid argv including NUL bytes as unavailable without crashing', async () => {
+      const greenReport = vitestReport(repo, [{
+        relPath: 'src/math.test.ts',
+        assertions: [{ fullName: 'adds two numbers', status: 'passed' }],
+      }]);
+      const ctxPath = writeJson(auxDir, 'invalid-argv-ctx.json', {
+        checks: [
+          {
+            id: 'command-check',
+            severity: 'warn',
+            params: {
+              name: 'nul-arg',
+              argv: ['echo', 'bad\0arg'],
+            },
+          },
+        ],
+      } satisfies HeadlessContext);
+
+      const res = await runHeadlessVerify({
+        stepRole: 'coding',
+        workdir: repo,
+        contextPath: ctxPath,
+        verifyCmd: 'vitest run --reporter=json',
+        execCommand: async () => ({ exitCode: 0, stdout: greenReport, stderr: '' }),
+      });
+
+      expect(res.passed).toBe(true);
+      const check = res.results.find((r) => r.id === 'command-check:nul-arg');
+      expect(check?.outcome).toBe('unavailable');
+      expect(check?.meta?.ran).toBe(false);
+    });
+
+    it('runs command-checks even without --verify-cmd (e.g. on review role)', async () => {
+      const baseRef = git(repo, ['rev-parse', 'HEAD']);
+      const head = git(repo, ['rev-parse', 'HEAD']);
+      const ctxPath = writeJson(auxDir, 'review-cmd-ctx.json', {
+        baseRef,
+        authorModel: 'claude-opus-4-6',
+        reviewerModel: 'gpt-5.2',
+        reviewRecord: {
+          range: { from: baseRef, to: head },
+          findings: [],
+        },
+        checks: [
+          {
+            id: 'command-check',
+            severity: 'warn',
+            params: {
+              name: 'review-advisory',
+              argv: [process.execPath, '-e', 'process.stdout.write("line1"); process.stderr.write("line2"); process.exit(1)'],
+            },
+          },
+        ],
+      } satisfies HeadlessContext);
+
+      const res = await runHeadlessVerify({
+        stepRole: 'review',
+        workdir: repo,
+        contextPath: ctxPath,
+      });
+
+      expect(res.passed).toBe(true);
+      const check = res.results.find((r) => r.id === 'command-check:review-advisory');
+      expect(check?.outcome).toBe('fail');
+      expect(check?.blocking).toBe(false);
+      expect(check?.meta?.output).toBe('line1\nline2');
+      expect(check?.meta?.exitCode).toBe(1);
+    });
   });
 });
