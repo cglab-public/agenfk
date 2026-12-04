@@ -10,6 +10,8 @@ import { describe, it, expect, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { runInstall, cleanupHome, makeHome, REPO_ROOT } from './helpers/runInstaller';
+// @ts-ignore — plain ESM helper with no type declarations
+import { buildAgyHooksConfig } from '../../../../scripts/install-helpers.mjs';
 
 const homes: string[] = [];
 afterAll(() => { for (const h of homes) cleanupHome(h); });
@@ -66,4 +68,84 @@ describe('GH-294 T4 - the installer ships the Airlock adapters', () => {
     expect(settings).not.toContain('agenfk-airlock-hook');
     expect(fs.existsSync(path.join(home, '.agenfk', 'bin', 'agenfk-airlock-hook.mjs'))).toBe(true);
   }, 180_000);
+
+  // GH-430: Antigravity CLI (agy) reads named hook groups from ~/.gemini/config/hooks.json.
+  it('agy: the Airlock hook is installed to ~/.agenfk/bin and registered under "agenfk-airlock" without clobbering existing hooks', () => {
+    const home = makeHome('agenfk-airlock-agy');
+    homes.push(home);
+    const configDir = path.join(home, '.gemini', 'config');
+    fs.mkdirSync(configDir, { recursive: true });
+    const hooksPath = path.join(configDir, 'hooks.json');
+    const existing = {
+      'user-custom-hook': {
+        PreToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: 'echo user-hook' }] }],
+      },
+    };
+    fs.writeFileSync(hooksPath, JSON.stringify(existing, null, 2));
+
+    const r = runInstall(['--only=agy'], home);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+
+    const script = path.join(home, '.agenfk', 'bin', 'agenfk-airlock-hook.mjs');
+    expect(fs.readFileSync(script, 'utf8')).toBe(source('agenfk-airlock-hook.mjs'));
+
+    const expectedCmd = `node "${script}" --client agy`;
+    const hooks = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+    expect(hooks['user-custom-hook']).toEqual(existing['user-custom-hook']);
+    expect(hooks['agenfk-airlock']).toEqual({
+      PreToolUse: [
+        {
+          matcher: '*',
+          hooks: [{ type: 'command', command: expectedCmd }],
+        },
+      ],
+    });
+
+    // Re-install is idempotent and preserves existing user hooks.
+    const r2 = runInstall(['--only=agy'], home);
+    expect(r2.status, r2.stdout + r2.stderr).toBe(0);
+    expect(JSON.parse(fs.readFileSync(hooksPath, 'utf8'))).toEqual(hooks);
+  }, 180_000);
+});
+
+describe('GH-430 — buildAgyHooksConfig', () => {
+  const CMD = 'node "/h/.agenfk/bin/agenfk-airlock-hook.mjs" --client agy';
+
+  it('registers agenfk-airlock PreToolUse with wildcard matcher', () => {
+    const cfg = buildAgyHooksConfig({}, CMD);
+    expect(cfg).toEqual({
+      'agenfk-airlock': {
+        PreToolUse: [
+          {
+            matcher: '*',
+            hooks: [{ type: 'command', command: CMD }],
+          },
+        ],
+      },
+    });
+  });
+
+  it('preserves existing named keys and user hooks and is idempotent on re-install', () => {
+    const existing = {
+      'my-audit': {
+        PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: '/usr/local/bin/audit' }] }],
+      },
+      'post-notify': {
+        PostToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: '/usr/local/bin/notify' }] }],
+      },
+    };
+    const once = buildAgyHooksConfig(existing, CMD);
+    const twice = buildAgyHooksConfig(once, CMD);
+    expect(twice['my-audit']).toEqual(existing['my-audit']);
+    expect(twice['post-notify']).toEqual(existing['post-notify']);
+    expect(twice['agenfk-airlock'].PreToolUse).toHaveLength(1);
+    expect(twice['agenfk-airlock'].PreToolUse[0].hooks).toEqual([{ type: 'command', command: CMD }]);
+    // Does not mutate input object
+    expect(existing).not.toHaveProperty('agenfk-airlock');
+  });
+
+  it('handles null/invalid existing config safely', () => {
+    expect(buildAgyHooksConfig(null, CMD)['agenfk-airlock'].PreToolUse).toHaveLength(1);
+    expect(buildAgyHooksConfig([], CMD)['agenfk-airlock'].PreToolUse).toHaveLength(1);
+  });
 });
