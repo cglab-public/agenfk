@@ -4545,7 +4545,7 @@ program
   .option('--flow <flow.json>', 'With --headless: optional flow JSON file defining step checks')
   .option('--context <context.json>', 'With --headless: optional context JSON file with step-to-step state')
   .option('--verify-cmd <cmd>', 'With --headless: command to run for test capture / verification')
-  .option('--sandbox', 'With --headless: run --verify-cmd inside agenfk airlock exec (fail-closed exit 125)')
+  .option('--sandbox', 'With --headless: run --verify-cmd and command-check checks inside agenfk airlock exec (fail-closed exit 125)')
   .option('--json', 'With --plan or --headless: print structured JSON output')
   .action(async (id, command, options) => {
     if (options.headless) {

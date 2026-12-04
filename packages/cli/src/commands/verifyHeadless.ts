@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { StringDecoder } from 'string_decoder';
 import { execFileSync, spawn } from 'child_process';
 import { v4 as uuidv4 } from 'uuid';
 import {
@@ -22,6 +23,7 @@ import {
   surfaceOf,
   transcriptRoot,
   type CaptureRecord,
+  type CheckMeta,
   type CheckResult,
   type CheckSeverity,
   type EngineContext,
@@ -104,6 +106,7 @@ export interface HeadlessContext {
   };
   repo?: string;
   commandRevision?: number | null;
+  commandTimeoutMs?: number;
   receiptsMode?: 'shadow' | 'enforce' | null;
 }
 
@@ -203,6 +206,23 @@ export interface HeadlessCommandResult {
   stderr: string;
 }
 
+export interface HeadlessArgvRequest {
+  argv: string[];
+  cwd: string;
+  timeoutMs: number;
+  sandbox: boolean;
+  projectId?: string;
+}
+
+export interface HeadlessArgvResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  timedOut?: boolean;
+  notFound?: boolean;
+}
+
 export interface HeadlessVerifyOptions {
   stepRole: string;
   workdir?: string;
@@ -211,7 +231,9 @@ export interface HeadlessVerifyOptions {
   verifyCmd?: string;
   sandbox?: boolean;
   json?: boolean;
+  commandTimeoutMs?: number;
   execCommand?: (req: HeadlessCommandRequest) => Promise<HeadlessCommandResult>;
+  execArgv?: (req: HeadlessArgvRequest) => Promise<HeadlessArgvResult>;
 }
 
 const ENGINE_RECORDS: ReadonlySet<RecordName> = new Set(['stepEntryTests']);
@@ -245,6 +267,196 @@ function listWorkdirFiles(workdir: string): string[] {
   } catch {
     return [];
   }
+}
+
+const DEFAULT_COMMAND_TIMEOUT_MS = 5 * 60 * 1000;
+const COMMAND_OUTPUT_TAIL_MAX = 8192;
+const COMMAND_DETAIL_MAX = 500;
+const COMMAND_BUFFER_CAP = 16 * 1024 * 1024;
+
+function commandEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (!k.startsWith('AGENFK_')) out[k] = v;
+  }
+  return out;
+}
+
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function formatCommandLine(argv: readonly string[]): string {
+  return argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : JSON.stringify(a))).join(' ');
+}
+
+function tailOutput(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= COMMAND_OUTPUT_TAIL_MAX) return trimmed;
+  return `…${trimmed.slice(-COMMAND_OUTPUT_TAIL_MAX)}`;
+}
+
+function withCommandOutput(line: string, output: string): string {
+  if (!output) return line;
+  const room = COMMAND_DETAIL_MAX - line.length - 2;
+  if (room <= 0) return line;
+  return `${line}\n${output.length > room ? `…${output.slice(-(room - 1))}` : output}`;
+}
+
+function resolveCommandTimeoutMs(optionMs?: number, contextMs?: number): number {
+  if (typeof optionMs === 'number' && Number.isFinite(optionMs) && optionMs > 0) return optionMs;
+  if (typeof contextMs === 'number' && Number.isFinite(contextMs) && contextMs > 0) return contextMs;
+  const envMs = Number(process.env.AGENFK_COMMAND_CHECK_TIMEOUT_MS);
+  if (Number.isFinite(envMs) && envMs > 0) return envMs;
+  return DEFAULT_COMMAND_TIMEOUT_MS;
+}
+
+function defaultExecArgv(req: HeadlessArgvRequest): Promise<HeadlessArgvResult> {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    let stdout = '';
+    let stderr = '';
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    let timedOut = false;
+    let settled = false;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+
+    const useGroup = process.platform !== 'win32';
+    let child;
+    try {
+      if (req.sandbox) {
+        if (process.platform === 'win32') {
+          resolve({
+            exitCode: EXEC_CANNOT_SANDBOX,
+            stdout: '',
+            stderr: '[agenfk airlock] Airlock has no sandbox on Windows to run commands in. The command was not run.',
+            durationMs: Date.now() - startedAt,
+          });
+          return;
+        }
+        const cliEntry = path.resolve(__dirname, '../../bin/agenfk.js');
+        if (!fs.existsSync(cliEntry)) {
+          resolve({
+            exitCode: EXEC_CANNOT_SANDBOX,
+            stdout: '',
+            stderr: `[agenfk airlock] agenfk CLI entry not found at ${cliEntry}. The command was not run.`,
+            durationMs: Date.now() - startedAt,
+          });
+          return;
+        }
+        const args = [cliEntry, 'airlock', 'exec', '--no-process-group', '--cwd', req.cwd];
+        if (req.projectId) args.push('--project-id', req.projectId);
+        args.push('--', req.argv.map(shellQuote).join(' '));
+        child = spawn(process.execPath, args, {
+          cwd: req.cwd,
+          detached: useGroup,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      } else {
+        child = spawn(req.argv[0], req.argv.slice(1), {
+          cwd: req.cwd,
+          env: commandEnv(),
+          detached: useGroup,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      }
+    } catch (err: any) {
+      resolve({
+        exitCode: req.sandbox ? EXEC_CANNOT_SANDBOX : null,
+        stdout: '',
+        stderr: err?.message ?? String(err),
+        durationMs: Date.now() - startedAt,
+      });
+      return;
+    }
+
+    const appendBounded = (prev: string, text: string): string => {
+      const next = prev + text;
+      if (next.length > COMMAND_BUFFER_CAP) {
+        return next.slice(-COMMAND_OUTPUT_TAIL_MAX * 4);
+      }
+      return next;
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => { stdout = appendBounded(stdout, stdoutDecoder.write(chunk)); });
+    child.stderr?.on('data', (chunk: Buffer) => { stderr = appendBounded(stderr, stderrDecoder.write(chunk)); });
+
+    const killGroup = () => {
+      try {
+        if (useGroup && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {
+        try { child.kill('SIGKILL'); } catch { /* already exited */ }
+      }
+    };
+
+    const flushAndDone = (result: Omit<HeadlessArgvResult, 'stdout' | 'stderr'>, extraStderr?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (grace) clearTimeout(grace);
+      const finalStdout = appendBounded(stdout, stdoutDecoder.end());
+      let finalStderr = appendBounded(stderr, stderrDecoder.end());
+      if (extraStderr) {
+        finalStderr = finalStderr ? `${finalStderr}\n${extraStderr}` : extraStderr;
+      }
+      resolve({ ...result, stdout: finalStdout, stderr: finalStderr });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+      grace = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        flushAndDone({
+          exitCode: null,
+          durationMs: Date.now() - startedAt,
+          timedOut: true,
+        });
+      }, 500);
+    }, req.timeoutMs);
+
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      if (err?.code === 'ENOENT') {
+        flushAndDone({
+          exitCode: req.sandbox ? EXEC_CANNOT_SANDBOX : null,
+          durationMs: Date.now() - startedAt,
+          notFound: true,
+        }, stderr ? undefined : err.message);
+        return;
+      }
+      flushAndDone({
+        exitCode: req.sandbox ? EXEC_CANNOT_SANDBOX : null,
+        durationMs: Date.now() - startedAt,
+      }, err.message);
+    });
+
+    const finish = (code: number | null) => {
+      flushAndDone({
+        exitCode: timedOut ? null : (code ?? (req.sandbox ? EXEC_CANNOT_SANDBOX : null)),
+        durationMs: Date.now() - startedAt,
+        ...(timedOut ? { timedOut: true } : {}),
+      });
+    };
+
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      if (useGroup && !req.sandbox) killGroup();
+      if (!grace) {
+        grace = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(code);
+        }, 500);
+      }
+    });
+
+    child.on('close', (code) => finish(code));
+  });
 }
 
 function defaultExecCommand(req: HeadlessCommandRequest): Promise<HeadlessCommandResult> {
@@ -410,9 +622,10 @@ function buildResolvedRef(
   };
 }
 
-export function resolveHeadlessChecks(
+function resolveHeadlessChecksInternal(
   stepRole: HeadlessStepRole,
   context: HeadlessContext,
+  rawFlow: any,
   flowPath?: string,
 ): ResolvedCheck[] {
   const availableRecords = new Set<RecordName>();
@@ -426,7 +639,6 @@ export function resolveHeadlessChecks(
   let stepName = context.stepName ?? stepRole;
 
   if (flowPath) {
-    const rawFlow = readJsonFile<any>(flowPath, 'flow');
     const steps: any[] = Array.isArray(rawFlow) ? rawFlow : Array.isArray(rawFlow?.steps) ? rawFlow.steps : [];
     if (!steps.length) {
       throw new Error(`Flow file ${flowPath} contains no steps.`);
@@ -459,11 +671,117 @@ export function resolveHeadlessChecks(
   for (const extra of context.checks ?? []) {
     const c = buildResolvedRef(extra, stepName, 'flow', availableRecords);
     if (!c) continue;
-    const exists = resolved.some((r) => r.id === c.id && JSON.stringify(r.params) === JSON.stringify(c.params));
+    const exists = resolved.some(
+      (r) => r.id === c.id && (c.id.startsWith('command-check:') || JSON.stringify(r.params) === JSON.stringify(c.params)),
+    );
     if (!exists) resolved.push(c);
   }
 
   return resolved;
+}
+
+export function resolveHeadlessChecks(
+  stepRole: HeadlessStepRole,
+  context: HeadlessContext,
+  flowPath?: string,
+): ResolvedCheck[] {
+  const rawFlow = flowPath ? readJsonFile<any>(flowPath, 'flow') : undefined;
+  return resolveHeadlessChecksInternal(stepRole, context, rawFlow, flowPath);
+}
+
+async function runHeadlessCommandChecks(
+  commandChecks: readonly ResolvedCheck[],
+  opts: {
+    workdir: string;
+    flowOrigin: unknown;
+    timeoutMs: number;
+    sandbox: boolean;
+    projectId?: string;
+    execArgv: (req: HeadlessArgvRequest) => Promise<HeadlessArgvResult>;
+  },
+): Promise<{ commandResults: NonNullable<EngineContext['commandResults']> } | { sandboxError: string }> {
+  const commandResults: NonNullable<EngineContext['commandResults']> = {};
+  for (const c of commandChecks) {
+    let argv: unknown;
+    try {
+      argv = JSON.parse(c.params.argv);
+    } catch {
+      argv = null;
+    }
+    if (
+      !Array.isArray(argv)
+      || argv.length === 0
+      || argv.length > 64
+      || !argv.every((a): a is string => typeof a === 'string' && a.length > 0 && a.length <= 4096 && !a.includes('\0'))
+    ) {
+      commandResults[c.id] = {
+        outcome: 'unavailable',
+        detail: 'invalid command-check argv: must be a non-empty array of non-empty strings without NUL bytes',
+        meta: { ran: false },
+      };
+      continue;
+    }
+    const shown = formatCommandLine(argv);
+    if (opts.flowOrigin === 'registry') {
+      commandResults[c.id] = {
+        outcome: 'fail',
+        detail: `not run: this flow was installed from the community registry, and only flows from your org's hub or made on this machine may run commands. Publish it through your hub, or copy it into a local flow, to use ${shown}.`,
+        meta: { ran: false },
+      };
+      continue;
+    }
+    if (c.params.approval === 'person') {
+      commandResults[c.id] = {
+        outcome: 'fail',
+        detail: `not run: command ${shown} requires a person's passkey approval on the board (approval: person), which is unavailable in headless mode.`,
+        meta: { ran: false },
+      };
+      continue;
+    }
+    const r = await opts.execArgv({
+      argv,
+      cwd: opts.workdir,
+      timeoutMs: opts.timeoutMs,
+      sandbox: opts.sandbox,
+      projectId: opts.projectId,
+    });
+    if (opts.sandbox && r.exitCode === EXEC_CANNOT_SANDBOX) {
+      const error = r.stderr.trim() || r.stdout.trim() || 'Airlock sandbox could not start (exit 125). The command was not run.';
+      return { sandboxError: error };
+    }
+    const combined = r.stdout && r.stderr && !r.stdout.endsWith('\n')
+      ? `${r.stdout}\n${r.stderr}`
+      : `${r.stdout}${r.stderr}`;
+    const output = tailOutput(combined);
+    const meta: CheckMeta = {
+      ran: true,
+      exitCode: r.exitCode,
+      durationMs: r.durationMs,
+      output,
+      ...(r.timedOut ? { timedOut: true } : {}),
+      ...(r.notFound ? { notFound: true } : {}),
+    };
+    if (r.exitCode === 0) {
+      commandResults[c.id] = {
+        outcome: 'pass',
+        detail: withCommandOutput(`${shown} exited 0`, output),
+        meta,
+      };
+    } else {
+      const summary = r.notFound
+        ? `${shown}: program not found (${argv[0]})`
+        : withCommandOutput(
+            `${shown} ${r.timedOut ? 'timed out' : `exited ${r.exitCode ?? 'without a code (killed)'}`}`,
+            output,
+          );
+      commandResults[c.id] = {
+        outcome: 'fail',
+        detail: summary,
+        meta,
+      };
+    }
+  }
+  return { commandResults };
 }
 
 function normalizeCapture(
@@ -683,10 +1001,36 @@ export async function runHeadlessVerify(options: HeadlessVerifyOptions): Promise
   const headTree = gitOptional(workdir, ['rev-parse', 'HEAD^{tree}']);
   const baseRef = context.baseRef ?? context.entryHead ?? headCommit;
   const prSizing = computeHeadlessPrSizing(context);
-  const resolved = resolveHeadlessChecks(stepRole, context, options.flowPath);
+  const rawFlow = options.flowPath ? readJsonFile<any>(options.flowPath, 'flow') : undefined;
+  const flowOrigin = rawFlow?.origin;
+  const resolved = resolveHeadlessChecksInternal(stepRole, context, rawFlow, options.flowPath);
 
   const shouldRunCmd = Boolean(options.verifyCmd) && (needsCapture(resolved) || stepRole !== 'review' || Boolean(options.verifyCmd));
   const execCommand = options.execCommand ?? defaultExecCommand;
+  const execArgv = options.execArgv ?? defaultExecArgv;
+
+  const buildSandboxFailClosed = (error: string): HeadlessVerifyResult => ({
+    passed: false,
+    stepRole,
+    exitCode: EXEC_CANNOT_SANDBOX,
+    workdir,
+    results: [],
+    snapshot: {
+      stepEntryTests: normalizeCapture(context.stepEntryTests, testPaths),
+      redSet: context.redSet ?? null,
+      testSurface: context.testSurface?.files ? {
+        files: context.testSurface.files,
+        scope: context.testSurface.scope ?? 'declared',
+        complete: context.testSurface.complete ?? true,
+        declared: context.testSurface.declared ?? testPaths,
+        head: context.testSurface.head ?? baseRef,
+      } : null,
+      authoredTests: context.authoredTests ?? null,
+      baseRef,
+    },
+    prSizing,
+    error,
+  });
 
   let capture: CaptureRecord | null = normalizeCapture(context.capture, testPaths);
   let captureError: string | undefined;
@@ -707,28 +1051,7 @@ export async function runHeadlessVerify(options: HeadlessVerifyOptions): Promise
 
     if (options.sandbox && execRes.exitCode === EXEC_CANNOT_SANDBOX) {
       const error = execRes.stderr.trim() || 'Airlock sandbox could not start (exit 125). The command was not run.';
-      return {
-        passed: false,
-        stepRole,
-        exitCode: EXEC_CANNOT_SANDBOX,
-        workdir,
-        results: [],
-        snapshot: {
-          stepEntryTests: normalizeCapture(context.stepEntryTests, testPaths),
-          redSet: context.redSet ?? null,
-          testSurface: context.testSurface?.files ? {
-            files: context.testSurface.files,
-            scope: context.testSurface.scope ?? 'declared',
-            complete: context.testSurface.complete ?? true,
-            declared: context.testSurface.declared ?? testPaths,
-            head: context.testSurface.head ?? baseRef,
-          } : null,
-          authoredTests: context.authoredTests ?? null,
-          baseRef,
-        },
-        prSizing,
-        error,
-      };
+      return buildSandboxFailClosed(error);
     }
 
     let reportSource: string | null = null;
@@ -788,6 +1111,23 @@ export async function runHeadlessVerify(options: HeadlessVerifyOptions): Promise
     }
   }
 
+  const commandChecks = resolved.filter((c) => c.applicable && c.id.startsWith('command-check:'));
+  let commandResults: EngineContext['commandResults'];
+  if (commandChecks.length > 0) {
+    const cmdOut = await runHeadlessCommandChecks(commandChecks, {
+      workdir,
+      flowOrigin,
+      timeoutMs: resolveCommandTimeoutMs(options.commandTimeoutMs, context.commandTimeoutMs),
+      sandbox: Boolean(options.sandbox),
+      projectId: context.card?.projectId,
+      execArgv,
+    });
+    if ('sandboxError' in cmdOut) {
+      return buildSandboxFailClosed(cmdOut.sandboxError);
+    }
+    commandResults = cmdOut.commandResults;
+  }
+
   const entryCapture = normalizeCapture(context.stepEntryTests, testPaths);
   const records: Partial<Record<RecordName, unknown>> = {};
   if (Array.isArray(context.redSet)) records.redSet = context.redSet;
@@ -831,6 +1171,7 @@ export async function runHeadlessVerify(options: HeadlessVerifyOptions): Promise
     records,
     ...(reviewPack ? { review: reviewPack.review } : {}),
     ...(context.treeWarnings ? { treeWarnings: context.treeWarnings } : {}),
+    ...(commandResults ? { commandResults } : {}),
   };
 
   const evaluated = evaluateChecks(resolved, engineCtx);
