@@ -15,6 +15,7 @@ import { airlockAdminRouter, airlockRouter, AIRLOCK_ADMIN_BODY_LIMIT } from './r
 import { receiptsRouter } from './routes/receipts.js';
 import { ciRouter, ciTokensAdminRouter } from './routes/ci.js';
 import { readonlySyncRouter } from './routes/readonlySync.js';
+import { serviceIngestRouter } from './routes/serviceIngest.js';
 import { parseServiceTokensEnv } from './auth/serviceToken.js';
 import { googleRouter } from './auth/google.js';
 import { entraRouter } from './auth/entra.js';
@@ -260,6 +261,7 @@ export async function createHubApp(
   mountRouter(app, '/v1/admin/airlock', airlockAdminRouter(ctx));
   mountRouter(app, '/v1', airlockRouter(ctx));
   mountRouter(app, '/v1', readonlySyncRouter(ctx));
+  mountRouter(app, '/v1', serviceIngestRouter(ctx));
   mountRouter(app, '/v1', receiptsRouter(ctx));
   mountRouter(app, '/v1/ci', ciRouter(ctx));
   mountRouter(app, '/v1/admin/ci-tokens', ciTokensAdminRouter(ctx));

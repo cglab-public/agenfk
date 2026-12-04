@@ -57,7 +57,8 @@ const SCHEMA_SQLITE = `
     external_id TEXT,
     reporting_version TEXT,
     payload TEXT NOT NULL,
-    child_hub_id TEXT
+    child_hub_id TEXT,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_events_org_time ON events(org_id, occurred_at);
   CREATE INDEX IF NOT EXISTS idx_events_user_time ON events(org_id, user_key, occurred_at);
@@ -882,7 +883,8 @@ const SCHEMA_SQLITE = `
     not_reusable_reason TEXT,
     report_gz_b64 TEXT,
     report_bytes INTEGER,
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_receipts_repo
     ON receipts(org_id, remote_url, kind, content_tree);
@@ -1106,8 +1108,18 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
   // events.child_hub_id — CGLAB-184. Nullable, so existing rows keep meaning
   // "this hub's own data" without a backfill.
   const evCols2 = raw.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>;
-  if (!new Set(evCols2.map(c => c.name)).has('child_hub_id')) {
+  const evHave2 = new Set(evCols2.map(c => c.name));
+  if (!evHave2.has('child_hub_id')) {
     raw.exec("ALTER TABLE events ADD COLUMN child_hub_id TEXT");
+  }
+  if (!evHave2.has('actor_kind')) {
+    raw.exec("ALTER TABLE events ADD COLUMN actor_kind TEXT NOT NULL DEFAULT 'human'");
+  }
+  raw.exec("CREATE INDEX IF NOT EXISTS idx_events_org_actor_kind ON events(org_id, actor_kind, occurred_at)");
+
+  const rcptCols = raw.prepare("PRAGMA table_info(receipts)").all() as Array<{ name: string }>;
+  if (rcptCols.length > 0 && !new Set(rcptCols.map(c => c.name)).has('actor_kind')) {
+    raw.exec("ALTER TABLE receipts ADD COLUMN actor_kind TEXT NOT NULL DEFAULT 'human'");
   }
 
   // rollups_daily.child_hub_id joins the PRIMARY KEY, which SQLite cannot do
