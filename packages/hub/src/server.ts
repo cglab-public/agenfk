@@ -14,6 +14,8 @@ import { repoSettingsAdminRouter, repoSettingsRouter } from './routes/repoSettin
 import { airlockAdminRouter, airlockRouter, AIRLOCK_ADMIN_BODY_LIMIT } from './routes/airlock.js';
 import { receiptsRouter } from './routes/receipts.js';
 import { ciRouter, ciTokensAdminRouter } from './routes/ci.js';
+import { readonlySyncRouter } from './routes/readonlySync.js';
+import { parseServiceTokensEnv } from './auth/serviceToken.js';
 import { googleRouter } from './auth/google.js';
 import { entraRouter } from './auth/entra.js';
 import { ensureBootstrapToken } from './auth/bootstrapToken.js';
@@ -257,6 +259,7 @@ export async function createHubApp(
   mountRouter(app, '/v1', repoSettingsRouter(ctx));
   mountRouter(app, '/v1/admin/airlock', airlockAdminRouter(ctx));
   mountRouter(app, '/v1', airlockRouter(ctx));
+  mountRouter(app, '/v1', readonlySyncRouter(ctx));
   mountRouter(app, '/v1', receiptsRouter(ctx));
   mountRouter(app, '/v1/ci', ciRouter(ctx));
   mountRouter(app, '/v1/admin/ci-tokens', ciTokensAdminRouter(ctx));
@@ -519,15 +522,17 @@ export function configFromEnv(): HubServerConfig & { backend?: HubBackend; pgUrl
   const rawBackend = process.env.AGENFK_HUB_DB?.trim().toLowerCase();
   const backend: HubBackend | undefined =
     rawBackend === 'sqlite' || rawBackend === 'postgres' ? rawBackend : undefined;
+  const defaultOrgId = process.env.AGENFK_HUB_ORG_ID || 'default';
   return {
     dbPath: process.env.AGENFK_HUB_DB_PATH || '/var/lib/agenfk-hub/hub.sqlite',
     secretKey,
     sessionSecret,
-    defaultOrgId: process.env.AGENFK_HUB_ORG_ID || 'default',
+    defaultOrgId,
     forcePasswordLogin: process.env.AGENFK_HUB_FORCE_PASSWORD_LOGIN === '1',
     resetAdminEmail: process.env.AGENFK_HUB_RESET_ADMIN_EMAIL?.trim() || undefined,
     trustProxy: parseTrustProxy(process.env.AGENFK_HUB_TRUST_PROXY),
     publicUrl: parsePublicUrl(process.env.AGENFK_HUB_PUBLIC_URL),
+    serviceTokens: parseServiceTokensEnv(process.env.AGENFK_HUB_SERVICE_TOKENS, defaultOrgId),
     backend,
     pgUrl: process.env.AGENFK_HUB_PG_URL,
   };

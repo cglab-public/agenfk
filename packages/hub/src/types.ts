@@ -1,6 +1,14 @@
+import type { ServiceTokenConfig } from './auth/serviceToken.js';
+
 export interface HubServerConfig {
   /** Injected in tests so the child's join route needs no parent on the network. */
   federationClient?: unknown;
+  /**
+   * Static scoped service tokens (GH-432 / GH-433), typically loaded from
+   * `AGENFK_HUB_SERVICE_TOKENS` or injected in tests. Checked alongside DB-backed
+   * `service_tokens`.
+   */
+  serviceTokens?: ServiceTokenConfig[];
   dbPath: string;
   secretKey: string;          // AES-256-GCM key (hex or base64, 32 bytes)
   sessionSecret: string;      // HMAC key for session JWTs
