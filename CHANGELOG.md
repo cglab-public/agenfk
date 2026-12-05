@@ -2,6 +2,29 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.3] — 2026-12-05
+
+Beta, cumulative over 2.2.0-beta.2: everything in 2.2.0-beta.1 and 2.2.0-beta.2, plus the changes below.
+
+**Project Configuration & Verify**
+
+- **Shared `testReport` in `.agenfk/project.json`.** Repositories can now declare `testReport` (`format`, `command`, `reportPath` as `string | string[]`, `relatedCommand` with `{files}`, `relatedExtensions`, `reuseIgnore`, `surface`, and `sandbox`) directly in `.agenfk/project.json`. Values are validated with the same `HOME_PATH` and hidden-character safety rules and applied automatically at runtime (`agenfk verify`, `agenfk verify --plan`, `agenfk list-projects`) without requiring per-machine `agenfk update-project`, while preserving `hubRepoSettings.verifyCommand` precedence.
+
+## [2.2.0-beta.2] — 2026-12-04
+
+Beta, cumulative over 2.2.0-beta.1.
+
+- **Antigravity CLI transcripts in review records.** `agenfk review record` recognizes Antigravity CLI transcripts.
+
+## [2.2.0-beta.1] — 2026-12-04
+
+Beta over 2.1.0.
+
+- **Headless command-check execution (#437).** `agenfk verify --headless` executes `command-check:*` step checks.
+- **Airlock sandboxing around narrowed test commands (#438).** `testReport.sandbox: true` wraps narrowed test commands in `agenfk airlock exec` at execution time.
+- **Python and configurable graph extensions in `relatedPlan` (#439).** Supports `.py` and `testReport.relatedExtensions` for affected-tests narrowing.
+- **Lightweight entry baseline on `planning -> test-authoring` (#440).** Skips full-suite entry capture when `existing-tests-still-green` is disabled.
+
 ## [2.1.0] — 2026-11-23
 
 Stable. Everything in 2.1.0-beta.1 to 2.1.0-beta.24, plus the fixes below. The sections under each beta describe the
