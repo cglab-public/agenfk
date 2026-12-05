@@ -615,8 +615,8 @@ export interface GateSettingChange<T> {
 export interface TestReportSetting {
   format: 'vitest-json' | 'junit-xml';
   command: string;
-  /** Relative to the tree the command runs in. */
-  reportPath: string;
+  /** Relative to the tree the command runs in. A single path is a string; multiple suites may declare an array. */
+  reportPath: string | string[];
   /** Extra files or directories the tests depend on (helpers, fixtures, setup), hashed into the surface. */
   surface?: string[];
   /**

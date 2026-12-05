@@ -17,7 +17,7 @@ import { retainSuperseded, withRecordRetention } from './recordRetention';
 import { compactAuthored, expandAuthored } from './authoredRecord';
 import { pruneStepRecords } from './pruneRecords';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
-import { readProjectFile, writePrivateFileSync, newestFrameworkStable, newerFrameworkStables, strongestTier, tightenPrivateFile, hiddenCharacters, unreadableFileCommand, describeProjectSettings, decompositionContract, reviewProposal, StorageProvider, ItemType, buildBranchName, Status, AgEnFKItem, Project, ReviewRecord, migrateCardsToFlow, Flow, DEFAULT_FLOW, getActiveFlow, getActiveStepItems, isBoundaryStep, computeSizingFromItems, SizingCounts, normalizeFlowSteps, DEFAULT_APP_SETTINGS, isLegalSettingValue, type AppSettings, TERMINAL_AGENT_IDS, isPersistableProjectRoot, parseGitStatus, isInsideRoot, containedPath, resolveThroughLinks, EXPENSIVE_ROUTE_LIMIT, EXPENSIVE_ROUTE_WINDOW_MS, planPrImport, isValidPrNumber, leavingEndsFlow, canTransition, isTerminal, recordFailure, isHubRelease, type DispatchState, flowChecksErrors, flowContractWarnings, mergeStepContracts, resolveStepChecks, disabledStepChecks, describeFlowContract, stepContractFields, wouldStripContracts, STRIPPED_PUBLISH_MESSAGE, registryInstallSteps, commitOnLeaveNote, stepCommitsOnLeave, verifyAtError, flowVerifyAt, verifyAtScopeError, effectiveVerifyAtScope, INACTIVE_STATUSES, computeFlowAdherence, flowIdsInHistories, validateRequeueFilters, indicatorHint, NO_VERIFY_COMMAND, VERIFY_COMMAND_FLAG, AIRLOCK_SESSION_HEADER, TOKEN_CLIENTS } from "@agenfk/core";
+import { readProjectFile, mergeProjectSettings, writePrivateFileSync, newestFrameworkStable, newerFrameworkStables, strongestTier, tightenPrivateFile, hiddenCharacters, unreadableFileCommand, describeProjectSettings, decompositionContract, reviewProposal, StorageProvider, ItemType, buildBranchName, Status, AgEnFKItem, Project, ReviewRecord, migrateCardsToFlow, Flow, DEFAULT_FLOW, getActiveFlow, getActiveStepItems, isBoundaryStep, computeSizingFromItems, SizingCounts, normalizeFlowSteps, DEFAULT_APP_SETTINGS, isLegalSettingValue, type AppSettings, TERMINAL_AGENT_IDS, isPersistableProjectRoot, parseGitStatus, isInsideRoot, containedPath, resolveThroughLinks, EXPENSIVE_ROUTE_LIMIT, EXPENSIVE_ROUTE_WINDOW_MS, planPrImport, isValidPrNumber, leavingEndsFlow, canTransition, isTerminal, recordFailure, isHubRelease, type DispatchState, flowChecksErrors, flowContractWarnings, mergeStepContracts, resolveStepChecks, disabledStepChecks, describeFlowContract, stepContractFields, wouldStripContracts, STRIPPED_PUBLISH_MESSAGE, registryInstallSteps, commitOnLeaveNote, stepCommitsOnLeave, verifyAtError, flowVerifyAt, verifyAtScopeError, effectiveVerifyAtScope, INACTIVE_STATUSES, computeFlowAdherence, flowIdsInHistories, validateRequeueFilters, indicatorHint, NO_VERIFY_COMMAND, VERIFY_COMMAND_FLAG, AIRLOCK_SESSION_HEADER, TOKEN_CLIENTS } from "@agenfk/core";
 import { TelemetryClient, getInstallationId, isTelemetryEnabled, setTelemetryEnabled, getInstallSource, findAvailablePort, writeServerPortFile, removeServerPortFile, DEFAULT_API_PORT } from "@agenfk/telemetry";
 import { HubClient, Flusher, loadHubConfig, PENDING_ORG } from "./hub/index.js";
 import { hubConfirmedAbsent } from "./hub/hubClient.js";
@@ -2480,7 +2480,7 @@ async function frozenTestsRollbackRefusal(item: any, toStatus: string, flow: Tra
   const root = resolveCommitRoot(await withEffectiveWorktree(item), project?.projectRoot).root;
   if (!root) return null;
   const listTree = () => execFileSync('git', ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true }).split('\0').filter(Boolean);
-  const owned = reportsOwned(root, project?.testReport);
+  const owned = reportsOwned(root, effectiveTestReportOf(project));
   // A brand-new test file is a change too (d26832d6 re-review): with no declared
   // paths, the entry's own files alone would never look at it.
   // Only files new SINCE THE ENTRY (re-review): a committed test the suite never
@@ -2712,7 +2712,7 @@ app.post("/backup", asyncHandler(async (req: any, res: any) => {
 // Projects API
 
 app.get("/projects", asyncHandler(async (req: any, res: any) => {
-  const projects = await storage.listProjects();
+  const projects = (await storage.listProjects()).map(p => withDeclaredTestReport(p as any));
   res.json(projects);
 }));
 
@@ -3106,6 +3106,35 @@ function readDeclaredSettings(projectRoot?: string | null): {
   return { settings, keys, path: rel, problems };
 }
 
+/**
+ * Resolve the effective `testReport` for a project: a valid `testReport`
+ * declared in `.agenfk/project.json` wins as the shared repository source over
+ * any locally stored SQLite `testReport` (matching `mergeProjectSettings`).
+ * When the file is absent or declares no valid `testReport`, the stored SQLite
+ * setting stands.
+ */
+function resolveProjectTestReport(project: any): { setting: TestReportSetting | undefined; fromFile: boolean } {
+  const declared = readDeclaredSettings(project?.projectRoot).settings.testReport as TestReportSetting | undefined;
+  if (declared) return { setting: declared, fromFile: true };
+  return { setting: project?.testReport as TestReportSetting | undefined, fromFile: false };
+}
+
+function effectiveTestReportOf(project: any): TestReportSetting | undefined {
+  return resolveProjectTestReport(project).setting;
+}
+
+/**
+ * Read-only overlay of `.agenfk/project.json`'s `testReport` onto a project
+ * record for API responses (`GET /projects`, `GET /projects/:id`) so CLI
+ * commands such as `agenfk list-projects` reflect the shared repo config
+ * without mutating SQLite.
+ */
+function withDeclaredTestReport<T extends Record<string, unknown>>(project: T): T {
+  const declared = readDeclaredSettings((project as any).projectRoot).settings.testReport;
+  if (!declared) return project;
+  return mergeProjectSettings({ testReport: declared } as unknown as Partial<T>, project).value;
+}
+
 
 app.get("/projects/:id/settings", limitBoardRoutes, asyncHandler(async (req: any, res: any) => {
   const project = await storage.getProject(req.params.id);
@@ -3124,7 +3153,7 @@ app.get("/projects/:id/settings", limitBoardRoutes, asyncHandler(async (req: any
     /* The problems belong in the answer, not in a log nobody opens: a typo in
        a hand-edited file is only fixable by the person who wrote it. */
     fileProblems: declared.problems,
-    rows: describeProjectSettings({ ...project, ...declared.settings } as any, {
+    rows: describeProjectSettings(mergeProjectSettings(declared.settings, project as any).value, {
       fromFile: declared.keys,
       filePath: declared.path,
       // The name of the flow actually in force — the default's name when the
@@ -3744,7 +3773,7 @@ app.put("/settings", asyncHandler(async (req: any, res: any) => {
 app.get("/projects/:id", asyncHandler(async (req: any, res: any) => {
   const project = await storage.getProject(req.params.id);
   if (!project) return res.status(404).json({ error: "Project not found" });
-  res.json(project);
+  res.json(withDeclaredTestReport(project as any));
 }));
 
 app.put("/projects/:id", limitBoardRoutes, asyncHandler(async (req: any, res: any) => {
@@ -4960,7 +4989,7 @@ function treeFiles(root: string, excludeRel: TreeExclude, runner: GitRunner = gi
 
 /** The project's test report as a path inside `root`, which no tree state counts: it is what a run writes. */
 const reportRelOf = (root: string, project: any): string | null =>
-  reportPathsOf(project?.testReport).map(p => insideRoot(root, path.resolve(root, p))).find(Boolean) ?? null;
+  reportPathsOf(effectiveTestReportOf(project)).map(p => insideRoot(root, path.resolve(root, p))).find(Boolean) ?? null;
 /** Every report the setting names, owned: the files and the directories that hold only them. */
 const reportsOwned = (root: string, setting: any, git: GitRunner = gitRun): string[] =>
   [...new Set(reportPathsOf(setting).flatMap(p => reportOwned(root, insideRoot(root, path.resolve(root, p)), Array.isArray(setting?.surface) ? setting.surface : [], git)))];
@@ -4993,7 +5022,7 @@ export function reportOwned(root: string, reportRel: string | null, surface: rea
     return [reportRel];
   }
 }
-const reportOwnedOf = (root: string, project: any, git: GitRunner = gitRun): string[] => reportsOwned(root, project?.testReport, git);
+const reportOwnedOf = (root: string, project: any, git: GitRunner = gitRun): string[] => reportsOwned(root, effectiveTestReportOf(project), git);
 
 /**
  * 3ffc9651 — the state of a tree, clean or dirty: the content of every tracked
@@ -5103,16 +5132,18 @@ type CaptureOutcome =
  * `fromFile` is what the hidden-character check keys on: only a command that
  * arrived with the repository is judged by it (#260).
  */
-function effectiveVerifyCommand(project: any): { command: string | null; fromFile: boolean } {
-  const report = typeof project?.testReport?.command === 'string' ? project.testReport.command : null;
-  if (report) return { command: report, fromFile: false };
+function effectiveVerifyCommand(project: any): { command: string | null; fromFile: boolean; commandKey?: 'verifyCommand' | 'testReport.command' } {
+  const report = resolveProjectTestReport(project);
+  if (typeof report.setting?.command === 'string') {
+    return { command: report.setting.command, fromFile: report.fromFile, commandKey: 'testReport.command' };
+  }
   // RFC-002: the hub's command beats the repository file's and the stored row.
   const hub = hubVerifyCommandOf(project);
-  if (hub) return { command: hub, fromFile: true };
+  if (hub) return { command: hub, fromFile: true, commandKey: 'verifyCommand' };
   const declared = readDeclaredSettings(project?.projectRoot).settings.verifyCommand;
-  if (typeof declared === 'string' && declared.trim()) return { command: declared, fromFile: true };
+  if (typeof declared === 'string' && declared.trim()) return { command: declared, fromFile: true, commandKey: 'verifyCommand' };
   const stored = typeof project?.verifyCommand === 'string' ? project.verifyCommand : null;
-  return { command: stored, fromFile: false };
+  return { command: stored, fromFile: false, commandKey: 'verifyCommand' };
 }
 
 /** RFC-002: the hub's authoritative verify command for this project, when the hub has one. */
@@ -5149,7 +5180,7 @@ async function captureStepRecord(item: any, opts?: { onOutput?: (chunk: string) 
   if (!root) {
     return { status: 400, error: 'NO_TREE', message: 'This card has no tree to run in: set the project root (agenfk verify from the repository sets it) or give the card a worktree.' };
   }
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   const resolved = effectiveVerifyCommand(project);
   const command = resolved.command;
   if (!command) {
@@ -5162,12 +5193,21 @@ async function captureStepRecord(item: any, opts?: { onOutput?: (chunk: string) 
    * the final verify: the step checks run the same command on an intermediate step.
    */
   if (resolved.fromFile) {
-    const unreadable = unreadableFileCommand({ key: 'verifyCommand', command });
+    const commandKey = resolved.commandKey ?? 'verifyCommand';
+    const unreadable = unreadableFileCommand({ key: commandKey, command });
     if (unreadable) {
       return { status: 400, error: 'COMMAND_UNREADABLE', message: unreadable.reason, command };
     }
+    if (commandKey === 'testReport.command' && typeof setting?.relatedCommand === 'string') {
+      const unreadableRelated = unreadableFileCommand({ key: 'testReport.relatedCommand', command: setting.relatedCommand });
+      if (unreadableRelated) {
+        return { status: 400, error: 'COMMAND_UNREADABLE', message: unreadableRelated.reason, command: setting.relatedCommand };
+      }
+    }
     // The exact command this capture runs, recorded before it runs (review of #260).
-    await observeDeclaredVerifyCommand(item.projectId, command);
+    if (commandKey === 'verifyCommand') {
+      await observeDeclaredVerifyCommand(item.projectId, command);
+    }
   }
 
   /*
@@ -5257,7 +5297,7 @@ export async function stampCloseGreen(itemId: string, root: string, sha: string,
   const item: any = await storage.getItem(itemId);
   if (!item) return null;
   const project: any = await storage.getProject(item.projectId);
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   if (!setting) return null;
   const runs = (item.stepRecords ?? []).filter((r: any) => isOwnRun(r, setting, root) && stateOfRecord(r) !== null);
   if (!runs.length) return null;
@@ -5879,7 +5919,7 @@ function ranAsSetNow(r: any, setting: TestReportSetting): boolean {
  */
 async function reusableCapture(item: any, project: any, root: string, sha: string | null, state: string | null = null, suite: string | null = null, git: GitRunner = gitRun): Promise<any | null> {
   if (!sha && !state && !suite) return null;
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   // As the capture resolves it (captureStepRecord), the repository's file included.
   const command = effectiveVerifyCommand(project).command;
   if (!command) return null;
@@ -9294,7 +9334,7 @@ function deferredToCommand(flow: { steps: any[] }, status: string, project: any,
   // The EFFECTIVE command, not only the stored row: a project that declares
   // its verifyCommand in `.agenfk/project.json` must defer the suite to it too.
   const { command } = effectiveVerifyCommand(project);
-  return final && !project?.testReport && command ? ['suite-green'] : [];
+  return final && !effectiveTestReportOf(project) && command ? ['suite-green'] : [];
 }
 
 /**
@@ -9670,7 +9710,7 @@ export function ownCaptureGreenOf(capture: any, command: string, root: string | 
  * carry a state) and the report's command to BE the verify command.
  */
 async function closeGreenOnRecord(item: any, project: any, root: string | null | undefined, command: string, git: GitRunner = gitRun): Promise<{ green: any; state: string; sha: string | null } | null> {
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   if (!root || !setting || reportPathsOf(setting).length === 0) return null;
   if (effectiveVerifyCommand(project).command !== command) return null;
   // ONE read of the tree: the state matched and the state recorded must be the same content (review: an agent
@@ -9720,7 +9760,7 @@ function captureOnLeave(flow: { steps: any[] }, status: string, project: any, de
   const nextChecks = next ? resolveStepChecks(flow.steps, next.name) : [];
   const lightweight = isLightweightEntryTransition(current, next);
   const nextNeedsPerTestEntry = !!next && needsEntryRecord(nextChecks.filter(c => c.severity === 'block'), { lightweight });
-  const entryHeld = !opts.personFirst && nextNeedsPerTestEntry && !project?.testReport && !opts.holdOverridden;
+  const entryHeld = !opts.personFirst && nextNeedsPerTestEntry && !effectiveTestReportOf(project) && !opts.holdOverridden;
   const checks = resolved.filter(c => !deferToCommand.includes(c.id) && needsCapture([c])).map(c => c.id);
   const entryBaseline = next && !entryHeld && needsEntryRecord(nextChecks, { lightweight }) ? next.name as string : null;
   return { runs: !opts.personFirst && (checks.length > 0 || !!entryBaseline), checks, entryBaseline, entryHeld, nextNeedsPerTestEntry, next };
@@ -9773,9 +9813,10 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
   const cap = midAnchor ? { ...judged, runs: false, checks: [] as string[], entryBaseline: null, entryHeld: false } : judged;
   // A mid-flow anchor skips the whole gate block - the person-first wait included.
   const waiting = midAnchor ? false : await waitsOnPerson(item, flow, project);
+  const testReport = effectiveTestReportOf(project);
   const verifyCommand: string | undefined = finalVerifyCommandOf(project);
   // As the capture resolves it (captureStepRecord): the report's command, else the verify command.
-  const captureCommand: string | undefined = project?.testReport?.command ?? verifyCommand;
+  const captureCommand: string | undefined = testReport?.command ?? verifyCommand;
   // On the move a verify command gates (the final step, a boundary), it runs unless the suite is deferred to the parent.
   const gateCommand = final && !toParent ? verifyCommand : undefined;
   const runs: LeavePlan['runs'] = cap.runs ? 'suite' : gateCommand ? 'verify-command' : 'nothing';
@@ -9783,7 +9824,7 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
   // Only on the move that ENDS the flow (a mid-flow boundary runs the command after), with a report the capture
   // is fenced by (no report, no state to hold the green to), and no command check running after the capture.
   const closesOnCapture = cap.runs && !!gateCommand && gateCommand === captureCommand && leavingEndsFlow(sorted as any, index)
-    && !!project?.testReport && reportPathsOf(project.testReport).length > 0 && !stepHasCommandChecks(flow, step)
+    && !!testReport && reportPathsOf(testReport).length > 0 && !stepHasCommandChecks(flow, step)
     // GH-291: as the close (own-capture reuse is refused there): a root card in receipts mode runs the command after.
     && !freshRootClose(item, project);
   const thenCommand = cap.runs && gateCommand && !closesOnCapture ? gateCommand : undefined;
@@ -9794,7 +9835,11 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
   // A repository command holding hidden characters is refused before it runs (#260) - at the close (before
   // the gate), and in a capture whose suite IS the file's command - so ahead of NO_TREE, and nothing runs.
   const effective = effectiveVerifyCommand(project);
-  const captureUnreadable = cap.runs && effective.fromFile && !!effective.command && !!unreadableFileVerify(project, effective.command);
+  const captureUnreadable = cap.runs && effective.fromFile && !!effective.command && (
+    !!unreadableFileCommand({ key: effective.commandKey ?? 'verifyCommand', command: effective.command })
+    || (effective.commandKey === 'testReport.command' && typeof testReport?.relatedCommand === 'string'
+      && !!unreadableFileCommand({ key: 'testReport.relatedCommand', command: testReport.relatedCommand }))
+  );
   // 7ddeaf7c: the close a deferred child's unmerged work holds back, as the verify refuses it.
   const unmerged = final && !toParent && item.id ? await unmergedDeferredWork(item, project) : [];
   const refuses: LeavePlan['refuses'] = final && !toParent && !verifyCommand ? NO_VERIFY_COMMAND
@@ -9803,7 +9848,7 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
     : !root && (cap.checks.length > 0 || (!!cap.entryBaseline && cap.nextNeedsPerTestEntry)) ? 'NO_TREE' : undefined;
   const role = (sorted[index] as any)?.role;
   const narrowing = runs === 'nothing' ? [] : [
-    ...(runs === 'suite' && project?.testReport?.relatedCommand && !['testing', 'refactoring'].includes(role) ? ['affected-tests'] : []),
+    ...(runs === 'suite' && testReport?.relatedCommand && !['testing', 'refactoring'].includes(role) ? ['affected-tests'] : []),
     'reuse',
   ];
   const held = cap.entryHeld ? `${next?.name} judges its tests against per-test results recorded as the card enters it, and this project records none (set a test report)` : undefined;
@@ -9838,7 +9883,7 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
     ...(closesOnCapture ? { closesOnCapture: true } : {}),
     ...(toParent ? { deferredTo: { id: toParent.id, title: toParent.title } } : {}),
     waitsOnPerson: waiting, ...(held ? { held } : {}), ...(refuses ? { refuses } : {}), narrowing,
-    ...(runs !== 'nothing' && project?.testReport?.sandbox ? { sandboxed: true } : {}),
+    ...(runs !== 'nothing' && testReport?.sandbox ? { sandboxed: true } : {}),
     advice: parts.join(' '),
   };
 }
@@ -9897,7 +9942,7 @@ async function predictLeave(item: any, plan: LeavePlan, flow: { steps: any[] }, 
   }
   // The capture leg. With no tree there is nothing to diff or reuse against (and the tree readers need one).
   let capture: Omit<LeavePrediction, 'advice' | 'command'> & { said: string };
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   if (!root) capture = { mode: 'full', said: 'would try to run the suite with no tree to run it in (its result cannot be used)' };
   else {
   const entry = setting ? await entryCaptureOf(item, sorted, index) : null;
@@ -10184,8 +10229,9 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
     // beae41a0: the suite is done; what follows (command checks, fetches) is the step's checks again.
     setRunPhase(run, { state: 'checking' });
     // a36047ea: a whole run that only code changes caused, in a project that could have run fewer.
-    if (capture && !capture.lazy && !capture.reusedFrom && lazyOver && project?.testReport && project.projectRoot) {
-      const hint = relatedHint(capture.root ?? project.projectRoot, project.testReport, lazyOver, git);
+    const effectiveReport = effectiveTestReportOf(project);
+    if (capture && !capture.lazy && !capture.reusedFrom && lazyOver && effectiveReport && project?.projectRoot) {
+      const hint = relatedHint(capture.root ?? project.projectRoot, effectiveReport, lazyOver, git);
       if (hint) capture = { ...capture, relatedHint: hint };
     }
   }
@@ -10203,7 +10249,8 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
     produced[r.name] = r.name === 'authoredTests' ? (expandAuthored(r) ?? { unreadable: true }) : r.value;
   }
 
-  const reportPath = reportPathsOf(project?.testReport)[0] ?? null;
+  const activeTestReport = effectiveTestReportOf(project);
+  const reportPath = reportPathsOf(activeTestReport)[0] ?? null;
   // People's approvals and overrides of THIS step (CGLAB-382); a rollback over it dropped older ones.
   const here = records.filter(r => r?.step === item.status);
   const approvals = approvalsAt({ stepRecords: here }, item.status);
@@ -10239,8 +10286,8 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
     item,
     cardBranch: await branchOfCard(item),
     cardKeys: await keysOfCard(item),
-    testPaths: Array.isArray(project?.testReport?.surface) ? project.testReport.surface : [],
-    ignoredPaths: reportPath && root ? reportsOwned(root, project?.testReport, git) : [],
+    testPaths: Array.isArray(activeTestReport?.surface) ? activeTestReport.surface : [],
+    ignoredPaths: reportPath && root ? reportsOwned(root, activeTestReport, git) : [],
     // aa98ccf4: a dirty tree shared with live cards warns instead of blocking.
     ...(resolved.some(c => c.applicable && c.id === 'tree-clean') && root ? { liveTreeMates: await liveTreeMatesOf(item, root, project?.projectRoot, new Set(((flow as any)?.steps ?? []).filter((st: any) => st?.isAnchor || st?.isSpecial).map((st: any) => String(st.name).toUpperCase()))) } : {}),
     deferToCommand,
@@ -10308,7 +10355,7 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
    * verifying again records a baseline its next step can use.
    */
   // Only for checks that would BLOCK there: a warn-only one never held a card (review).
-  if (!opts?.personFirst && next && nextNeedsPerTestEntry && !project?.testReport
+  if (!opts?.personFirst && next && nextNeedsPerTestEntry && !activeTestReport
     && (capture ? capture.available === false && !capture.parseError : !captureError)) {
     const detail = entryHoldDetail;
     // A person can still pass it with a reason (a runner that cannot write a report): no card is stranded.
@@ -10327,7 +10374,7 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
    * where fixing the cause and verifying again records one.
    */
   const unusableEntry = capture ? capture.available === false && !!capture.parseError : !!captureError;
-  if (!opts?.personFirst && next && nextNeedsPerTestEntry && project?.testReport && unusableEntry) {
+  if (!opts?.personFirst && next && nextNeedsPerTestEntry && activeTestReport && unusableEntry) {
     const why = capture?.parseError ?? captureError;
     const detail = `${next.name} judges its tests against the per-test results recorded as the card enters it, and this run's could not be used: ${why}. Fix that and verify again.`;
     // Only an override given against THIS verdict lifts it (d26832d6 review): one
@@ -11253,7 +11300,7 @@ async function handleValidateProgress(itemId: string, command: string | undefine
   let settledCapture: CapturedOutput | null = null;
   // SX-3 / GH-438: in the Airlock sandbox when project testReport.sandbox is enabled,
   // or when an Airlock sandbox touched this card's tree and the policy enforces.
-  const forceSandbox = project?.testReport?.sandbox === true;
+  const forceSandbox = effectiveTestReportOf(project)?.sandbox === true;
   const airlockRun = await airlockCommandFor(airlockRunDeps, itemId, resolvedCommand, runRoot ?? process.cwd(), {
     forceSandbox,
     projectId: item.projectId,

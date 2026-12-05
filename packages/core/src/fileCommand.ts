@@ -15,7 +15,7 @@
 
 export interface CommandFromFile {
   /** Which setting it is, for the sentence shown to the person. */
-  readonly key: 'verifyCommand' | 'setupCommand';
+  readonly key: 'verifyCommand' | 'setupCommand' | 'testReport.command' | 'testReport.relatedCommand';
   readonly command: string;
 }
 
