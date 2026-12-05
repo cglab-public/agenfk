@@ -53,6 +53,7 @@ const ROOTS: Array<{ client: string; rel: string }> = [
   { client: 'claude-code', rel: '.claude/projects' },
   { client: 'pi', rel: '.pi/agent/sessions' },
   { client: 'codex', rel: '.codex/sessions' },
+  { client: 'antigravity', rel: '.gemini/antigravity-cli/brain' },
 ];
 
 const realOr = (p: string) => { try { return fs.realpathSync(p); } catch { return null; } };
@@ -90,20 +91,43 @@ function layoutError(where: { client: string; root: string; rel: string }, sessi
     }
     return parts.length === 2 && base === `${sessionId}.jsonl` ? null : `the transcript's name does not match its session ${sessionId} (<project>/<session>.jsonl)`;
   }
+  if (where.client === 'antigravity') {
+    const ok =
+      parts.length === 4 &&
+      parts[0] === sessionId &&
+      parts[1] === '.system_generated' &&
+      parts[2] === 'logs' &&
+      (base === 'transcript.jsonl' || base === 'transcript_full.jsonl');
+    return ok
+      ? null
+      : `the Antigravity transcript's layout does not match its conversation ${sessionId} (<conversation-id>/.system_generated/logs/transcript.jsonl)`;
+  }
   return base.includes(sessionId) ? null : `the transcript's name does not match its session ${sessionId}`;
 }
 
-const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'edit', 'write', 'apply_patch']);
-const SHELL_TOOLS = new Set(['Bash', 'bash', 'shell', 'exec_command', 'local_shell']);
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'edit', 'write', 'apply_patch', 'edit_file', 'write_file']);
+const SHELL_TOOLS = new Set(['Bash', 'bash', 'shell', 'exec_command', 'local_shell', 'run_command']);
 const ADVANCES = /\bagenfk\s+(verify\b|update\b[^\n]*--status\b)/;
 
-/** Walk a record for tool calls: `{ name, input }` (Claude, pi) or `{ name, arguments }` (Codex). */
+/** Unwrap a JSON-quoted string value when a harness (Antigravity) double-encodes tool args. */
+function unwrapString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(value);
+      if (typeof parsed === 'string') return parsed;
+    } catch { /* keep raw string */ }
+  }
+  return value;
+}
+
+/** Walk a record for tool calls: `{ name, input }` (Claude, pi), `{ name, arguments }` (Codex), or `{ name, args }` (Antigravity). */
 function toolCalls(rec: unknown, out: Array<{ name: string; input: any }>, depth = 0): void {
   if (!rec || typeof rec !== 'object' || depth > 8) return;
   if (Array.isArray(rec)) { for (const x of rec) toolCalls(x, out, depth + 1); return; }
   const o = rec as any;
-  if (typeof o.name === 'string' && (o.input !== undefined || o.arguments !== undefined)) {
-    let input = o.input ?? o.arguments;
+  if (typeof o.name === 'string' && (o.input !== undefined || o.arguments !== undefined || o.args !== undefined)) {
+    let input = o.input ?? o.arguments ?? o.args;
     if (typeof input === 'string') { try { input = JSON.parse(input); } catch { input = { command: input }; } }
     out.push({ name: o.name, input: input ?? {} });
   }
@@ -130,6 +154,11 @@ function isPrompt(rec: any): boolean {
   } else if (rec.type === 'message' && rec.message?.role === 'user') {
     const c = rec.message.content;
     text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x: any) => x?.type === 'text').map((x: any) => String(x.text ?? '')).join(' ') : null;
+  } else if (
+    (rec.source === 'USER' || (rec.source === 'SYSTEM' && rec.type === 'SYSTEM_MESSAGE')) &&
+    typeof rec.content === 'string'
+  ) {
+    text = rec.content;
   }
   return !!text && text.trim().length > 0 && !INJECTED.test(text);
 }
@@ -160,6 +189,7 @@ export function readTranscriptIdentity(file: string): TranscriptIdentity {
   // CGLAB-420: when the reviewer began - a change made after it cannot have been read.
   let firstAt: string | null = null;
   let promptAt: string | null = null;
+  let hasAntigravityRecord = false;
   const calls: Array<{ name: string; input: any }> = [];
   for (const raw of fs.readFileSync(real, 'utf8').split('\n')) {
     if (!raw.trim()) continue;
@@ -172,21 +202,36 @@ export function readTranscriptIdentity(file: string): TranscriptIdentity {
       else if (rec.type === 'session' && typeof rec.id === 'string') sessionId = rec.id;
       else if (rec.type === 'session_meta' && typeof rec.payload?.id === 'string') sessionId = rec.payload.id;
     }
+    if (where.client === 'antigravity' && typeof rec.step_index === 'number' && typeof rec.created_at === 'string') {
+      hasAntigravityRecord = true;
+    }
     if (!agentId && rec.isSidechain === true && typeof rec.agentId === 'string') agentId = rec.agentId;
-    const ts = typeof rec.timestamp === 'string' ? rec.timestamp : null;
+    const ts =
+      typeof rec.timestamp === 'string'
+        ? rec.timestamp
+        : where.client === 'antigravity' && typeof rec.created_at === 'string'
+          ? rec.created_at
+          : null;
     if (ts && !Number.isNaN(Date.parse(ts)) && (!lastAt || Date.parse(ts) > Date.parse(lastAt))) lastAt = ts;
     if (ts && !Number.isNaN(Date.parse(ts)) && (!firstAt || Date.parse(ts) < Date.parse(firstAt))) firstAt = ts;
     const prompt = isPrompt(rec);
     if (prompt && ts && !Number.isNaN(Date.parse(ts)) && (!promptAt || Date.parse(ts) > Date.parse(promptAt))) promptAt = ts;
   }
+  if (!sessionId && where.client === 'antigravity' && hasAntigravityRecord) {
+    const firstSeg = where.rel.split(path.sep)[0];
+    if (firstSeg && SESSION_ID.test(firstSeg)) sessionId = firstSeg;
+  }
   if (!sessionId) throw new Error(`${file} names no session: it is not a transcript`);
   const layout = layoutError(where, sessionId, agentId);
   if (layout) throw new Error(`${file}: ${layout}`);
   const edits = [...new Set(calls.filter(c => EDIT_TOOLS.has(c.name))
-    .map(c => c.input?.file_path ?? c.input?.path ?? c.input?.notebook_path)
-    .filter((f): f is string => typeof f === 'string'))];
-  const commandOf = (c: { input: any }) => (Array.isArray(c.input?.command) ? c.input.command.join(' ') : c.input?.command);
-  const advancedCards = calls.some(c => SHELL_TOOLS.has(c.name) && typeof commandOf(c) === 'string' && ADVANCES.test(commandOf(c)));
+    .map(c => unwrapString(c.input?.file_path ?? c.input?.path ?? c.input?.notebook_path ?? c.input?.Path))
+    .filter((f): f is string => typeof f === 'string' && f.length > 0))];
+  const commandOf = (c: { input: any }) => {
+    if (Array.isArray(c.input?.command)) return c.input.command.join(' ');
+    return unwrapString(c.input?.command ?? c.input?.CommandLine);
+  };
+  const advancedCards = calls.some(c => SHELL_TOOLS.has(c.name) && typeof commandOf(c) === 'string' && ADVANCES.test(commandOf(c)!));
   return { client: where.client, sessionId, agentId, transcript: real, lastAt, startedAt: promptAt ?? firstAt, mtime: st.mtime.toISOString(), edits, advancedCards };
 }
 
