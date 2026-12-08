@@ -16,7 +16,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus, Pencil, Trash2, X, ChevronDown, ChevronRight, Send } from 'lucide-react';
 import { ChildHubPicker, toggledSet } from './childHubPicker';
 import { FlowEditorModal, type FlowClient, type RegistryClient, type Flow } from '@agenfk/flow-editor';
-import { api } from '../api';
+import { api, type MeResponse } from '../api';
 import { QueryError, InlineError, useConfirm } from '../components/ui';
 import { issuedAt } from '../dates';
 import { RegistryPullsPanel } from './RegistryPullsPanel';
@@ -200,6 +200,19 @@ export function AdminFlows() {
     queryKey: ['admin-registry-config'],
     queryFn: async () => (await api.get('/v1/admin/registry-config')).data,
   });
+
+  // The identity named in exported hub flow files. Read here as well as in
+  // the app shell: same queryKey as RequireAuth's session query, so react-
+  // query shares the one request and the data is already resolved by the time
+  // this page renders.
+  const { data: me } = useQuery<MeResponse>({
+    queryKey: ['me'],
+    queryFn: async () => (await api.get('/auth/me')).data,
+  });
+  const hubFlowFile = useMemo(
+    () => ({ exportedBy: me?.email ?? me?.name ?? me?.userId ?? '' }),
+    [me],
+  );
   const tabLabels = resolveTabLabels({
     isPublic: registryCfg?.isPublic ?? null,
     repo: registryCfg?.repo ?? null,
@@ -371,6 +384,9 @@ export function AdminFlows() {
         // org-default assignment rather than "using" anything. Left as the
         // editor's own wording, both read as a pipeline that does not exist.
         labels={EDITOR_LABELS_HUB}
+        // Hub flow files: Export/Import in the shared editor; the envelope
+        // names the admin's session identity as exportedBy.
+        hubFlowFile={hubFlowFile}
         // CGLAB-428: the org's hub is the one place a step's checks may be switched off.
         canDisableChecks
         tabLabels={{
