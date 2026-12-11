@@ -126,7 +126,7 @@ function decodeFlowStep(rawStep: unknown, index: number): FlowStep {
     ...(autoCommit !== undefined ? { autoCommit } : {}),
     ...(requireCommit !== undefined ? { requireCommit } : {}),
     ...(disabledChecks !== undefined ? { disabledChecks } : {}),
-    ...stepContractFields({
+    ...(stepContractFields({
       isAnchor,
       exitCriteria,
       color,
@@ -135,7 +135,9 @@ function decodeFlowStep(rawStep: unknown, index: number): FlowStep {
       ...(Array.isArray(step.checks)
         ? { checks: step.checks as FlowStep["checks"] }
         : {}),
-    }),
+    }) as Partial<
+      Pick<FlowStep, "role" | "checks" | "autoCommit" | "requireCommit">
+    >),
   };
 }
 
