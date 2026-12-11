@@ -2,6 +2,18 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.4] — 2026-12-11
+
+Beta, cumulative over 2.2.0-beta.3: everything in 2.2.0-beta.1 to 2.2.0-beta.3, plus the changes below.
+
+**Hub Flows**
+
+- **Export and import hub flows to/from files (#447).** Hub-sourced flows can be exported to a JSON file and imported through a file-backed "Clone to Edit" in the shared Flow editor, wired into both hub-ui clients. Invalid files fail cleanly with a user-facing error.
+
+**CI**
+
+- **Airlock conformance checks run as network-free unit tests (#444).** The live smolvm + external HTTP probe job is replaced by unit tests, removing the network dependency from CI.
+
 ## [2.2.0-beta.3] — 2026-12-05
 
 Beta, cumulative over 2.2.0-beta.2: everything in 2.2.0-beta.1 and 2.2.0-beta.2, plus the changes below.
