@@ -5,7 +5,7 @@ import jwt, { JwtHeader, SigningKeyCallback } from 'jsonwebtoken';
 import jwksClient, { JwksClient } from 'jwks-rsa';
 import { HubServerContext } from '../server.js';
 import { decryptSecret } from '../crypto.js';
-import { checkEmailAllowlist, completeSsoLogin, createSsoMember, findInvitedSsoUser, issueOAuthState, ssoRefusal, verifyOAuthState } from './oauth.js';
+import { checkEmailAllowlist, classifyProviderError, completeSsoLogin, createSsoMember, findInvitedSsoUser, issueOAuthState, refuseSso, ssoRefusal, verifyOAuthState } from './oauth.js';
 import { rateLimit } from '../util/rateLimit.js';
 import { asyncRoute } from '../util/asyncRoute.js';
 
@@ -107,15 +107,18 @@ export function entraRouter(ctx: HubServerContext): Router {
   router.get('/start', asyncRoute(async (req: Request, res: Response) => {
     const cfg = await readEntraConfig(ctx);
     if (!cfg?.entra_enabled || !cfg.entra_tenant_id || !cfg.entra_client_id) {
-      return res.status(404).json({ error: 'Entra sign-in is not enabled' });
+      return refuseSso(req, res, 404, 'provider_disabled', 'Entra sign-in is not enabled');
     }
     // The callback refuses this tenant, so do not send anyone to Microsoft first.
     if (isEntraTenantAlias(cfg.entra_tenant_id)) {
-      return res.status(403).json({ error: ENTRA_ALIAS_REFUSAL });
+      return refuseSso(req, res, 403, 'tenant_not_configured', ENTRA_ALIAS_REFUSAL);
     }
     let disc;
     try { disc = await getDiscovery(cfg.entra_tenant_id); }
-    catch (e: any) { return res.status(502).json({ error: 'Entra discovery failed', detail: e?.message }); }
+    catch (e: any) {
+      console.warn(`[HUB] Entra discovery failed: ${e?.message ?? e}`);
+      return refuseSso(req, res, 502, 'sign_in_failed', 'Entra discovery failed');
+    }
 
     const state = issueOAuthState(res);
     const url = new URL(disc.doc.authorization_endpoint);
@@ -131,17 +134,23 @@ export function entraRouter(ctx: HubServerContext): Router {
   router.get('/callback', asyncRoute(async (req: Request, res: Response) => {
     const cfg = await readEntraConfig(ctx);
     if (!cfg?.entra_enabled || !cfg.entra_tenant_id || !cfg.entra_client_id || !cfg.entra_client_secret_enc) {
-      return res.status(404).json({ error: 'Entra sign-in is not enabled' });
+      return refuseSso(req, res, 404, 'provider_disabled', 'Entra sign-in is not enabled');
     }
     if (!verifyOAuthState(req, req.query.state as string | undefined)) {
-      return res.status(400).json({ error: 'Invalid OAuth state' });
+      return refuseSso(req, res, 400, 'invalid_state', 'Invalid OAuth state');
+    }
+    // Entra redirects here with error=...&error_description=AADSTS50105... when
+    // assignment is required and the user is not in an assigned group.
+    const providerErr = classifyProviderError('entra', req.query.error, req.query.error_description);
+    if (providerErr) {
+      return refuseSso(req, res, providerErr.status, providerErr.code, providerErr.message);
     }
     const code = req.query.code as string | undefined;
-    if (!code) return res.status(400).json({ error: 'Missing authorization code' });
+    if (!code) return refuseSso(req, res, 400, 'sign_in_failed', 'Missing authorization code');
     // A row saved before the admin route refused these: the hub cannot tell
     // which tenant such a sign-in should belong to, so it signs nobody in.
     if (isEntraTenantAlias(cfg.entra_tenant_id)) {
-      return res.status(403).json({ error: ENTRA_ALIAS_REFUSAL });
+      return refuseSso(req, res, 403, 'tenant_not_configured', ENTRA_ALIAS_REFUSAL);
     }
 
     let claims: jwt.JwtPayload;
@@ -159,10 +168,11 @@ export function entraRouter(ctx: HubServerContext): Router {
         scope: 'openid profile email',
       }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 10_000 });
       const idToken = tokenResp.data.id_token as string | undefined;
-      if (!idToken) return res.status(502).json({ error: 'Entra response missing id_token' });
+      if (!idToken) return refuseSso(req, res, 502, 'sign_in_failed', 'Entra response missing id_token');
       claims = await verifyIdToken(idToken, disc.jwks, cfg.entra_client_id, disc.doc.issuer);
     } catch (e: any) {
-      return res.status(502).json({ error: 'Entra OAuth exchange failed', detail: e?.message });
+      console.warn(`[HUB] Entra OAuth exchange failed: ${e?.message ?? e}`);
+      return refuseSso(req, res, 502, 'sign_in_failed', 'Entra OAuth exchange failed');
     }
 
     const subject = (claims.oid as string | undefined) || (claims.sub as string | undefined);
@@ -172,19 +182,19 @@ export function entraRouter(ctx: HubServerContext): Router {
     const name = (claims.name as string | undefined)
       || [claims.given_name, claims.family_name].filter(Boolean).join(' ').trim()
       || undefined;
-    if (!subject || !email) return res.status(403).json({ error: 'Entra ID token missing sub/email' });
+    if (!subject || !email) return refuseSso(req, res, 403, 'sign_in_failed', 'Entra ID token missing sub/email');
     // The issuer check pins the tenant only as far as the discovery document
     // does; tid is the claim Microsoft documents for "which tenant is this".
     // It is compared with the tenant the issuer names, which covers a tenant
     // stored as a verified domain as well as one stored by id.
     const tid = typeof claims.tid === 'string' ? claims.tid.toLowerCase() : null;
-    if (!expectedTenant) return res.status(403).json({ error: ENTRA_ALIAS_REFUSAL });
+    if (!expectedTenant) return refuseSso(req, res, 403, 'tenant_not_configured', ENTRA_ALIAS_REFUSAL);
     if (!tid || tid !== expectedTenant) {
-      return res.status(403).json({ error: 'This Microsoft account belongs to a different tenant than the one this hub signs in' });
+      return refuseSso(req, res, 403, 'wrong_tenant', 'This Microsoft account belongs to a different tenant than the one this hub signs in');
     }
 
     const allow = checkEmailAllowlist(email, cfg.email_allowlist);
-    if (!allow.allowed) return res.status(403).json({ error: allow.reason });
+    if (!allow.allowed) return refuseSso(req, res, 403, 'email_not_allowed', allow.reason ?? 'Email not allowed');
 
     const identity = { provider: 'entra' as const, subject, email, name };
     // The group assigned to the enterprise app is the gate; the app role it
@@ -195,18 +205,21 @@ export function entraRouter(ctx: HubServerContext): Router {
     let found = await findInvitedSsoUser(ctx.db, ctx.config.defaultOrgId, identity, req.ip ?? null);
     if (!('user' in found) && found.refused === 'not-invited' && cfg.join_mode === 'auto') {
       // Without a stored role the Hub creates nobody, whatever the join mode says.
-      if (!carriesRole) return res.status(403).json({ error: MISSING_APP_ROLE });
+      if (!carriesRole) return refuseSso(req, res, 403, 'missing_app_role', MISSING_APP_ROLE);
       found = await createSsoMember(ctx.db, ctx.config.defaultOrgId, identity, req.ip ?? null);
     }
-    if (!('user' in found)) return res.status(403).json({ error: ssoRefusal(found) });
+    if (!('user' in found)) {
+      const codeKey = found.refused === 'bound-elsewhere' ? 'bound_elsewhere' : 'not_invited';
+      return refuseSso(req, res, 403, codeKey, ssoRefusal(found));
+    }
     const { user } = found;
-    if (!user.active) return res.status(403).json({ error: 'Account is deactivated' });
+    if (!user.active) return refuseSso(req, res, 403, 'account_deactivated', 'Account is deactivated');
     // The role let this member in, so it is read on every sign-in, like the
     // tenant and the allowlist: leaving the group ends access here even when
     // the app's assignment requirement is switched off. A member an admin
     // invited was never admitted by the role and is not held to it.
     if (user.join_source === 'jit' && cfg.entra_required_role && !carriesRole) {
-      return res.status(403).json({ error: MISSING_APP_ROLE });
+      return refuseSso(req, res, 403, 'missing_app_role', MISSING_APP_ROLE);
     }
     await completeSsoLogin(ctx.db, res, user, ctx.config.sessionSecret);
     res.redirect('/');

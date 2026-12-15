@@ -108,6 +108,71 @@ export type SsoLookup =
   | { user: UserRow }
   | { refused: 'not-invited' | 'bound-elsewhere' };
 
+/** Short, static reason codes carried in /login?sso_error=<code> for browser SSO refusals (STORY cc296e35). */
+export type SsoErrorCode =
+  | 'entra_not_assigned'
+  | 'missing_app_role'
+  | 'wrong_tenant'
+  | 'not_invited'
+  | 'bound_elsewhere'
+  | 'email_not_allowed'
+  | 'workspace_domain'
+  | 'unverified_email'
+  | 'account_deactivated'
+  | 'invalid_state'
+  | 'provider_denied'
+  | 'provider_disabled'
+  | 'tenant_not_configured'
+  | 'sign_in_failed';
+
+/**
+ * Answer an SSO refusal: browser navigations negotiating HTML over JSON get
+ * redirected to /login?sso_error=<code> so the user sees a readable page with
+ * a way back; non-browser callers (absent Accept, * / *, or JSON-preferred)
+ * keep the JSON status and error body.
+ */
+export function refuseSso(
+  req: Request,
+  res: Response,
+  status: number,
+  code: SsoErrorCode,
+  message: string,
+): Response | void {
+  res.vary('Accept');
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.accepts(['json', 'html']) === 'html') {
+    res.redirect(`/login?sso_error=${encodeURIComponent(code)}`);
+    return;
+  }
+  return res.status(status).json({ error: message });
+}
+
+/** Classify an OAuth provider error query redirect (e.g. Entra's AADSTS50105). */
+export function classifyProviderError(
+  provider: 'entra' | 'google',
+  error: unknown,
+  errorDescription: unknown,
+): { status: number; code: SsoErrorCode; message: string } | null {
+  if (typeof error !== 'string' || !error.trim()) return null;
+  const desc = typeof errorDescription === 'string' ? errorDescription : '';
+  const safeCode = error.replace(/[^\x21-\x7e]/g, '?').slice(0, 64);
+  if (provider === 'entra' && /\bAADSTS50105\b/i.test(desc)) {
+    console.warn(`[HUB] Entra sign-in refused (AADSTS50105, error=${safeCode})`);
+    return {
+      status: 403,
+      code: 'entra_not_assigned',
+      message: 'Microsoft Entra did not grant access to this app (AADSTS50105); ask your admin to add you to the group assigned to the AgEnFK app',
+    };
+  }
+  const label = provider === 'entra' ? 'Microsoft Entra' : 'Google';
+  console.warn(`[HUB] ${label} sign-in refused by provider (error=${safeCode})`);
+  return {
+    status: 403,
+    code: 'provider_denied',
+    message: `${label} refused the sign-in request; try again or contact your admin`,
+  };
+}
+
 /** The 403 message for a refused lookup, the same for every provider. */
 export function ssoRefusal(r: { refused: 'not-invited' | 'bound-elsewhere' }): string {
   return r.refused === 'bound-elsewhere'
