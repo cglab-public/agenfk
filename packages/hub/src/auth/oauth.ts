@@ -234,7 +234,7 @@ export async function createSsoMember(
       await recordAudit(db, {
         orgId,
         actor: { userId: id, email: identity.email },
-        source: 'board',
+        source: 'sso',
         ip,
         area: 'users',
         action: 'user.jit_create',

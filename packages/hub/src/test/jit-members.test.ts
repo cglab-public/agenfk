@@ -112,8 +112,9 @@ describe('Entra sign-in with join mode auto', () => {
     expect(row).toMatchObject({
       org_id: 'org', provider: 'entra', provider_subject: 'oid-new', name: 'New Person', role: 'viewer', active: 1, password_hash: null,
     });
-    const audit = await ctx.db.all<any>("SELECT action, target, after_json FROM config_audit WHERE action = 'user.jit_create'");
+    const audit = await ctx.db.all<any>("SELECT source, action, target, after_json FROM config_audit WHERE action = 'user.jit_create'");
     expect(audit).toHaveLength(1);
+    expect(audit[0].source).toBe('sso');
     expect(JSON.parse(audit[0].after_json)).toMatchObject({ provider: 'entra', providerSubject: 'oid-new', role: 'viewer' });
   });
 

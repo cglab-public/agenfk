@@ -54,6 +54,13 @@ function backendSuite(name: string, open: () => Promise<HubDb>) {
       ]);
     });
 
+    // The member is created during the SSO callback, not by an admin on the board.
+    it('records the jit_create audit row as coming from sso, not the board', async () => {
+      await createSsoMember(db, 'org', person);
+      const rows = await db.all<any>("SELECT source, action, target FROM config_audit WHERE action = 'user.jit_create'");
+      expect(rows).toEqual([{ source: 'sso', action: 'user.jit_create', target: `user ${person.email}` }]);
+    });
+
     it('refuses another identity that races for the same email', async () => {
       await createSsoMember(db, 'org', person);
       expect(await createSsoMember(db, 'org', { ...person, subject: 'oid-2' })).toEqual({ refused: 'bound-elsewhere' });
