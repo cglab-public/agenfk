@@ -52,7 +52,7 @@ This automation ensures consistent engineering rigor while minimizing human micr
 
 ## Supported AI Clients
 
-AgenFK supports six AI coding assistants. Each integrates with the same MCP server but uses a different hook mechanism for workflow enforcement. **All six clients now have hooks** — the prior "instructional-only" gap for Codex / Cursor / Gemini has closed, and pi gets mechanical pre-edit blocking via its native extension event API.
+AgenFK supports seven AI coding assistants. Each integrates with the same MCP server but uses a different hook mechanism for workflow enforcement. **All seven clients now have hooks** — the prior "instructional-only" gap for Codex / Cursor / Gemini has closed, and pi gets mechanical pre-edit blocking via its native extension event API.
 
 | Client | MCP Registration | Workflow Rules | Pre-edit hook | Post-tool hook (PR sizing) |
 |--------|-----------------|----------------|---------------|----------------------------|
@@ -61,6 +61,7 @@ AgenFK supports six AI coding assistants. Each integrates with the same MCP serv
 | **pi** (0.79+) | opt-in (pi MCP config; not auto-registered) | (not yet bundled — extension provides enforcement) | native extension `~/.pi/agent/extensions/agenfk.ts` — `tool_call(edit\|write)` → gatekeeper, `tool_call(bash)` → mcp-enforcer (delegates to `~/.agenfk/bin/*.mjs`) | same extension — `tool_result(bash)` → `agenfk-pr-hook --client pi`, with the live model from `ctx.getModel()` injected into the reminder |
 | **Codex CLI** | `codex mcp add` | `~/.codex/AGENTS.md` | (no equivalent — CLAUDE.md-style instructional) | `hooks.PostToolUse` matcher `Bash` (Codex matches the shell tool as `Bash`) — `agenfk-pr-hook --client codex` |
 | **Gemini CLI** (v0.26+) | `gemini mcp add` | `~/.gemini/GEMINI.md` | (no equivalent — instructional) | `AfterTool` matcher `run_shell_command` — `agenfk-pr-hook --client gemini` |
+| **Antigravity CLI** (`agy`) | opt-in: `~/.gemini/config/mcp_config.json` (`--with-mcp`) | plugin `~/.gemini/config/plugins/agenfk-plugin/rules/AGENTS.md` (+ `reference.md`; skills from `~/.agents/skills`) | plugin `hooks.json` `PreToolUse` — `agenfk-gatekeeper --client agy` on the edit tools, `agenfk-mcp-enforcer --client agy` on `run_command\|read_file\|view_file` (answers `deny` / `{}`) | `PostToolUse` `run_command` saves the reminder, `PreInvocation` injects it — `agenfk-pr-hook --client agy` |
 | **Cursor** (1.7+) | `~/.cursor/mcp.json` | `~/.cursor/rules/agenfk.mdc` | (no equivalent — instructional + `alwaysApply: true` rule) | `afterShellExecution` — `agenfk-pr-hook --client cursor` |
 
 ### Enforcement model

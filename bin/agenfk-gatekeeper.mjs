@@ -127,15 +127,57 @@ async function checkInProgress() {
     });
 }
 
+/**
+ * Antigravity CLI (agy, GH-451) sends `{ toolCall: { name, args } }` with PascalCase args, and
+ * blocks a call only on `{"decision":"deny"}`: the `block` Claude Code reads is not a decision agy
+ * knows, so it would let the edit through. `{}` passes the call on without auto-approving it, which
+ * `allow` would do. The hook runs from the directory holding its hooks.json, so the agent's own
+ * directory is the payload's `cwd`.
+ */
+export function isAgyPayload(input, argv = process.argv) {
+    const i = argv.indexOf('--client');
+    if (i >= 0 && argv[i + 1] === 'agy') return true;
+    return !!(input && typeof input === 'object' && input.toolCall && typeof input.toolCall === 'object');
+}
+
+/** agy JSON-quotes some string args a second time (`"\"/a/b.ts\""`); unwrap that layer. */
+export function unquoteAgyArg(value) {
+    if (typeof value !== 'string') return undefined;
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+        try {
+            const parsed = JSON.parse(value);
+            if (typeof parsed === 'string') return parsed;
+        } catch { /* not JSON: keep it as it is */ }
+    }
+    return value;
+}
+
+/** The file an agy edit tool targets: `Path` (edit_file, write_file) or `TargetFile` (older tools). */
+function agyFilePath(input) {
+    const args = input?.toolCall?.args ?? {};
+    const raw = unquoteAgyArg(args.Path) ?? unquoteAgyArg(args.TargetFile) ?? unquoteAgyArg(args.AbsolutePath);
+    if (!raw) return null;
+    const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+    return path.isAbsolute(normalizePath(raw)) ? raw : path.resolve(cwd, raw);
+}
+
 async function main() {
     const toolIntent = await getToolIntent();
+    const agy = isAgyPayload(toolIntent);
+    // agy reads an answer on every call; Claude Code reads silence as no objection.
+    const pass = () => {
+        if (agy) process.stdout.write('{}');
+        process.exit(0);
+    };
 
     // Extract file path from tool input (Edit/Write use file_path, NotebookEdit uses notebook_path)
-    const filePath = toolIntent?.tool_input?.file_path || toolIntent?.tool_input?.notebook_path || null;
+    const filePath = agy
+        ? agyFilePath(toolIntent)
+        : (toolIntent?.tool_input?.file_path || toolIntent?.tool_input?.notebook_path || null);
 
     // Only enforce workflow for files inside an AgenFK-managed project directory
     if (!isInsideAgenFKProject(filePath)) {
-        process.exit(0);
+        pass();
     }
 
     // Allow release commands to bypass the gatekeeper via a short-lived flag file
@@ -143,7 +185,7 @@ async function main() {
     if (fs.existsSync(skipFlagPath)) {
         const ageMs = Date.now() - fs.statSync(skipFlagPath).mtimeMs;
         if (ageMs < 5 * 60 * 1000) {
-            process.exit(0); // Flag is fresh — release command in progress, allow
+            pass(); // Flag is fresh — release command in progress, allow
         }
         fs.unlinkSync(skipFlagPath); // Stale flag — clean up and enforce normally
     }
@@ -151,16 +193,17 @@ async function main() {
     const hasInProgress = await checkInProgress();
 
     if (!hasInProgress) {
-        const toolName = toolIntent?.tool_name || toolIntent?.tool || 'unknown tool';
+        const toolName = (agy ? toolIntent?.toolCall?.name : (toolIntent?.tool_name || toolIntent?.tool)) || 'unknown tool';
         const reason = `AgenFK WORKFLOW VIOLATION: No task is actively being worked on while attempting to use ${toolName}.\n\nBefore modifying files you must have a task in an active coding step (e.g. IN_PROGRESS, create_unit_tests, or your flow's first working step).\n\n  1. Create a task:  agenfk create item --type TASK --title "<title>"\n  2. Start it:       agenfk verify <id>  (advances from TODO to the coding step)\n\nThen retry your change.`;
 
         process.stdout.write(JSON.stringify({
-            decision: 'block',
+            decision: agy ? 'deny' : 'block',
             reason: reason
         }));
+        process.exit(0);
     }
 
-    process.exit(0);
+    pass();
 }
 
 // ESM entry detection: only run when executed directly, not when imported (unit
