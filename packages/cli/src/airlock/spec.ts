@@ -369,6 +369,7 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
     opencode: () => [j(home, '.local', 'share', 'opencode'), j(home, '.local', 'state', 'opencode'), j(home, '.cache', 'opencode'), j(home, '.config', 'opencode')],
     claude: () => [claudeDir],
     codex: () => [codexDir],
+    agy: () => [j(home, '.gemini', 'antigravity-cli')],
   };
   const clientState = command ? [] : STATE[session.client]();
   // GH-356: the login file is the machine's own in either mode; only 'mount' seeds it from the host's.
@@ -385,6 +386,12 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
   // and instructions load from here; Codex's MCP commands, notify and hooks from config.toml and hooks.json.
   const claudeHostCode = (dir: string) => ['settings.json', 'CLAUDE.md', 'hooks', 'plugins', 'commands', 'agents', 'skills'].map((p) => j(dir, p));
   const codexHostCode = (dir: string) => ['config.toml', 'hooks.json', 'AGENTS.md', 'rules', 'skills', 'plugins'].map((p) => j(dir, p));
+  // GH-429: Antigravity CLI's hooks, plugins, skills and MCP config live under ~/.gemini/config,
+  // and its settings and statusline under ~/.gemini/antigravity-cli.
+  const agyHostCode = [
+    ...['hooks.json', 'plugins', 'skills', 'mcp_config.json'].map((p) => j(home, '.gemini', 'config', p)),
+    ...['settings.json', 'statusline.js'].map((p) => j(home, '.gemini', 'antigravity-cli', p)),
+  ];
   // A home folder the policy opens read-write is the session's, all of it (user decision 2026-11-01,
   // BUG 725b994b): nothing is kept unwritable. Airlock's records stay hidden (denyRead above).
   const denyWrite = homeMount === 'rw' ? [] : uniq([
@@ -403,6 +410,7 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
     ...(session.claudeConfigDir ? claudeHostCode(session.claudeConfigDir) : []),
     ...codexHostCode(j(home, '.codex')),
     ...(session.codexHome ? codexHostCode(session.codexHome) : []),
+    ...agyHostCode,
     j(session.workspace, '.agenfk'),
     ...(session.projectAgenfkDirs ?? []),
     ...(session.gitDir ? ['commondir', 'config.worktree', 'modules', 'worktrees'].map((n) => j(session.gitDir!, n)) : []),

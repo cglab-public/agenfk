@@ -7,8 +7,8 @@
  */
 
 export type AirlockMode = 'off' | 'observe' | 'enforce';
-/** The clients Airlock launches and judges (GH-356 added Claude Code and Codex, with no launch gate). */
-export const AIRLOCK_CLIENTS = Object.freeze(['pi', 'opencode', 'claude', 'codex'] as const);
+/** The clients Airlock launches and judges (GH-356 added Claude Code and Codex; GH-429 added Antigravity CLI). */
+export const AIRLOCK_CLIENTS = Object.freeze(['pi', 'opencode', 'claude', 'codex', 'agy'] as const);
 export type AirlockClient = (typeof AIRLOCK_CLIENTS)[number];
 
 /** What makes a decision an alert (TEL-2). Here, not in alerts.ts, so interfaces.ts stays free of node imports. */

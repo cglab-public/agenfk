@@ -32,6 +32,8 @@ export interface PrEventRow {
    * normalises to LOCAL and reproduces the pre-federation behaviour exactly.
    */
   child_hub_id?: string | null;
+  /** GH-433: producer classification ('human' | 'automation' | 'factory'); absent means 'human'. */
+  actor_kind?: string | null;
 }
 
 // Normalised, backend-agnostic event used internally.
@@ -50,6 +52,7 @@ interface NormRow {
   harness: string | null;
   remoteUrl: string | null;
   childHubId: string;
+  actorKind: string;
 }
 
 const toIso = (v: unknown): string =>
@@ -81,6 +84,7 @@ function normaliseRow(r: PrEventRow, mapping: ModelMapping): NormRow {
     harness: r.harness,
     remoteUrl: r.remote_url ?? null,
     childHubId: r.child_hub_id || LOCAL_HUB,
+    actorKind: r.actor_kind || 'human',
   };
 }
 
@@ -154,6 +158,8 @@ export interface PrOverviewResult {
     licenseClass?: 'open_weights' | 'commercial';
     license?: string;
   }>;
+  /** GH-433: breakdown of PRs by opener actor_kind ('human' | 'automation' | 'factory'). */
+  byActorKind: Array<{ actorKind: string; prs: number; sizePoints: number; sizes: SizeDist }>;
   // CGLAB-131 drill-down: the resolved PR set itself — one entry per PR with
   // opener attribution and the LATEST sizing, exactly the set the heatmap
   // cells and the totals count. Ordered by open time, then repo#number.
@@ -164,6 +170,7 @@ export interface PrOverviewResult {
     prNumber: number;
     /** Which hub reported it: a child hub's id, or 'local' for this hub's own. */
     childHubId: string;
+    actorKind: string;
     url: string | null;
     user_key: string;
     model: string;
@@ -233,6 +240,8 @@ export interface PrWindow {
   to?: string | null;
   models?: string[] | null;
   developers?: string[] | null;
+  /** GH-433: opener-based actor_kind filter ('human' | 'automation' | 'factory'). */
+  actorKinds?: string[] | null;
   /**
    * Admin alias -> canonical model name. Applied to stored ids AND to `models`
    * above, so both sides of the filter compare canonical names. Callers pass
@@ -296,6 +305,7 @@ interface ResolvedPr {
   prNumber: number;
   url: string | null;   // GitHub link or null (non-GitHub host / unparseable)
   childHubId: string;
+  actorKind: string;
 }
 
 // Collapse the raw event stream into one record per PR. A pr.updated never adds a
@@ -340,6 +350,7 @@ function resolvePrs(rows: ReadonlyArray<PrEventRow>, mapping: ModelMapping, dayO
       prNumber: Number(opener.pr_number),
       url: prUrlFor(opener.remoteUrl, opener.repo, Number(opener.pr_number)),
       childHubId: opener.childHubId,
+      actorKind: opener.actorKind,
     });
   }
   return resolved;
@@ -353,6 +364,7 @@ export function aggregatePrOverview(rows: ReadonlyArray<PrEventRow>, window?: Pr
     ? new Set(window.models.map(m => resolveModelId(m, mapping) as string))
     : null;
   const devFilter = window?.developers && window.developers.length ? new Set(window.developers) : null;
+  const actorKindFilter = window?.actorKinds && window.actorKinds.length ? new Set(window.actorKinds) : null;
   // Parsed here (not passed through raw) so the same grammar decides both "is
   // there a search?" and "what number?" — an unparseable value falls back to the
   // windowed filters instead of silently matching nothing.
@@ -367,7 +379,8 @@ export function aggregatePrOverview(rows: ReadonlyArray<PrEventRow>, window?: Pr
       : (!from || pr.openerAt >= from)
         && (!to || pr.openerAt <= to)
         && (!modelFilter || modelFilter.has(pr.model))
-        && (!devFilter || devFilter.has(pr.user_key)),
+        && (!devFilter || devFilter.has(pr.user_key))
+        && (!actorKindFilter || actorKindFilter.has(pr.actorKind)),
   );
 
   const byDayMap = new Map<string, SizeDist>();
@@ -375,6 +388,7 @@ export function aggregatePrOverview(rows: ReadonlyArray<PrEventRow>, window?: Pr
   const dayDevMap = new Map<string, Record<SizeBucket, Map<string, number>>>();
   const devMap = new Map<string, { prs: number; sizePoints: number; sizes: SizeDist; daily: Record<string, number> }>();
   const modelMap = new Map<string, { prs: number; sizePoints: number; sizes: SizeDist; harnesses: Set<string>; raw: Set<string> }>();
+  const actorKindMap = new Map<string, { prs: number; sizePoints: number; sizes: SizeDist }>();
   const resized = { count: 0, grew: 0, shrank: 0 };
   const developers = new Set<string>();
   let sizePoints = 0;
@@ -404,6 +418,10 @@ export function aggregatePrOverview(rows: ReadonlyArray<PrEventRow>, window?: Pr
     // license metadata resolved from raw ids can still be found after aliasing.
     if (pr.rawModel) mdl.raw.add(pr.rawModel);
     modelMap.set(pr.model, mdl);
+
+    const ak = actorKindMap.get(pr.actorKind) ?? { prs: 0, sizePoints: 0, sizes: emptyDist() };
+    ak.prs++; ak.sizePoints += pr.points; ak.sizes[pr.bucket]++;
+    actorKindMap.set(pr.actorKind, ak);
 
     // A PR is "resized" when a later sizing differs from the opener's.
     if (pr.events > 1 && pr.points !== pr.openerPoints) {
@@ -470,6 +488,10 @@ export function aggregatePrOverview(rows: ReadonlyArray<PrEventRow>, window?: Pr
     })
     .sort((a, b) => b.prs - a.prs || a.model.localeCompare(b.model));
 
+  const byActorKind = [...actorKindMap.entries()]
+    .map(([actorKind, v]) => ({ actorKind, ...v }))
+    .sort((a, b) => b.prs - a.prs || a.actorKind.localeCompare(b.actorKind));
+
   // The drill-down list: the same resolved PRs (already window/model/dev-
   // filtered), in a stable order for the modal — open time, then repo#number.
   const prsDetail = [...prs]
@@ -483,6 +505,7 @@ export function aggregatePrOverview(rows: ReadonlyArray<PrEventRow>, window?: Pr
       repo: p.repo,
       prNumber: p.prNumber,
       childHubId: p.childHubId,
+      actorKind: p.actorKind,
       url: p.url,
       user_key: p.user_key,
       model: p.model,
@@ -500,6 +523,7 @@ export function aggregatePrOverview(rows: ReadonlyArray<PrEventRow>, window?: Pr
     byDay,
     byDeveloper,
     byModel,
+    byActorKind,
     prs: prsDetail,
   };
 }

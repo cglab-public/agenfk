@@ -462,7 +462,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           type: "object",
           properties: {
             itemId: { type: "string" },
-            transcript: { type: "string", description: "Path of the reviewer's session log, under ~/.claude/projects, ~/.pi/agent/sessions or ~/.codex/sessions." },
+            transcript: { type: "string", description: "Path of the reviewer's session log, under ~/.claude/projects, ~/.pi/agent/sessions, ~/.codex/sessions or ~/.gemini/antigravity-cli/brain." },
             range: { type: "string", description: "<from>..<to>: the commits the review covered. Leave it out (or pass auto) and the server uses where the card began, up to HEAD - uncommitted work included." },
             findings: {
               type: "array",
