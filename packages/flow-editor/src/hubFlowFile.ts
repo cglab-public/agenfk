@@ -1,4 +1,9 @@
-import { stepContractFields, type Flow, type FlowStep } from "@agenfk/core";
+import type { Flow, FlowStep } from "@agenfk/core";
+// GH-453: the helper comes from its own file, never the `@agenfk/core` barrel.
+// This package is bundled into the board and the hub UI, and the barrel takes
+// Node-only modules with it (verifyCapture.ts's string_decoder throws in a
+// browser, leaving the board blank). registryFlow.ts imports nothing.
+import { stepContractFields } from "../../core/src/registryFlow";
 
 export const HUB_FLOW_FILE_VERSION = 1 as const;
 // A file is rejected only when it does not end in .json (case-insensitive);
