@@ -2,6 +2,14 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.6] — 2026-12-15
+
+Beta, cumulative over 2.2.0-beta.5: everything in 2.2.0-beta.1 to 2.2.0-beta.5, plus the changes below.
+
+**Board**
+
+- **The board and the hub UI render again (#453, #454).** Since 2.2.0-beta.4 both showed a blank page (`Cannot read properties of undefined (reading 'from')`). The shared flow editor imported one helper from the `@agenfk/core` barrel, which put Node-only code into the browser bundle. It now imports that helper from its own file, and a new test fails when a browser bundle of the flow editor, the board or the hub UI reaches a Node builtin.
+
 ## [2.2.0-beta.5] — 2026-12-15
 
 Beta, cumulative over 2.2.0-beta.4: everything in 2.2.0-beta.1 to 2.2.0-beta.4, plus the changes below.
