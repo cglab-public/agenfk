@@ -47,14 +47,14 @@ afterAll(async () => {
  * 1.5 s), which a loaded Windows box can take in full (#208). Returns as soon as
  * the closure is there.
  */
-async function outboxFor(itemId: string, settleMs = 5000): Promise<any[]> {
+async function outboxFor(itemId: string, settleMs = 5000, until: (events: any[]) => boolean = (es) => es.some(e => e.type === 'item.closed')): Promise<any[]> {
   const db: any = (storage as any)['database'];
   const deadline = Date.now() + settleMs;
   let events: any[] = [];
   while (Date.now() < deadline) {
     events = (db.prepare('SELECT payload FROM hub_outbox').all() as { payload: string }[])
       .map(r => JSON.parse(r.payload)).filter(e => e.itemId === itemId);
-    if (events.some(e => e.type === 'item.closed')) return events;
+    if (until(events)) return events;
     await new Promise(r => setTimeout(r, 25));
   }
   return events;
@@ -177,13 +177,18 @@ describe('CGLAB-612: step.transitioned carries the flow version and a compliance
     st('TODO', 0, { isAnchor: true }), st('PLAN', 1), st('WORK', 2), st('DONE', 3, { isAnchor: true }),
   ];
   const moved = (events: any[], to: string) => events.find(e => e.type === 'step.transitioned' && e.payload?.toStatus === to);
+  /**
+   * Waits for the transition to `to` (up to outboxFor's 5 s): a project's first event waits on its
+   * git remote lookup (bounded at 1.5 s), so a fixed 500 ms wait lost it under a loaded full-suite run.
+   */
+  const movedTo = async (id: string, to: string) => moved(await outboxFor(id, 5000, (es) => !!moved(es, to)), to);
 
   it('stamps a forward move with the flow id, its revision, and compliant: true', async () => {
     const { projectId } = await projectOn(FLOW());
     const id = await make(projectId, 'TASK', 'PLAN');
     expect((await verify(id)).status).toBe(200); // PLAN -> WORK
 
-    const ev = moved(await outboxFor(id, 500), 'WORK');
+    const ev = await movedTo(id, 'WORK');
     expect(ev, 'no step.transitioned for PLAN -> WORK').toBeDefined();
     expect(ev.payload).toMatchObject({ fromStatus: 'PLAN', toStatus: 'WORK', itemType: 'TASK' });
     expect(typeof ev.payload.flowId).toBe('string');
@@ -200,7 +205,7 @@ describe('CGLAB-612: step.transitioned carries the flow version and a compliance
     expect(back.status, JSON.stringify(back.body)).toBe(200);
     expect((await agent().get(`/items/${id}`)).body.status).toBe('PLAN');
 
-    const ev = moved(await outboxFor(id, 500), 'PLAN');
+    const ev = await movedTo(id, 'PLAN');
     expect(ev, 'no step.transitioned for the rollback WORK -> PLAN').toBeDefined();
     expect(ev.payload).toMatchObject({ fromStatus: 'WORK', toStatus: 'PLAN' });
     expect(ev.payload.flowRevision).toBe(1);
@@ -214,7 +219,7 @@ describe('CGLAB-612: step.transitioned carries the flow version and a compliance
     const paused = await agent().put(`/items/${id}`).send({ status: 'PAUSED' });
     expect(paused.status, JSON.stringify(paused.body)).toBe(200);
 
-    const ev = moved(await outboxFor(id, 500), 'PAUSED');
+    const ev = await movedTo(id, 'PAUSED');
     expect(ev, 'no step.transitioned for WORK -> PAUSED').toBeDefined();
     expect(ev.payload.flowRevision).toBe(1);
     expect(ev.payload.compliant).toBe(false);

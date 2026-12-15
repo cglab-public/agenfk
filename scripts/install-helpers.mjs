@@ -223,6 +223,29 @@ export function buildCodexHooksConfig(existingConfig, prHookCommand, airlockHook
   return config;
 }
 
+// GH-430: Build Antigravity CLI (agy) hooks.json config (~/.gemini/config/hooks.json).
+// Registers the Airlock PreToolUse hook under the dedicated named key "agenfk-airlock"
+// without clobbering existing keys or user-defined hooks. Idempotent on re-install.
+export function buildAgyHooksConfig(existingConfig, airlockHookCommand) {
+  const src = (existingConfig && typeof existingConfig === 'object' && !Array.isArray(existingConfig))
+    ? existingConfig
+    : {};
+  const config = { ...src };
+  if (airlockHookCommand) {
+    config['agenfk-airlock'] = {
+      PreToolUse: [
+        {
+          matcher: '*',
+          hooks: [
+            { type: 'command', command: airlockHookCommand },
+          ],
+        },
+      ],
+    };
+  }
+  return config;
+}
+
 // Decide whether to register the agenfk MCP server with Codex (CGLAB-15).
 //
 // Codex runs tools in a sandbox that often blocks outbound localhost, so the

@@ -71,8 +71,8 @@ describe('Airlock MCP tools', () => {
     expect(Object.keys(t.inputSchema.properties)).toEqual(expect.arrayContaining(['client', 'model', 'command', 'path', 'url']));
   });
 
-  it('airlock_check takes every Airlock client, Claude Code and Codex included (GH-356)', () => {
+  it('airlock_check takes every Airlock client, Claude Code, Codex and Antigravity CLI included (GH-356, GH-429)', () => {
     const t = tools.find(x => x.name === 'airlock_check');
-    expect(t.inputSchema.properties.client.enum).toEqual(['pi', 'opencode', 'claude', 'codex']);
+    expect(t.inputSchema.properties.client.enum).toEqual(['pi', 'opencode', 'claude', 'codex', 'agy']);
   });
 });

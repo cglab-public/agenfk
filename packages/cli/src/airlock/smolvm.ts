@@ -185,6 +185,8 @@ const FILE_PLACEHOLDERS: Record<string, string> = {
   // GH-356: Claude Code's and Codex's, read as empty: never a directory where they expect a file.
   'CLAUDE.md': '', 'AGENTS.md': '', 'config.toml': '', 'hooks.json': '{}\n',
   'settings.local.json': '{}\n',
+  // GH-429: Antigravity CLI's protected config/script files, held as empty files when missing.
+  'mcp_config.json': '{}\n', 'statusline.js': '',
 };
 
 /** In the workspace's .git: unwritable, and held when missing. */
@@ -199,16 +201,19 @@ const NESTED_GIT_PROTECTED = ['hooks', 'config', 'commondir', 'config.worktree',
 // The project's pi and OpenCode config and extensions too (fix review 3), which the host's client
 // loads on its next launch here. Not .pi itself: pi takes its settings lock in it before reading.
 // GH-356: Claude Code's project settings (hooks), hooks and skills, and Codex's project config, likewise.
+// GH-429: Antigravity CLI's workspace config/skills/hooks directories (.gemini, .agents, .agent).
 const WORKSPACE_PROTECTED = ['.gitmodules', '.vscode', '.idea', '.claude/commands', '.claude/agents', '.mcp.json',
   '.claude/settings.json', '.claude/settings.local.json', '.claude/hooks', '.claude/skills', '.codex',
+  '.gemini', '.agents', '.agent',
   'opencode.json', 'opencode.jsonc', '.opencode', '.pi/settings.json', '.pi/extensions'];
 /**
  * GH-356 review: held even when missing, or the session could create them for the host's Claude Code
  * or Codex to run next (a hook in settings.local.json, an MCP command in .codex/config.toml or .mcp.json,
  * 02334f6f). A missing .claude, .codex or .mcp.json is held as an empty read-only directory, which git
  * does not show - nothing for the agent to commit - and no client reads a server from.
+ * GH-429: .gemini, .agents and .agent are held likewise so untrusted repos cannot plant agy hooks or settings.
  */
-const WORKSPACE_HELD = ['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks', '.claude/skills', '.codex', '.mcp.json'];
+const WORKSPACE_HELD = ['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks', '.claude/skills', '.codex', '.mcp.json', '.gemini', '.agents', '.agent'];
 
 /** Where the guest keeps its own platform dirs, on the machine's disk. */
 export const GUEST_PLATFORM_ROOT = '/var/lib/agenfk/platform';

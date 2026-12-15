@@ -9,7 +9,7 @@ import readline from 'readline';
 import { writePrivateFileSync } from './private-file.mjs';
 import { forceLocalFlag, tarPath } from '../bin/tar-flags.mjs';
 import { runTool } from './client-cli.mjs';
-import { resolveRulesScope, shellSourceHint, buildCodexHooksConfig, shouldRegisterCodexMcp, isInstallableMarkdown, withSkillName, isRepoPrivateCommand, isMacMetadata, isAgenfkOwnedEntry, buildPosixWrapper, applyClaudeHooks, isDevCheckout, claudeMcpServerCommand, serverProcessAlive, probeServerPort, installAirlockRuntime } from './install-helpers.mjs';
+import { resolveRulesScope, shellSourceHint, buildCodexHooksConfig, buildAgyHooksConfig, shouldRegisterCodexMcp, isInstallableMarkdown, withSkillName, isRepoPrivateCommand, isMacMetadata, isAgenfkOwnedEntry, buildPosixWrapper, applyClaudeHooks, isDevCheckout, claudeMcpServerCommand, serverProcessAlive, probeServerPort, installAirlockRuntime } from './install-helpers.mjs';
 
 const GREEN = '\x1b[32m';
 const BLUE = '\x1b[34m';
@@ -1693,6 +1693,28 @@ async function run() {
             });
             await fs.writeFile(cursorHooksPath, JSON.stringify(config, null, 2), 'utf8');
             detail(`  Registered afterShellExecution hook in ${cursorHooksPath}`);
+        }
+    }
+
+    // 14e. Configure Airlock PreToolUse hook for Antigravity CLI (agy) (~/.gemini/config/hooks.json).
+    // GH-430: agy reads named hook groups from ~/.gemini/config/hooks.json; register under
+    // "agenfk-airlock" without clobbering existing keys/hooks.
+    if (shouldRun('agy')) {
+        const geminiDir = path.join(os.homedir(), '.gemini');
+        const agyHooksPath = path.join(geminiDir, 'config', 'hooks.json');
+        const agyDetected = existsSync(path.dirname(agyHooksPath)) ||
+            existsSync(path.join(geminiDir, 'antigravity-cli')) ||
+            runTool('agy', ['--version'], { stdio: 'ignore' }).status === 0;
+        if (agyDetected) {
+            await fs.mkdir(path.dirname(agyHooksPath), { recursive: true });
+            let config = {};
+            if (existsSync(agyHooksPath)) {
+                try { config = JSON.parse(await fs.readFile(agyHooksPath, 'utf8')); } catch {}
+            }
+            const airlockHook = `node "${path.join(agenfkHome, 'bin', 'agenfk-airlock-hook.mjs')}" --client agy`;
+            config = buildAgyHooksConfig(config, airlockHook);
+            await fs.writeFile(agyHooksPath, JSON.stringify(config, null, 2), 'utf8');
+            detail(`  Registered Airlock PreToolUse hook in ${agyHooksPath}`);
         }
     }
 

@@ -61,6 +61,8 @@ import {
   evaluateAirlock,
   modelFromPi,
   normalizeAirlockPolicy,
+  readReadonlySyncCache,
+  storedPolicyFromReadonlyCache,
   writePrivateFileSync,
   type AgentRun,
   type AirlockApprovalCapability,
@@ -189,9 +191,14 @@ export interface AirlockPolicyView {
 
 export const defaultAirlockStateFile = (): string => path.join(os.homedir(), '.agenfk', 'airlock-state.json');
 
-/** hub row > local row > the (off) default. */
+/** hub row > readonly sync cache > local row > the (off) default. */
 export async function resolveAirlockPolicy(storage: StorageProvider, hubJoined: boolean): Promise<AirlockPolicyView> {
-  const [local, hub] = await Promise.all([storage.getAirlockPolicy('local'), storage.getAirlockPolicy('hub')]);
+  const [local, dbHub] = await Promise.all([storage.getAirlockPolicy('local'), storage.getAirlockPolicy('hub')]);
+  let hub = dbHub;
+  if (!hub) {
+    const cached = readReadonlySyncCache();
+    if (cached) hub = storedPolicyFromReadonlyCache(cached);
+  }
   const winner = hub ?? local;
   return {
     effective: winner ? winner.policy : normalizeAirlockPolicy(DEFAULT_AIRLOCK_POLICY),

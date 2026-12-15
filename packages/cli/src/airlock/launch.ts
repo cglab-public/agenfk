@@ -180,6 +180,8 @@ interface ClientSession {
   clientHosts?: string[];
   /** Arguments put before the user's. */
   argsBefore?: string[];
+  /** Full argument list replacing `[...(argsBefore ?? []), ...clientArgs]` (e.g. merged inline `--settings`). */
+  argsOverride?: string[];
   /** A host-held login is needed: no key was given. */
   tokenProvider?: TokenProvider;
   /** The stand-in's env var for that login. */
@@ -367,6 +369,72 @@ function codexSession(args: string[], d: LaunchDeps, login: 'host-held' | 'mount
     };
   }
   throw new AirlockLaunchError('This codex session has no OpenAI key and no login, so nothing was launched. Set OPENAI_API_KEY (or CODEX_API_KEY), or log in to codex on this machine (codex login).');
+}
+
+/**
+ * Ensure `modelProvider: "gemini"` is passed via `--settings` when an API key is set so `agy` skips
+ * interactive OAuth. If the user already supplied `modelProvider` in inline JSON `--settings`, leave
+ * their args untouched; if they supplied inline JSON without `modelProvider`, merge it cleanly.
+ */
+function agySettingsArgs(args: string[]): { argsBefore?: string[]; argsOverride?: string[] } {
+  let idx = -1;
+  let isEq = false;
+  let raw: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') break;
+    if (a === '--settings' && i + 1 < args.length) {
+      idx = i;
+      isEq = false;
+      raw = args[i + 1];
+    } else if (a.startsWith('--settings=')) {
+      idx = i;
+      isEq = true;
+      raw = a.slice('--settings='.length);
+    }
+  }
+  if (idx < 0) {
+    return { argsBefore: ['--settings', JSON.stringify({ modelProvider: 'gemini' })] };
+  }
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if ('modelProvider' in parsed && parsed.modelProvider !== undefined) return {};
+        const merged = JSON.stringify({ ...parsed, modelProvider: 'gemini' });
+        const next = [...args];
+        if (isEq) next[idx] = `--settings=${merged}`;
+        else next[idx + 1] = merged;
+        return { argsOverride: next };
+      }
+    } catch {
+      // Not inline JSON (e.g. a file path): prepend our default before the user's args.
+    }
+  }
+  return { argsBefore: ['--settings', JSON.stringify({ modelProvider: 'gemini' })] };
+}
+
+function agySession(args: string[], d: LaunchDeps): ClientSession {
+  const agyDir = path.join(d.home, '.gemini', 'antigravity-cli');
+  const settings = obj(d.readJson(path.join(agyDir, 'settings.json')));
+  const id = argValue(args, ['--model']) ?? str(settings.model) ?? str(settings.defaultModel);
+  const base = str(d.env.GOOGLE_GEMINI_BASE_URL);
+  const keys = ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'];
+  const keyed = keys.some((k) => !!d.env[k]);
+  const warnings: string[] = [];
+  const hooksFile = path.join(d.home, '.gemini', 'config', 'hooks.json');
+  const hooks = d.readJson(hooksFile);
+  if (!JSON.stringify(hooks ?? '').includes('agenfk-airlock-hook')) {
+    warnings.push(`Airlock: ${hooksFile} has no AgEnFK Airlock hook, so this session's tool calls are not judged one by one (the machine's network and file limits still hold). Run agenfk upgrade to register it.`);
+  }
+  return {
+    model: { provider: 'google', id },
+    endpoint: () => (base ? { url: base, keyEnv: null } : null),
+    keys,
+    ...(keyed ? agySettingsArgs(args) : {}),
+    clientEnv: base ? { GOOGLE_GEMINI_BASE_URL: base } : {},
+    warnings,
+  };
 }
 
 /** `host` or `host:port` (explicit, non-default ports only), and whether the endpoint is TLS. */
@@ -574,6 +642,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
     opencode: () => opencodeSession(clientArgs, d),
     claude: () => claudeSession(clientArgs, d, login),
     codex: () => codexSession(clientArgs, d, login),
+    agy: () => agySession(clientArgs, d),
   };
   const session = SESSIONS[client]();
   session.warnings?.forEach((w) => d.warn(w));
@@ -773,7 +842,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
     };
     const launched = await d.runtime.launch(
       spec,
-      { file, args: [...(session.argsBefore ?? []), ...clientArgs], cwd: path.resolve(d.cwd) },
+      { file, args: session.argsOverride ?? [...(session.argsBefore ?? []), ...clientArgs], cwd: path.resolve(d.cwd) },
       Object.keys(hooks).length ? hooks : undefined,
     );
     const offs = SIGNALS.map((sig) => d.onSignal(sig, () => { launched.kill(sig); }));

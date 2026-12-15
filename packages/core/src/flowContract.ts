@@ -7,6 +7,7 @@
  * what the editor shows cannot drift from what is enforced.
  */
 import { stepCommitsOnLeave } from './gatekeeper';
+import { isLightweightEntryTransition, needsEntryRecord } from './checkEngine';
 import {
   CHECK_CATALOGUE, ROLE_BUILTINS, STEP_ROLES, checkDef, disabledStepChecks, flowChecksErrors, flowContractWarnings, resolveStepChecks,
   type CheckParamDef, type FlowContractWarning, type CheckSeverity, type RecordName, type ResolvedCheck, type StepCheckRef, type StepRole,
@@ -44,8 +45,10 @@ export function describeFlowContract(steps: unknown): FlowContract {
     // d26832d6 #10: the server holds a card here when the NEXT step's blocking
     // checks judge against the per-test results recorded as the card enters it
     // (entry-baseline), so leaving this step takes a usable baseline too.
-    const nextName = list[i + 1]?.name;
-    if (!terminal && typeof nextName === 'string' && resolveStepChecks(list, String(nextName)).some(c => c.applicable && c.severity === 'block' && (checkDef(c.id)?.requires(c.params) ?? []).includes('stepEntryTests'))) {
+    const nextStep = list[i + 1];
+    const nextName = nextStep?.name;
+    const lightweight = isLightweightEntryTransition(s, nextStep);
+    if (!terminal && typeof nextName === 'string' && needsEntryRecord(resolveStepChecks(list, String(nextName)).filter(c => c.severity === 'block'), { lightweight })) {
       onLeave.push({ id: 'entry-baseline', step: name, source: 'universal', severity: 'block', params: {}, applicable: true } as ResolvedCheck);
     }
     // A step's own contract: resolveStepChecks also runs the terminal step's

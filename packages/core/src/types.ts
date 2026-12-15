@@ -22,13 +22,17 @@ export enum ItemType {
 // Populated by packages/server/src/token-ingestion. Replaces agent-self-reported
 // per-item token logging entirely.
 
-export type TokenClient =
-  | 'claude-code'
-  | 'codex'
-  | 'gemini'
-  | 'cursor'
-  | 'opencode'
-  | 'pi';
+export const TOKEN_CLIENTS = [
+  'claude-code',
+  'codex',
+  'gemini',
+  'cursor',
+  'opencode',
+  'pi',
+  'agy',
+] as const;
+
+export type TokenClient = typeof TOKEN_CLIENTS[number];
 
 /**
  * The agents a terminal can be opened with.
@@ -611,8 +615,8 @@ export interface GateSettingChange<T> {
 export interface TestReportSetting {
   format: 'vitest-json' | 'junit-xml';
   command: string;
-  /** Relative to the tree the command runs in. */
-  reportPath: string;
+  /** Relative to the tree the command runs in. A single path is a string; multiple suites may declare an array. */
+  reportPath: string | string[];
   /** Extra files or directories the tests depend on (helpers, fixtures, setup), hashed into the surface. */
   surface?: string[];
   /**
@@ -628,6 +632,19 @@ export interface TestReportSetting {
    * over its entry results; without it, the whole suite.
    */
   relatedCommand?: string;
+  /**
+   * GH-438: wrap the test command (after `withTestFiles()` / `relatedPlan()`
+   * narrowing) in `agenfk airlock exec --cwd <root> -- <cmd>` at execution
+   * time (fail-closed if Airlock is unavailable), keeping `command` a clean
+   * runner invocation so narrowing still applies.
+   */
+  sandbox?: boolean;
+  /**
+   * Optional list of source file extensions (e.g. `[".py"]` or `[".go"]`) that
+   * `relatedCommand` can trace through imports. When omitted, defaults to
+   * JS/TS and Python (`GRAPH_FILE`).
+   */
+  relatedExtensions?: string[];
 }
 
 /**

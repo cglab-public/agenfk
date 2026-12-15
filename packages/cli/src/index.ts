@@ -2,7 +2,7 @@ import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import { harnessActor, resolveFromOptions } from './harnessModel.js';
 import axios from 'axios';
-import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG } from '@agenfk/core';
+import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS } from '@agenfk/core';
 import { findUpdateNotice } from './updateNotice.js';
 import { recordActiveWork, gatekeeperSessionId, reportSessionCard } from './activeWork.js';
 import { resolveItemIdPrefix } from './resolveItemId.js';
@@ -29,6 +29,7 @@ import { registerHubCommands } from './commands/hub.js';
 import { HUB_ADMIN_SKILL } from './hubAdmin/skill.js';
 import { registerAirlockCommands } from './commands/airlock.js';
 import { registerCiCommands } from './commands/ci.js';
+import { runHeadlessVerify, formatHeadlessVerifyText, HEADLESS_STEP_ROLES } from './commands/verifyHeadless.js';
 import { toonEncode } from './toon.js';
 import { releaseHint } from './releaseHint.js';
 import { ensureLocalIgnored, stripLegacyProjectId, readLegacyProjectId, projectFileTracked, writeLocalProjectId, LOCAL_FILE_REL } from './localProject.js';
@@ -55,6 +56,8 @@ const INTEGRATION_ALIASES: Record<string, string> = {
   gemini: 'gemini',
   'gemini-cli': 'gemini',
   pi: 'pi',
+  agy: 'agy',
+  antigravity: 'agy',
 };
 const INTEGRATION_LABELS: Record<string, string> = {
   claude: 'Claude Code',
@@ -76,6 +79,7 @@ const INTEGRATION_LABELS: Record<string, string> = {
    * from the installer so the next divergence fails instead of misleading.
    */
   pi: 'Pi',
+  agy: 'Antigravity CLI',
 };
 
 const telemetry = new TelemetryClient();
@@ -2278,7 +2282,9 @@ program
   .option('--test-report-path <path>', 'Where that command writes the report, relative to the project root; several reports (one per suite) as a comma list')
   .option('--test-report-surface <paths>', 'Comma-separated test paths (files or directories) the report cannot name, so test-surface-frozen can see them; "none" clears them')
   .option('--test-report-related-command <cmd>', 'The runner\'s related-tests command with {files} (e.g. "npx vitest related --run {files}"): a step that changed code runs only the tests it affects; "none" clears it')
+  .option('--test-report-related-extensions <exts>', 'Comma-separated source file extensions the related-tests command traces (e.g. ".py,.go"); "none" reverts to default (JS/TS/Python)')
   .option('--test-report-reuse-ignore <globs>', 'Comma-separated globs a re-run skips when only they changed, unless a test names the file (default: **/*.md); "none" ignores nothing. The final step skips the verify command for them too: do not cover files that command checks (a markdown lint, prettier --check)')
+  .option('--test-report-sandbox <on|off>', 'Wrap the test command (after tests-only / related narrowing) in agenfk airlock exec at execution time (fail-closed if unavailable)')
   .option('--test-report <none>', 'Pass "none" to clear the test report setting')
   .option('--verify-at-scope <scope>', 'With the flow\'s verifyAt "parent": "project" lets a card in another worktree defer its suite run to its parent (whose verify then waits until that work is merged), "worktree" only one in the parent\'s tree; "none" goes back to the flow\'s setting')
   .option('--exclusive-suite <on|off>', 'Run at most one of this project\'s suites at a time (for suites that share a database or fixed ports); other projects are not held back')
@@ -2307,7 +2313,8 @@ program
       const wantsTestReport = options.testReport !== undefined || options.testReportFormat !== undefined
         || options.testReportCommand !== undefined || options.testReportPath !== undefined
         || options.testReportSurface !== undefined || options.testReportReuseIgnore !== undefined
-        || options.testReportRelatedCommand !== undefined;
+        || options.testReportRelatedCommand !== undefined || options.testReportSandbox !== undefined
+        || options.testReportRelatedExtensions !== undefined;
       if (options.name !== undefined) updates.name = options.name;
       if (options.description !== undefined) updates.description = options.description;
       if (options.verifyCommand === undefined && options.projectRoot === undefined
@@ -2337,6 +2344,22 @@ program
           process.exit(1);
           return;
         }
+        if (options.testReport === 'none' && options.testReportSandbox !== undefined) {
+          console.error(chalk.red('Error: --test-report none clears the whole setting, sandbox included; pass --test-report-sandbox on its own to change only sandboxing.'));
+          process.exit(1);
+          return;
+        }
+        let parsedSandbox: boolean | undefined;
+        if (options.testReportSandbox !== undefined) {
+          const val = String(options.testReportSandbox).trim().toLowerCase();
+          if (val === 'on' || val === 'true') parsedSandbox = true;
+          else if (val === 'off' || val === 'false') parsedSandbox = false;
+          else {
+            console.error(chalk.red(`--test-report-sandbox must be on or off, not "${options.testReportSandbox}".`));
+            process.exit(1);
+            return;
+          }
+        }
         if (options.testReport === 'none') {
           body = { testReport: null };
         } else {
@@ -2364,6 +2387,14 @@ program
           const relatedCommand = options.testReportRelatedCommand === undefined ? stored.relatedCommand
             : options.testReportRelatedCommand === 'none' ? undefined : String(options.testReportRelatedCommand);
           if (relatedCommand !== undefined) merged.relatedCommand = relatedCommand;
+          // GH-438: declarative Airlock sandboxing, kept across other changes.
+          const sandbox = parsedSandbox === undefined ? stored.sandbox : (parsedSandbox ? true : undefined);
+          if (sandbox) merged.sandbox = true;
+          // GH-439: kept across other changes; "none" reverts to default GRAPH_FILE.
+          const relatedExtensions = options.testReportRelatedExtensions === undefined
+            ? stored.relatedExtensions
+            : options.testReportRelatedExtensions === 'none' ? undefined : String(options.testReportRelatedExtensions).split(',').map(p => p.trim()).filter(Boolean);
+          if (relatedExtensions !== undefined) merged.relatedExtensions = relatedExtensions;
           if (!merged.format || !merged.command || !merged.reportPath) {
             console.error(chalk.red('Error: this project has no test report to change yet. Set one with --test-report-format, --test-report-command and --test-report-path.'));
             process.exit(1);
@@ -4065,7 +4096,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.opened hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode); recorded on the pr.opened hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4098,7 +4129,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.updated hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode); recorded on the pr.updated hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4125,7 +4156,7 @@ program
   .description('Query the server-side token-events store (MCP fallback: query_token_events)')
   .option('--item <id>', 'Filter to events attributed to this item')
   .option('--project <id>', 'Filter to a project')
-  .option('--client <name>', 'Filter to a client (claude-code | codex | gemini | cursor | opencode)')
+  .addOption(new Option('--client <name>', 'Filter to a client').choices(TOKEN_CLIENTS))
   .option('--since <ts>', 'ISO timestamp inclusive lower bound')
   .option('--until <ts>', 'ISO timestamp exclusive upper bound')
   .option('--limit <n>', 'Cap number of rows', (v) => parseInt(v, 10))
@@ -4469,7 +4500,7 @@ const reviewCmd = program
 
 reviewCmd
   .command('record <id>')
-  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions or ~/.codex/sessions), so the reviewer must not be the author. MCP: record_review.')
+  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions, ~/.codex/sessions or ~/.gemini/antigravity-cli/brain), so the reviewer must not be the author. MCP: record_review.')
   .requiredOption('--transcript <path>', 'The REVIEWER\'s session log, e.g. a Claude Code sub-agent\'s <session>/subagents/agent-<id>.jsonl')
   .option('--range <from..to>', 'The commits the review covered. Leave it out (or pass auto) and the server uses where the card began, up to HEAD - uncommitted work included')
   .requiredOption('--findings <json>', 'JSON list of { "title", "state": "fixed"|"rejected", "severity"?: "HIGH"|"MEDIUM"|"LOW", "reason"? } ([] when nothing was found)')
@@ -4526,17 +4557,64 @@ reviewCmd
   });
 
 program
-  .command('verify <id> [command]')
-  .description('Log evidence and advance item to next flow step (MCP fallback: validate_progress). [command] runs only on intermediate steps; on the final step the server runs the project verifyCommand.')
-  .option('--evidence <text>', 'REQUIRED: How you satisfied the current step\'s exit criteria')
+  .command('verify [id] [command]')
+  .description('Log evidence and advance item to next flow step (MCP fallback: validate_progress), or run headless step verification with --headless.')
+  .option('--evidence <text>', 'REQUIRED (unless --headless or --plan): How you satisfied the current step\'s exit criteria')
   // 961f301d: removed. Kept hidden and IGNORED, so an older script or rule bundle still verifies - and still waits.
   .addOption(new Option('--no-wait').hideHelp())
   .option('--wait-minutes <n>', 'How long to wait for a person\'s approval before giving up (default 9)')
   .option('--check <name=outcome>', 'Report an agent check of this step: <name>=pass or <name>=fail (repeatable)', (v: string, acc: string[] = []) => [...acc, v])
   .option('--check-note <name=text>', 'What you found for a reported agent check, or your answer to one of the step\'s failing warnings: <name>=<text> (repeatable)', (v: string, acc: string[] = []) => [...acc, v])
   .option('--plan', 'Dry run: say what leaving the current step would run on this tree (reuse, only the changed or affected tests, the whole suite, a sibling\'s green, or nothing) - runs nothing, moves nothing')
-  .option('--json', 'With --plan: print the plan as JSON')
+  .option('--headless', 'Run deterministic step verification locally without a running AgEnFK server or SQLite board')
+  .option('--step-role <role>', `With --headless: step role to verify (${HEADLESS_STEP_ROLES.join(' | ')})`)
+  .option('--workdir <path>', 'With --headless: git working directory to verify (defaults to current directory)')
+  .option('--flow <flow.json>', 'With --headless: optional flow JSON file defining step checks')
+  .option('--context <context.json>', 'With --headless: optional context JSON file with step-to-step state')
+  .option('--verify-cmd <cmd>', 'With --headless: command to run for test capture / verification')
+  .option('--sandbox', 'With --headless: run --verify-cmd and command-check checks inside agenfk airlock exec (fail-closed exit 125)')
+  .option('--json', 'With --plan or --headless: print structured JSON output')
   .action(async (id, command, options) => {
+    if (options.headless) {
+      if (!options.stepRole) {
+        const msg = `Error: --step-role is required with --headless (${HEADLESS_STEP_ROLES.join(' | ')}).`;
+        if (options.json) console.log(JSON.stringify({ passed: false, exitCode: 1, error: msg }));
+        else console.error(chalk.red(msg));
+        process.exit(1);
+        return;
+      }
+      try {
+        const result = await runHeadlessVerify({
+          stepRole: options.stepRole,
+          workdir: options.workdir,
+          flowPath: options.flow,
+          contextPath: options.context,
+          verifyCmd: options.verifyCmd ?? command,
+          sandbox: Boolean(options.sandbox),
+          json: Boolean(options.json),
+        });
+        if (options.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          const text = formatHeadlessVerifyText(result);
+          if (result.passed) console.log(chalk.green(text));
+          else console.error(chalk.red(text));
+        }
+        process.exit(result.exitCode);
+        return;
+      } catch (e: any) {
+        const msg = e?.message || String(e);
+        if (options.json) console.log(JSON.stringify({ passed: false, exitCode: 1, error: msg }));
+        else console.error(chalk.red(`Error: ${msg}`));
+        process.exit(1);
+        return;
+      }
+    }
+    if (!id) {
+      console.error(chalk.red('Error: <id> is required unless --headless is specified.'));
+      process.exit(1);
+      return;
+    }
     // 2ebacb23: the dry run needs no evidence and never posts a verify.
     if (options.plan) {
       try {
@@ -5080,7 +5158,7 @@ prCmd
   .option('--draft', 'Create as a draft PR')
   .option('--base <branch>', 'Target branch of the PR (passed to gh pr create --base). Defaults to gh\'s own detection. Use this when the item branch was cut from a non-default base, e.g. beta.')
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (e.g. claude-opus-4-8, glm-5.2) — recorded on the pr.opened hub event. Never copy an example; report your own model.')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, cursor, codex, gemini, opencode) — recorded on the pr.opened hub event.')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (itemId, options) => {
     if (!checkGhCli()) {
@@ -5829,7 +5907,7 @@ if (process.env.NODE_ENV !== 'test') {
     process.exit(0);
   }
   (async () => {
-    await checkUpgradeTier();
+    if (!rootArgs.includes('--headless')) await checkUpgradeTier();
     program.parse(process.argv);
   })();
 }
