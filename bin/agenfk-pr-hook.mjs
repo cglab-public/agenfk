@@ -259,10 +259,23 @@ async function readStdinJson() {
   });
 }
 
+/** agy JSON-quotes some string args a second time (`"\\"git push\\""`); unwrap that layer. */
+function unquoteAgyArg(value) {
+  if (typeof value !== 'string') return undefined;
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(value);
+      if (typeof parsed === 'string') return parsed;
+    } catch { /* not JSON: keep it as it is */ }
+  }
+  return value;
+}
+
 function extractCommand(input) {
   // Handle several shapes: Claude Code PostToolUse, Codex hooks, Gemini, OpenCode tool.execute.after, Cursor afterShellExecution
   if (!input || typeof input !== 'object') return '';
   return (
+    unquoteAgyArg(input?.toolCall?.args?.CommandLine) ||
     input?.tool_input?.command ||
     input?.tool_input?.cmd ||
     input?.toolInput?.command ||
@@ -320,24 +333,16 @@ function emit(directive) {
   process.exit(0);
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  const clientIdx = args.indexOf('--client');
-  const client = clientIdx >= 0 ? args[clientIdx + 1] : 'claude-code';
-
-  const input = await readStdinJson();
-  const command = extractCommand(input);
-  if (!command) process.exit(0);
-
+/** The reminder a shell command calls for, or null. */
+function reminderFor(command, client) {
   const trigger = classifyTrigger(command);
-  if (!trigger) process.exit(0);
+  if (!trigger) return null;
 
   if (trigger.kind === 'open') {
-    emit(buildDirective(client,
-      'You just opened a PR. Reply by calling `register_pr(itemId, prNumber, repo, sizing, model, harness)` ' +
+    return 'You just opened a PR. Reply by calling `register_pr(itemId, prNumber, repo, sizing, model, harness)` ' +
       'with sizing = { epic, story, task, bug } counted across all items included in this PR. ' +
       `Use the active item id as itemId, model = the model id you are running, and harness = "${client}". ` +
-      `(CLI: \`agenfk pr-register … --model <id> --harness ${client}\`.)`));
+      `(CLI: \`agenfk pr-register … --model <id> --harness ${client}\`.)`;
   }
 
   // push trigger: only nudge if the branch already has a registered PR.
@@ -353,17 +358,80 @@ async function main() {
   // branch is therefore unknowable, and reaching for the hook's own cwd would
   // report the session repo's branch - the exact bug this fixes. Stay silent
   // instead of guessing (review finding).
-  if (needsResolve && trigger.cwd && !targetDir) process.exit(0);
+  if (needsResolve && trigger.cwd && !targetDir) return null;
   const branch = needsResolve ? getCurrentBranch(targetDir) : trigger.branch;
-  if (!branch) process.exit(0);
+  if (!branch) return null;
   // We don't currently index PRs by branch, but the agent can still answer the
   // "did I add items to this PR?" question itself. Emit the directive
   // unconditionally and let the agent decide; the server-side dedup window
   // (last_sizing_check_at within 5 min) prevents wasted turns.
-  emit(buildDirective(client,
-    `You just pushed to '${branch}'. If this branch has an open PR registered with AgEnFK and ` +
+  return `You just pushed to '${branch}'. If this branch has an open PR registered with AgEnFK and ` +
     'more items were added since the last sizing, call `update_pr_sizing(prNumber, repo, sizing, model, harness)` ' +
-    `with the new counts (model = the model id you are running, harness = "${client}"). If unchanged, take no action.`));
+    `with the new counts (model = the model id you are running, harness = "${client}"). If unchanged, take no action.`;
+}
+
+/**
+ * Antigravity CLI (agy, GH-451). Its PostToolUse output can only replace the tool's result, which
+ * would hide `gh pr create`'s PR URL, so the reminder cannot go back the way it does for the other
+ * clients. The PostToolUse run saves it, per conversation, and the PreInvocation run before the
+ * next model call injects it as a system message, once. agy reads `{}` as "nothing to add".
+ */
+function agyReminderFile(input) {
+  const conversation = String(input?.conversationId ?? '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!conversation) return null;
+  const base = typeof input?.artifactDirectoryPath === 'string' && input.artifactDirectoryPath
+    ? path.join(input.artifactDirectoryPath, 'scratch')
+    : path.join(os.homedir(), '.agenfk', 'agy-reminders');
+  return path.join(base, `agenfk-pr-reminder-${conversation}.jsonl`);
+}
+
+function runAgy(input) {
+  const file = agyReminderFile(input);
+  if (input?.hookEventName === 'PreInvocation') {
+    // One line per reminder: a single model response can run several commands (a PR opened in
+    // one repo, a push in another) before the next model call, and each keeps its reminder.
+    let messages = [];
+    try {
+      const raw = fs.readFileSync(file, 'utf8');
+      fs.rmSync(file, { force: true });
+      for (const line of raw.split('\n')) {
+        try { const m = JSON.parse(line).message; if (m && !messages.includes(m)) messages.push(m); } catch { /* torn line */ }
+      }
+    } catch { /* nothing saved for this conversation */ }
+    emit(messages.length ? { injectSteps: messages.map((m) => ({ systemMessage: { systemMessage: m } })) } : {});
+  }
+  // The directory the command ran in, not the hook's (the one holding hooks.json): run_command's
+  // own `Cwd` when it names one, else the session's. A relative `cd`/`-C` and the branch read
+  // are resolved against it.
+  const session = typeof input?.cwd === 'string' && input.cwd ? input.cwd : null;
+  const own = unquoteAgyArg(input?.toolCall?.args?.Cwd);
+  const ranIn = own ? path.resolve(session ?? process.cwd(), own) : session;
+  if (ranIn) {
+    try { process.chdir(ranIn); } catch { /* gone: keep the hook's own */ }
+  }
+  const message = file ? reminderFor(extractCommand(input), 'agy') : null;
+  if (message) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, JSON.stringify({ message }) + '\n');
+    } catch { /* best effort: the reminder is a nudge, never a gate */ }
+  }
+  emit({});
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const clientIdx = args.indexOf('--client');
+  const client = clientIdx >= 0 ? args[clientIdx + 1] : 'claude-code';
+
+  const input = await readStdinJson();
+  if (client === 'agy') runAgy(input);
+
+  const command = extractCommand(input);
+  if (!command) process.exit(0);
+  const message = reminderFor(command, client);
+  if (!message) process.exit(0);
+  emit(buildDirective(client, message));
 }
 
 // ESM script entry detection: only run main() when executed directly, not when imported.

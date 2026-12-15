@@ -183,6 +183,7 @@ async function run() {
         console.log("  - Cursor workflow rules (agenfk.mdc) + afterShellExecution hook");
         console.log("  - Codex workflow rules (~/.codex/AGENTS.md) + PostToolUse hook");
         console.log("  - Gemini CLI workflow rules (~/.gemini/GEMINI.md) + AfterTool hook");
+        console.log("  - Antigravity CLI plugin (rules, skills, hooks), Airlock hook and MCP entry (~/.gemini/config)");
         console.log("  - AgenFK workflow rules from ~/.claude/CLAUDE.md");
         console.log("  - AgenFK Pre/PostToolUse hooks from ~/.claude/settings.json");
         console.log("  - Hook scripts (gatekeeper, mcp-enforcer, pr-hook) from ~/.local/bin");
@@ -626,6 +627,29 @@ async function run() {
         const cursorHooksPath = path.join(os.homedir(), '.cursor', 'hooks.json');
         const changed = await stripHooksFromJsonFile(cursorHooksPath, ['afterShellExecution']);
         if (changed) console.log(`  Removed AgenFK hook from ${cursorHooksPath}`);
+        return changed;
+    });
+
+    // 10e. Antigravity CLI (agy, GH-430/GH-451): the agenfk plugin (rules, skills, hooks), the
+    // Airlock hook group in ~/.gemini/config/hooks.json, and the agenfk MCP server entry.
+    await step('Antigravity CLI plugin, hooks and MCP', shouldRun('agy'), async () => {
+        console.log(`${GREEN}[10e] Removing the Antigravity plugin, Airlock hook and MCP entry...${NC}`);
+        const configDir = path.join(os.homedir(), '.gemini', 'config');
+        let changed = await rmIfExists(path.join(configDir, 'plugins', 'agenfk-plugin'));
+        for (const [file, drop] of [
+            ['hooks.json', (cfg) => { if (!('agenfk-airlock' in cfg)) return false; delete cfg['agenfk-airlock']; return true; }],
+            ['mcp_config.json', (cfg) => { if (!cfg.mcpServers?.agenfk) return false; delete cfg.mcpServers.agenfk; return true; }],
+        ]) {
+            const filePath = path.join(configDir, file);
+            if (!existsSync(filePath)) continue;
+            let cfg;
+            try { cfg = JSON.parse(await fs.readFile(filePath, 'utf8')); } catch { continue; } // not ours to rewrite
+            if (cfg && typeof cfg === 'object' && drop(cfg)) {
+                await fs.writeFile(filePath, JSON.stringify(cfg, null, 2), 'utf8');
+                console.log(`  Removed AgenFK entry from ${filePath}`);
+                changed = true;
+            }
+        }
         return changed;
     });
 

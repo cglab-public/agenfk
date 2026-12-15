@@ -55,21 +55,69 @@ const INSTEAD =
     '  agenfk list --project <id> --json  •  agenfk get <id> --json  •  agenfk create ...  •  agenfk update <id> ...  •  agenfk verify <id> ...\n' +
     '(or the equivalent mcp__agenfk__* tools, when installed with --with-mcp).';
 
+/** agy JSON-quotes some string args a second time (`"\"/a/b\""`); unwrap that layer. */
+function unquoteAgyArg(value) {
+    if (typeof value !== 'string') return undefined;
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+        try {
+            const parsed = JSON.parse(value);
+            if (typeof parsed === 'string') return parsed;
+        } catch { /* not JSON: keep it as it is */ }
+    }
+    return value;
+}
+
+/**
+ * Antigravity CLI (agy, GH-451): `{ toolCall: { name, args } }` with PascalCase args, mapped here
+ * onto the Bash and Read rules below. agy blocks only on `{"decision":"deny"}` (`block` fails open
+ * there) and reads `{}` as no objection. The hook runs from the directory holding its hooks.json,
+ * so the agent's directory is the payload's `cwd`.
+ */
+function fromAgy(intent) {
+    const name = intent.toolCall?.name ?? '';
+    const args = intent.toolCall?.args ?? {};
+    if (name === 'run_command') return { tool: 'Bash', input: { command: unquoteAgyArg(args.CommandLine) ?? '' } };
+    if (name === 'read_file' || name === 'view_file') {
+        return { tool: 'Read', input: { file_path: unquoteAgyArg(args.Path) ?? unquoteAgyArg(args.AbsolutePath) ?? '' } };
+    }
+    return { tool: name, input: {} };
+}
+
+/**
+ * Where an agy command runs: run_command's own `Cwd` when it names one (relative to the session's),
+ * else the session's `cwd`.
+ */
+function agyCommandDir(intent) {
+    const session = typeof intent.cwd === 'string' && intent.cwd ? intent.cwd : null;
+    const own = unquoteAgyArg(intent.toolCall?.args?.Cwd);
+    if (!own) return session;
+    return path.isAbsolute(own) ? own : path.resolve(session ?? process.cwd(), own);
+}
+
+const clientIdx = process.argv.indexOf('--client');
+const toolIntent = await getToolIntent();
+const agy = (clientIdx >= 0 && process.argv[clientIdx + 1] === 'agy') ||
+    !!(toolIntent && typeof toolIntent.toolCall === 'object' && toolIntent.toolCall);
+
 function block(reason) {
-    process.stdout.write(JSON.stringify({ decision: 'block', reason: reason + INSTEAD }));
+    process.stdout.write(JSON.stringify({ decision: agy ? 'deny' : 'block', reason: reason + INSTEAD }));
     process.exit(0);
 }
 
-// `--client <name>` is still passed by the installers; nothing depends on it now.
+/** No objection: silence for Claude Code, `{}` for agy. */
+function pass() {
+    if (agy) process.stdout.write('{}');
+    process.exit(0);
+}
 
-const toolIntent = await getToolIntent();
-if (!toolIntent) process.exit(0);
+if (!toolIntent) pass();
 
 // Claude Code (and Codex) send the tool as `tool_name`; `tool` is kept for
 // clients/tests that use the older shape. Reading only `tool` meant no rule
 // ever fired under Claude Code.
-const tool = toolIntent.tool_name || toolIntent.tool || '';
-const input = toolIntent.tool_input || {};
+const { tool, input } = agy
+    ? fromAgy(toolIntent)
+    : { tool: toolIntent.tool_name || toolIntent.tool || '', input: toolIntent.tool_input || {} };
 
 // ── Bash tool checks ──────────────────────────────────────────────────────────
 if (tool === 'Bash') {
@@ -85,7 +133,7 @@ if (tool === 'Bash') {
 
     // 2. Block direct REST API calls to the AgenFK server
     if (/\b(curl|wget)\b[\s\S]*\b(localhost:3000|127\.0\.0\.1:3000)\b/.test(command)) {
-        const cwd = process.env.PWD || process.cwd();
+        const cwd = (agy && agyCommandDir(toolIntent)) || process.env.PWD || process.cwd();
         if (isInsideAgenFKProjectDir(cwd)) {
             block(
                 'AgenFK MCP ENFORCER: Direct REST API calls to the AgenFK server are forbidden.\n\n' +
@@ -107,4 +155,4 @@ if (tool === 'Read') {
     }
 }
 
-process.exit(0);
+pass();
