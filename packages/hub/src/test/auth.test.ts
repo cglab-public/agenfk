@@ -54,7 +54,7 @@ describe('hub auth + setup', () => {
   it('GET /auth/providers reflects requiresSetup when no users exist', async () => {
     const r = await supertest(__server).get('/auth/providers');
     expect(r.status).toBe(200);
-    expect(r.body).toEqual({ password: true, google: false, entra: false, requiresSetup: true });
+    expect(r.body).toEqual({ password: true, google: false, entra: false, requiresSetup: true, loopbackEnroll: true });
   });
 
   it('POST /setup/initial-admin creates the first admin', async () => {
