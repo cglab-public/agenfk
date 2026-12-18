@@ -9,7 +9,7 @@ import readline from 'readline';
 import { writePrivateFileSync } from './private-file.mjs';
 import { forceLocalFlag, tarPath } from '../bin/tar-flags.mjs';
 import { runTool } from './client-cli.mjs';
-import { resolveRulesScope, shellSourceHint, buildCodexHooksConfig, buildAgyHooksConfig, shouldRegisterCodexMcp, isInstallableMarkdown, withSkillName, isRepoPrivateCommand, isMacMetadata, isAgenfkOwnedEntry, buildPosixWrapper, applyClaudeHooks, isDevCheckout, claudeMcpServerCommand, serverProcessAlive, probeServerPort, installAirlockRuntime, offerHubSignIn } from './install-helpers.mjs';
+import { resolveRulesScope, shellSourceHint, buildCodexHooksConfig, buildAgyHooksConfig, buildAgyPluginHooks, buildAgyRules, AGY_PLUGIN_NAME, AGY_RULES_MAX_BYTES, shouldRegisterCodexMcp, isInstallableMarkdown, withSkillName, isRepoPrivateCommand, isMacMetadata, isAgenfkOwnedEntry, buildPosixWrapper, applyClaudeHooks, isDevCheckout, claudeMcpServerCommand, serverProcessAlive, probeServerPort, installAirlockRuntime, offerHubSignIn } from './install-helpers.mjs';
 
 const GREEN = '\x1b[32m';
 const BLUE = '\x1b[34m';
@@ -1696,7 +1696,8 @@ async function run() {
         }
     }
 
-    // 14e. Configure Airlock PreToolUse hook for Antigravity CLI (agy) (~/.gemini/config/hooks.json).
+    // 14e. Antigravity CLI (agy): the Airlock PreToolUse hook (~/.gemini/config/hooks.json), and
+    // (GH-451) the workflow plugin and opt-in MCP registration.
     // GH-430: agy reads named hook groups from ~/.gemini/config/hooks.json; register under
     // "agenfk-airlock" without clobbering existing keys/hooks.
     if (shouldRun('agy')) {
@@ -1715,6 +1716,63 @@ async function run() {
             config = buildAgyHooksConfig(config, airlockHook);
             await fs.writeFile(agyHooksPath, JSON.stringify(config, null, 2), 'utf8');
             detail(`  Registered Airlock PreToolUse hook in ${agyHooksPath}`);
+
+            // GH-451: the workflow itself, as a plugin agy loads from ~/.gemini/config/plugins:
+            // CLI-first rules and the gatekeeper / mcp-enforcer / pr-hook. No skills: agy already
+            // reads the ones step 8e writes to ~/.agents/skills, and a second copy lists each twice.
+            // Rewritten whole on every install, which also replaces the MCP-first plugin (with its
+            // stale skills) the pre-1.0.3 Antigravity integration left at this same path.
+            const pluginDir = path.join(path.dirname(agyHooksPath), 'plugins', AGY_PLUGIN_NAME);
+            try {
+                await fs.rm(pluginDir, { recursive: true, force: true });
+                await fs.mkdir(path.join(pluginDir, 'rules'), { recursive: true });
+                await fs.writeFile(path.join(pluginDir, 'plugin.json'), JSON.stringify({
+                    name: AGY_PLUGIN_NAME,
+                    description: 'AgEnFK workflow: CLI-first rules, skills and enforcement hooks',
+                }, null, 2), 'utf8');
+
+                const referencePath = path.join(pluginDir, 'reference.md');
+                const { rules, reference } = buildAgyRules(readFileSync(path.join(rootDir, 'geminirules', 'GEMINI.md'), 'utf8'), referencePath);
+                if (Buffer.byteLength(rules, 'utf8') > AGY_RULES_MAX_BYTES) {
+                    warn(`Antigravity rules are over ${AGY_RULES_MAX_BYTES} bytes; agy will truncate them.`);
+                }
+                await fs.writeFile(path.join(pluginDir, 'rules', 'AGENTS.md'), rules, 'utf8');
+                await fs.writeFile(referencePath, reference, 'utf8');
+
+                await fs.writeFile(path.join(pluginDir, 'hooks.json'),
+                    JSON.stringify(buildAgyPluginHooks(path.join(agenfkHome, 'bin')), null, 2), 'utf8');
+                detail(`  Installed Antigravity plugin (rules, hooks): ${pluginDir}`);
+            } catch (e) {
+                warn(`Could not install the Antigravity plugin: ${e.message}`);
+            }
+
+            // MCP is opt-in, as for every other client: register it with --with-mcp, otherwise
+            // drop an entry (the pre-1.0.3 integration registered one unconditionally).
+            const agyMcpPath = path.join(path.dirname(agyHooksPath), 'mcp_config.json');
+            try {
+                let mcp = {};
+                if (existsSync(agyMcpPath)) mcp = JSON.parse((await fs.readFile(agyMcpPath, 'utf8')).trim() || '{}');
+                if (!mcp.mcpServers || typeof mcp.mcpServers !== 'object') mcp.mcpServers = {};
+                let changed = false;
+                const agyServerPath = path.join(rootDir, 'packages', 'server', 'dist', 'index.js');
+                if (withMcp) {
+                    mcp.mcpServers.agenfk = {
+                        command: 'node',
+                        args: [isMinGW ? toWindowsPath(agyServerPath) : agyServerPath],
+                        env: { NODE_ENV: 'production', AGENFK_DB_PATH: isMinGW ? toWindowsPath(dbPath) : dbPath },
+                    };
+                    changed = true;
+                } else if (mcp.mcpServers.agenfk) {
+                    delete mcp.mcpServers.agenfk;
+                    changed = true;
+                }
+                if (changed) {
+                    await fs.writeFile(agyMcpPath, JSON.stringify(mcp, null, 2), 'utf8');
+                    detail(`  ${withMcp ? 'Registered' : 'Removed'} agenfk MCP in ${agyMcpPath}`);
+                }
+            } catch (e) {
+                warn(`Could not update ${agyMcpPath}: ${e.message}`);
+            }
         }
     }
 

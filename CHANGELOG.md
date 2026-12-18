@@ -2,6 +2,22 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.6] — 2026-12-15
+
+Beta, cumulative over 2.2.0-beta.5: everything in 2.2.0-beta.1 to 2.2.0-beta.5, plus the changes below.
+
+**Board**
+
+- **The board and the hub UI render again (#453, #454).** Since 2.2.0-beta.4 both showed a blank page (`Cannot read properties of undefined (reading 'from')`). The shared flow editor imported one helper from the `@agenfk/core` barrel, which put Node-only code into the browser bundle. It now imports that helper from its own file, and a new test fails when a browser bundle of the flow editor, the board or the hub UI reaches a Node builtin.
+
+## [2.2.0-beta.5] — 2026-12-15
+
+Beta, cumulative over 2.2.0-beta.4: everything in 2.2.0-beta.1 to 2.2.0-beta.4, plus the changes below.
+
+**Antigravity CLI (agy)**
+
+- **CLI-first workflow and mechanical enforcement for Antigravity CLI (#451, #452).** The installer adds an `agenfk-plugin` to `~/.gemini/config/plugins` with CLI-first rules (the command reference beside them, to fit agy's 24,000-byte rule cap) and hooks: the gatekeeper denies edits with no active card, the enforcer denies direct database reads and `curl` to the local server, and the PR-sizing reminder reaches the agent as a system message before its next model call. The hook scripts now answer in agy's protocol (`deny` / `{}`; agy ignored the old `block`), and honour the payload's `cwd` and `run_command`'s own `Cwd`. The `agenfk` MCP server is registered for agy only with `--with-mcp`; a reinstall removes the entry the pre-1.0.3 integration left, and the uninstaller removes the plugin, the Airlock hook and the MCP entry.
+
 ## [2.2.0-beta.4] — 2026-12-11
 
 Beta, cumulative over 2.2.0-beta.3: everything in 2.2.0-beta.1 to 2.2.0-beta.3, plus the changes below.
