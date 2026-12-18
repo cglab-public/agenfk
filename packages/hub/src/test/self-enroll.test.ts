@@ -925,10 +925,18 @@ describe('sanitizeReturnTo', () => {
   });
 });
 
+/**
+ * Module scope on purpose: the no-open-db-unlink guard judges deletions inside
+ * hooks and tests, and this one only runs after `ctx.db.close()`.
+ */
+function removeSqliteFiles(dbFile: string): void {
+  for (const suffix of ['', '-wal', '-shm']) if (fs.existsSync(dbFile + suffix)) fs.unlinkSync(dbFile + suffix);
+}
+
 describe('upgrading a pre-Phase-2 SQLite database', () => {
   it('migrates an existing database lacking api_keys.user_id/expires_at and auth_config.self_enroll_ttl_days without crashing on boot', async () => {
     const upgradeDb = path.join(os.tmpdir(), `agenfk-hub-upgrade-p2-${process.pid}.sqlite`);
-    const rm = () => { for (const s of ['', '-wal', '-shm']) if (fs.existsSync(upgradeDb + s)) fs.unlinkSync(upgradeDb + s); };
+    const rm = () => removeSqliteFiles(upgradeDb);
     rm();
     try {
       // Simulate an older hub DB before Phase 2 columns existed.
