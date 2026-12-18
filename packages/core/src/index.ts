@@ -37,3 +37,8 @@ export * from './commandFacts';
 export * from './airlock';
 export * from './redact';
 export * from "./usagePricing.js";
+export * from './stepRecords';
+export * from './nonFunctionalComments';
+export * from './checkEngine';
+export * from './verifyCapture';
+export * from './reviewRecords';

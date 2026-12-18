@@ -2,7 +2,7 @@
  * Airlock layer 2 (GH-294, L2-1): the runtime that puts a process inside the
  * sandbox. AgEnFK talks to it only through AirlockRuntime; since CGLAB-696 the
  * only one is SmolvmRuntime (smolvm.ts), and the conformance suite
- * (airlock-sandbox-conformance.test.ts) pins what it must hold.
+ * (airlock-sandbox-conformance.test.ts) pins what it must be told.
  */
 import type { SandboxSpec } from './spec';
 import type { CachedToken, TokenProvider } from './tokenSource';

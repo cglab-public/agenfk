@@ -52,7 +52,7 @@ This automation ensures consistent engineering rigor while minimizing human micr
 
 ## Supported AI Clients
 
-AgenFK supports six AI coding assistants. Each integrates with the same MCP server but uses a different hook mechanism for workflow enforcement. **All six clients now have hooks** — the prior "instructional-only" gap for Codex / Cursor / Gemini has closed, and pi gets mechanical pre-edit blocking via its native extension event API.
+AgenFK supports seven AI coding assistants. Each integrates with the same MCP server but uses a different hook mechanism for workflow enforcement. **All seven clients now have hooks** — the prior "instructional-only" gap for Codex / Cursor / Gemini has closed, and pi gets mechanical pre-edit blocking via its native extension event API.
 
 | Client | MCP Registration | Workflow Rules | Pre-edit hook | Post-tool hook (PR sizing) |
 |--------|-----------------|----------------|---------------|----------------------------|
@@ -61,6 +61,7 @@ AgenFK supports six AI coding assistants. Each integrates with the same MCP serv
 | **pi** (0.79+) | opt-in (pi MCP config; not auto-registered) | (not yet bundled — extension provides enforcement) | native extension `~/.pi/agent/extensions/agenfk.ts` — `tool_call(edit\|write)` → gatekeeper, `tool_call(bash)` → mcp-enforcer (delegates to `~/.agenfk/bin/*.mjs`) | same extension — `tool_result(bash)` → `agenfk-pr-hook --client pi`, with the live model from `ctx.getModel()` injected into the reminder |
 | **Codex CLI** | `codex mcp add` | `~/.codex/AGENTS.md` | (no equivalent — CLAUDE.md-style instructional) | `hooks.PostToolUse` matcher `Bash` (Codex matches the shell tool as `Bash`) — `agenfk-pr-hook --client codex` |
 | **Gemini CLI** (v0.26+) | `gemini mcp add` | `~/.gemini/GEMINI.md` | (no equivalent — instructional) | `AfterTool` matcher `run_shell_command` — `agenfk-pr-hook --client gemini` |
+| **Antigravity CLI** (`agy`) | opt-in: `~/.gemini/config/mcp_config.json` (`--with-mcp`) | plugin `~/.gemini/config/plugins/agenfk-plugin/rules/AGENTS.md` (+ `reference.md`; skills from `~/.agents/skills`) | plugin `hooks.json` `PreToolUse` — `agenfk-gatekeeper --client agy` on the edit tools, `agenfk-mcp-enforcer --client agy` on `run_command\|read_file\|view_file` (answers `deny` / `{}`) | `PostToolUse` `run_command` saves the reminder, `PreInvocation` injects it — `agenfk-pr-hook --client agy` |
 | **Cursor** (1.7+) | `~/.cursor/mcp.json` | `~/.cursor/rules/agenfk.mdc` | (no equivalent — instructional + `alwaysApply: true` rule) | `afterShellExecution` — `agenfk-pr-hook --client cursor` |
 
 ### Enforcement model
@@ -273,7 +274,7 @@ Airlock (GH-294) sandboxes pi, OpenCode, Claude Code and Codex sessions (GH-356 
 - **Claude Code and Codex (GH-356).** Their per-call hook is `bin/agenfk-airlock-hook.mjs`, which judges only when `AGENFK_AIRLOCK_SANDBOX` says it runs in the machine. A host-held login (the default) puts a stand-in in the guest; the injector asks a `TokenSource` (`tokenSource.ts`) for the real token per request, caches it until 60 s before it expires, and on a 401 invalidates it and tries once more. The login file is the machine's own in either mode (`machineOwn`, bound from `/var/lib/agenfk/own`), seeded from the host's only with `--login mount`. The hooks the host's settings name at `~/.local/bin` are given to the session as wrappers over its `~/.agenfk/bin`.
 - **Files.** Only the spec's write roots are mounted; a root script applies read-only binds and hides (`guestSetupScript`) before the session, which runs as the host user's uid.
 - **Install.** `smolvmInstall.ts` pins the release tarball per platform by sha256 into `~/.agenfk/smolvm/<version>`; the desktop app bundles the same release (`packages/desktop/scripts/bundle-airlock.mjs`).
-- **Conformance.** `airlock-sandbox-conformance.test.ts` runs the guarantees against the pinned smolvm, the base image and the real decider; CI runs it on a KVM Linux runner (`ci.yml`, `airlock-conformance`).
+- **Conformance.** `airlock-sandbox-conformance.test.ts` pins the guarantees where they are decided: the spec built from a policy, the egress decider's verdict on each flow, smolvm's allow list, the guest resolver's names and the guest's mount plan. It is a plain unit test in the normal suite: no VM and no network. CI never boots a smolvm machine or probes public hosts. The real-machine blocks in the other Airlock tests stay behind `AGENFK_SMOLVM_TESTS=1`, for local runs only.
 
 ## Tech Stack
 - **Language**: TypeScript (Strong typing across the stack)

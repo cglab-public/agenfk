@@ -223,6 +223,95 @@ export function buildCodexHooksConfig(existingConfig, prHookCommand, airlockHook
   return config;
 }
 
+// GH-430: Build Antigravity CLI (agy) hooks.json config (~/.gemini/config/hooks.json).
+// Registers the Airlock PreToolUse hook under the dedicated named key "agenfk-airlock"
+// without clobbering existing keys or user-defined hooks. Idempotent on re-install.
+export function buildAgyHooksConfig(existingConfig, airlockHookCommand) {
+  const src = (existingConfig && typeof existingConfig === 'object' && !Array.isArray(existingConfig))
+    ? existingConfig
+    : {};
+  const config = { ...src };
+  if (airlockHookCommand) {
+    config['agenfk-airlock'] = {
+      PreToolUse: [
+        {
+          matcher: '*',
+          hooks: [
+            { type: 'command', command: airlockHookCommand },
+          ],
+        },
+      ],
+    };
+  }
+  return config;
+}
+
+// GH-451: Antigravity CLI (agy) gets the workflow as a plugin at
+// ~/.gemini/config/plugins/agenfk-plugin: rules/AGENTS.md and hooks.json, each verified to load
+// against agy 1.5.30 (skills come from ~/.agents/skills, which agy also reads). These hooks run
+// the same scripts as Claude Code's, with `--client agy` so
+// they answer in agy's protocol (`deny` / `{}`; agy ignores Claude's `block`).
+//
+// Matchers are regexes over agy's tool names. agy's edit tools are edit_file and write_file, and
+// older builds' write_to_file / replace_file_content / multi_replace_file_content.
+export const AGY_PLUGIN_NAME = 'agenfk-plugin';
+export const AGY_EDIT_TOOLS = 'edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content';
+export const AGY_READ_TOOLS = 'run_command|read_file|view_file';
+
+export function buildAgyPluginHooks(binDir) {
+  const cmd = (script) => `node "${path.join(binDir, script)}" --client agy`;
+  const handler = (script) => ({ type: 'command', command: cmd(script) });
+  return {
+    'agenfk-gatekeeper': {
+      PreToolUse: [{ matcher: AGY_EDIT_TOOLS, hooks: [handler('agenfk-gatekeeper.mjs')] }],
+    },
+    'agenfk-mcp-enforcer': {
+      PreToolUse: [{ matcher: AGY_READ_TOOLS, hooks: [handler('agenfk-mcp-enforcer.mjs')] }],
+    },
+    // agy's PostToolUse cannot add context, so the PR hook saves its reminder there and injects it
+    // as a system message before the next model call (PreInvocation: a flat list of handlers).
+    'agenfk-pr-hook': {
+      PostToolUse: [{ matcher: 'run_command', hooks: [handler('agenfk-pr-hook.mjs')] }],
+      PreInvocation: [handler('agenfk-pr-hook.mjs')],
+    },
+  };
+}
+
+// agy loads only rules/AGENTS.md from a plugin's rules/, and truncates a rule file past 24,000
+// bytes. The Gemini bundle is the source (same CLI-first text, kept in step by
+// rule-bundle-parity): the workflow sections stay inline and the command reference, from
+// `### Command Reference` on, moves to a file beside it that the rules point to.
+export const AGY_RULES_MAX_BYTES = 24000;
+const AGY_REFERENCE_HEADING = '### Command Reference';
+const AGY_ENFORCEMENT_NOTE =
+  '> **Antigravity enforcement note**: these rules are enforced mechanically. AgEnFK hooks deny a\n' +
+  '> file edit when no card is in an active step, and deny reading `.agenfk/db.sqlite` or calling\n' +
+  '> the local server with `curl` - `agenfk gatekeeper` returning `✅ AUTHORIZED` is your green light to edit.';
+
+export function buildAgyRules(geminiRules, referencePath) {
+  const lines = geminiRules.split('\n');
+  // Swap the Gemini note ("does not support PreToolUse hooks") for agy's: a blockquote paragraph.
+  const noteAt = lines.findIndex((l) => l.startsWith('> **') && l.includes('enforcement note**'));
+  if (noteAt >= 0) {
+    let end = noteAt;
+    while (end + 1 < lines.length && lines[end + 1].startsWith('>')) end++;
+    lines.splice(noteAt, end - noteAt + 1, ...AGY_ENFORCEMENT_NOTE.split('\n'));
+  }
+  // ... and the line under the forbidden-shortcuts table that says the same.
+  const text = lines.join('\n').replace(
+    /^Gemini CLI does not support PreToolUse hooks, so the above is enforced by instruction — you MUST comply\./m,
+    'In Antigravity an AgEnFK hook denies these calls.',
+  );
+  const cut = text.indexOf(`\n${AGY_REFERENCE_HEADING}`);
+  if (cut < 0) throw new Error(`geminirules/GEMINI.md has no "${AGY_REFERENCE_HEADING}" section to split off`);
+  const rules = text.slice(0, cut).trimEnd() + '\n\n' +
+    '### Where the command reference is\n\n' +
+    `The full \`agenfk\` command reference (every command and flag, JIRA linking, \`--json\` output and MCP mode) is in \`${referencePath}\`. ` +
+    'Read it with your file reading tool before using a command you are unsure of, and run `agenfk <command> --help` for the authoritative options.\n';
+  const reference = '# AgEnFK command reference\n\n' + text.slice(cut + 1);
+  return { rules, reference };
+}
+
 // Decide whether to register the agenfk MCP server with Codex (CGLAB-15).
 //
 // Codex runs tools in a sandbox that often blocks outbound localhost, so the

@@ -42,6 +42,11 @@ ARG OPENCODE_VERSION=1.19.1
 ARG CLAUDE_CODE_VERSION=2.1.318
 ARG CODEX_VERSION=0.163.0
 ARG MONGOSH_VERSION=2.5.8
+# Antigravity CLI (GH-428: agenfk airlock agy): Go ELF binary from official GCS tarballs,
+# pinned to a release and per-arch SHA-512 (no install.sh / agy install).
+ARG AGY_RELEASE=1.5.23-4790387785728000
+ARG AGY_SHA512_AMD64=cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397
+ARG AGY_SHA512_ARM64=88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -78,6 +83,20 @@ RUN --mount=type=secret,id=extra-ca \
  && curl -fsSL "https://downloads.mongodb.com/compass/mongosh-${MONGOSH_VERSION}-linux-${a}.tgz" | tar -xz -C /tmp \
  && install -m 755 /tmp/mongosh-${MONGOSH_VERSION}-linux-${a}/bin/mongosh /usr/local/bin/mongosh \
  && rm -rf /tmp/mongosh-* /tmp/build-ca.pem
+
+# Antigravity CLI (agy) from Google's official multi-arch GCS tarballs, verified by SHA-512.
+RUN --mount=type=secret,id=extra-ca \
+    if [ -s /run/secrets/extra-ca ]; then cat /etc/ssl/certs/ca-certificates.crt /run/secrets/extra-ca > /tmp/build-ca.pem; export CURL_CA_BUNDLE=/tmp/build-ca.pem NODE_EXTRA_CA_CERTS=/run/secrets/extra-ca; fi \
+ && case "$TARGETARCH" in \
+      amd64) dir=linux-x64; file=cli_linux_x64.tar.gz; sha="$AGY_SHA512_AMD64" ;; \
+      arm64) dir=linux-arm; file=cli_linux_arm64.tar.gz; sha="$AGY_SHA512_ARM64" ;; \
+      *) echo "no agy for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_RELEASE}/${dir}/${file}" -o /tmp/agy.tar.gz \
+ && printf '%s  /tmp/agy.tar.gz\n' "$sha" | sha512sum -c - \
+ && mkdir -p /tmp/agy && tar -xzf /tmp/agy.tar.gz -C /tmp/agy antigravity \
+ && install -m 755 /tmp/agy/antigravity /usr/local/bin/agy \
+ && rm -rf /tmp/agy* /tmp/build-ca.pem
 
 # The CLI and its workspace siblings, from their packs: @agenfk/* are not on npm.
 COPY --from=cli /packs /tmp/packs

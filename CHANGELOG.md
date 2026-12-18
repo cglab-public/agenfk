@@ -2,6 +2,57 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.6] — 2026-12-15
+
+Beta, cumulative over 2.2.0-beta.5: everything in 2.2.0-beta.1 to 2.2.0-beta.5, plus the changes below.
+
+**Board**
+
+- **The board and the hub UI render again (#453, #454).** Since 2.2.0-beta.4 both showed a blank page (`Cannot read properties of undefined (reading 'from')`). The shared flow editor imported one helper from the `@agenfk/core` barrel, which put Node-only code into the browser bundle. It now imports that helper from its own file, and a new test fails when a browser bundle of the flow editor, the board or the hub UI reaches a Node builtin.
+
+## [2.2.0-beta.5] — 2026-12-15
+
+Beta, cumulative over 2.2.0-beta.4: everything in 2.2.0-beta.1 to 2.2.0-beta.4, plus the changes below.
+
+**Antigravity CLI (agy)**
+
+- **CLI-first workflow and mechanical enforcement for Antigravity CLI (#451, #452).** The installer adds an `agenfk-plugin` to `~/.gemini/config/plugins` with CLI-first rules (the command reference beside them, to fit agy's 24,000-byte rule cap) and hooks: the gatekeeper denies edits with no active card, the enforcer denies direct database reads and `curl` to the local server, and the PR-sizing reminder reaches the agent as a system message before its next model call. The hook scripts now answer in agy's protocol (`deny` / `{}`; agy ignored the old `block`), and honour the payload's `cwd` and `run_command`'s own `Cwd`. The `agenfk` MCP server is registered for agy only with `--with-mcp`; a reinstall removes the entry the pre-1.0.3 integration left, and the uninstaller removes the plugin, the Airlock hook and the MCP entry.
+
+## [2.2.0-beta.4] — 2026-12-11
+
+Beta, cumulative over 2.2.0-beta.3: everything in 2.2.0-beta.1 to 2.2.0-beta.3, plus the changes below.
+
+**Hub Flows**
+
+- **Export and import hub flows to/from files (#447).** Hub-sourced flows can be exported to a JSON file and imported through a file-backed "Clone to Edit" in the shared Flow editor, wired into both hub-ui clients. Invalid files fail cleanly with a user-facing error.
+
+**CI**
+
+- **Airlock conformance checks run as network-free unit tests (#444).** The live smolvm + external HTTP probe job is replaced by unit tests, removing the network dependency from CI.
+
+## [2.2.0-beta.3] — 2026-12-05
+
+Beta, cumulative over 2.2.0-beta.2: everything in 2.2.0-beta.1 and 2.2.0-beta.2, plus the changes below.
+
+**Project Configuration & Verify**
+
+- **Shared `testReport` in `.agenfk/project.json`.** Repositories can now declare `testReport` (`format`, `command`, `reportPath` as `string | string[]`, `relatedCommand` with `{files}`, `relatedExtensions`, `reuseIgnore`, `surface`, and `sandbox`) directly in `.agenfk/project.json`. Values are validated with the same `HOME_PATH` and hidden-character safety rules and applied automatically at runtime (`agenfk verify`, `agenfk verify --plan`, `agenfk list-projects`) without requiring per-machine `agenfk update-project`, while preserving `hubRepoSettings.verifyCommand` precedence.
+
+## [2.2.0-beta.2] — 2026-12-04
+
+Beta, cumulative over 2.2.0-beta.1.
+
+- **Antigravity CLI transcripts in review records.** `agenfk review record` recognizes Antigravity CLI transcripts.
+
+## [2.2.0-beta.1] — 2026-12-04
+
+Beta over 2.1.0.
+
+- **Headless command-check execution (#437).** `agenfk verify --headless` executes `command-check:*` step checks.
+- **Airlock sandboxing around narrowed test commands (#438).** `testReport.sandbox: true` wraps narrowed test commands in `agenfk airlock exec` at execution time.
+- **Python and configurable graph extensions in `relatedPlan` (#439).** Supports `.py` and `testReport.relatedExtensions` for affected-tests narrowing.
+- **Lightweight entry baseline on `planning -> test-authoring` (#440).** Skips full-suite entry capture when `existing-tests-still-green` is disabled.
+
 ## [2.1.0] — 2026-11-23
 
 Stable. Everything in 2.1.0-beta.1 to 2.1.0-beta.24, plus the fixes below. The sections under each beta describe the

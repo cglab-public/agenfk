@@ -225,6 +225,115 @@ describe('PUT /projects/:id/test-report with relatedCommand', () => {
     expect((await put(t.pid, { ...base, relatedCommand: 'npx vitest related --run' })).status).toBe(400);
     expect((await put(t.pid, { ...base, relatedCommand: 42 })).status).toBe(400);
   });
+
+  it('stores normalized relatedExtensions and refuses invalid values', async () => {
+    const t = await setup({ related: false });
+    const r = await put(t.pid, { ...base, relatedCommand: 'pytest --testmon {files}', relatedExtensions: ['py', '.GO', '.py'] });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(((await storage.getProject(t.pid)) as any).testReport.relatedExtensions).toEqual(['.py', '.go']);
+    for (const bad of [[], '.py', [''], ['../foo'], [42]]) {
+      expect((await put(t.pid, { ...base, relatedExtensions: bad })).status, JSON.stringify(bad)).toBe(400);
+    }
+  });
+});
+
+describe('GH-439: Python related-tests capture and whole-suite fallbacks', () => {
+  async function setupPy(extraReport: Record<string, unknown> = {}) {
+    const f = await agent().post('/flows').send({ name: `py-af-${++seq}`, steps: [
+      s('START', 0, { isAnchor: true }), s('PLAN', 1), s('BUILD', 2, { checks: [{ id: 'existing-tests-still-green' }] }), s('END', 3, { isAnchor: true }),
+    ] });
+    expect(f.status, JSON.stringify(f.body)).toBe(201);
+    const repo = echoRepo({
+      'src/service.py': 'def add(a, b): return a + b\n',
+      'src/other.py': 'def mul(a, b): return a * b\n',
+      'tests/test_service.py': 'pass adds\n',
+      'tests/test_other.py': 'pass muls\n',
+      'tests/conftest.py': '# shared fixtures\n',
+      'tests/helpers/factory.py': 'def make(): return 1\n',
+      'pyproject.toml': '[project]\nname = "demo"\n',
+      'uv.lock': 'version = 1\n',
+      'setup.cfg': '[metadata]\nname = demo\n',
+      ...IGNORE_REPORT,
+    }, 'agenfk-py-af-repo-');
+    dirs.push(repo);
+    const tools = tmp('agenfk-py-af-tools-');
+    const log = path.join(tools, 'runs');
+    const deps = path.join(tools, 'deps.json');
+    fs.writeFileSync(deps, JSON.stringify({ 'tests/test_service.py': ['src/service.py'], 'tests/test_other.py': ['src/other.py'] }));
+    const runner = path.join(tools, 'py-runner.js');
+    fs.writeFileSync(runner, `
+      const fs = require('fs'), path = require('path');
+      const argv = process.argv.slice(2);
+      const related = argv[0] === 'related';
+      const args = related ? argv.slice(1) : [];
+      const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.name === '.git' ? [] : e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]);
+      const all = walk('.').map(f => path.relative('.', f).replace(/\\\\/g, '/')).filter(f => /(^|\\/)test_[^/]+\\.py$/.test(f)).sort();
+      const map = JSON.parse(fs.readFileSync(${JSON.stringify(deps)}, 'utf8'));
+      const files = related ? all.filter(t => args.includes(t) || (map[t] || []).some(d => args.includes(d))) : all;
+      fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(related ? { related: args, ran: files } : 'ALL') + '\\n');
+      let failed = 0;
+      const cases = files.flatMap(f => fs.readFileSync(f, 'utf8').split('\\n').filter(Boolean).map(l => {
+        const [st, ...n] = l.split(' ');
+        if (st === 'fail') failed++;
+        return '<testcase classname="t" name="' + n.join(' ') + '" file="' + f + '">' + (st === 'fail' ? '<failure message="failed" type="AssertionError"/>' : '') + '</testcase>';
+      }));
+      fs.writeFileSync('report.xml', '<testsuites><testsuite name="s">' + cases.join('') + '</testsuite></testsuites>');
+      process.exit(failed ? 1 : 0);
+    `);
+    const p = await agent().post('/projects').send({ name: `py-af-${++seq}` });
+    await storage.updateProject(p.body.id, {
+      flowId: f.body.id, projectRoot: repo, verifyCommand: 'exit 0',
+      testReport: {
+        format: 'junit-xml', command: `node ${runner}`, reportPath: 'report.xml',
+        relatedCommand: `node ${runner} related {files}`,
+        ...extraReport,
+      },
+    } as never);
+    const c = await agent().post('/items').send({ type: 'TASK', title: `py-af-${++seq}`, projectId: p.body.id });
+    await storage.updateItem(c.body.id, { status: 'PLAN' } as any);
+    const runs = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []);
+    const edit = (rel: string, text: string) => fs.writeFileSync(path.join(repo, rel), text);
+    const enter = async () => {
+      const res = await validate(c.body.id);
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(runs()).toEqual(['ALL']);
+    };
+    return { id: c.body.id as string, pid: p.body.id as string, repo, runs, edit, enter };
+  }
+
+  it('runs only affected tests when a .py source file changes', async () => {
+    const t = await setupPy();
+    await t.enter();
+    t.edit('src/service.py', 'def add(a, b): return a + b + 0\n');
+    const res = await validate(t.id);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(t.runs().slice(1)).toEqual([{ related: ['src/service.py'], ran: ['tests/test_service.py'] }]);
+    const rec = await captureAt(t.id, 'BUILD');
+    expect(rec).toMatchObject({ available: true, lazy: true, related: true, ranFiles: ['tests/test_service.py'] });
+  });
+
+  it.each(['tests/conftest.py', 'pyproject.toml', 'uv.lock', 'setup.cfg'])('falls back to whole suite when %s changes', async (file) => {
+    const t = await setupPy();
+    await t.enter();
+    t.edit(file, '# changed\n');
+    const res = await validate(t.id);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(t.runs().slice(1)).toEqual(['ALL']);
+  });
+
+  it('falls back to whole suite when a .py file is deleted or a testReport.surface helper changes', async () => {
+    const t1 = await setupPy();
+    await t1.enter();
+    fs.rmSync(path.join(t1.repo, 'src/other.py'));
+    expect((await validate(t1.id)).status).toBe(200);
+    expect(t1.runs().slice(1)).toEqual(['ALL']);
+
+    const t2 = await setupPy({ surface: ['tests/helpers'] });
+    await t2.enter();
+    t2.edit('tests/helpers/factory.py', 'def make(): return 2\n');
+    expect((await validate(t2.id)).status).toBe(200);
+    expect(t2.runs().slice(1)).toEqual(['ALL']);
+  });
 });
 
 /*

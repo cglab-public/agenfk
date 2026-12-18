@@ -27,3 +27,16 @@ export {
 } from './hostContext';
 export type { AirlockHostContext, AirlockHostLabel } from './learnTypes';
 export { AIRLOCK_SESSION_HEADER, mintAirlockSessionMarker, verifyAirlockSessionMarker, airlockLaunchNonce, airlockMarkerProject } from './sessionMarker';
+export {
+  defaultReadonlyCacheDir,
+  readonlySyncCachePath,
+  readonlyFlowsCachePath,
+  readReadonlySyncCache,
+  writeReadonlySyncCache,
+  storedPolicyFromReadonlyCache,
+  readonlyCacheToPolicyView,
+  type ReadonlySyncActiveFlow,
+  type ReadonlySyncFlowsSnapshot,
+  type ReadonlySyncSnapshot,
+  type ReadonlyPolicyView,
+} from './readonlyCache';
