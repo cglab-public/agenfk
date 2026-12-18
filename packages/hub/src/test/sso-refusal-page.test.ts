@@ -181,7 +181,8 @@ describe('Entra callback refusals', () => {
       .get(`/auth/entra/callback?code=ok&state=${state}`)
       .set('Cookie', cookie);
     expect(api.status).toBe(502);
-    expect(api.body.detail).toBeUndefined();
+    // The client-assertion change answers a fixed phrase in detail; the library text stays in the log.
+    expect(api.body.detail).toBe('Entra sign-in failed');
     expect(JSON.stringify(api.body)).not.toContain('kid=12345');
 
     const browser = await supertest(server)

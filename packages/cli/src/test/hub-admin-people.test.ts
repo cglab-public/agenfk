@@ -196,7 +196,8 @@ describe('sign-in', () => {
     ]));
     const cfg = (await board('get', '/v1/admin/auth-config')).body;
     // The CLI sets no app role: a partial save leaves it as it was, unset.
-    expect(cfg.entra).toEqual({ tenantId: tenant, clientId: 'ecid', clientSecretSet: true, requiredRole: null });
+    // The hub also reports assertion mode and the last exchange path here; this test is about the stored client.
+    expect(cfg.entra).toMatchObject({ tenantId: tenant, clientId: 'ecid', clientSecretSet: true, requiredRole: null });
     expect(cfg.joinMode).toBe('off');
   });
 

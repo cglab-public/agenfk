@@ -162,7 +162,7 @@ export type SsoErrorCode =
  * Answer an SSO refusal: browser navigations negotiating HTML over JSON get
  * redirected to /login?sso_error=<code> so the user sees a readable page with
  * a way back; non-browser callers (absent Accept, * / *, or JSON-preferred)
- * keep the JSON status and error body.
+ * keep the JSON status and error body, plus any fixed fields in `extra`.
  */
 export function refuseSso(
   req: Request,
@@ -170,6 +170,7 @@ export function refuseSso(
   status: number,
   code: SsoErrorCode,
   message: string,
+  extra?: Record<string, unknown>,
 ): Response | void {
   res.vary('Accept');
   res.setHeader('Cache-Control', 'no-store');
@@ -177,7 +178,7 @@ export function refuseSso(
     res.redirect(`/login?sso_error=${encodeURIComponent(code)}`);
     return;
   }
-  return res.status(status).json({ error: message });
+  return res.status(status).json({ ...extra, error: message });
 }
 
 /** Classify an OAuth provider error query redirect (e.g. Entra's AADSTS50105). */

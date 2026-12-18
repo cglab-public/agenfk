@@ -52,6 +52,7 @@ import {
 } from '../services/flowRegistry.js';
 import { listRegistryPulls } from '../services/registryPulls.js';
 import { purgeRevokedJiraConnections } from '../services/jira.js';
+import { entraAssertionEnabled, entraExchangeStatus } from '../auth/entraAssertion.js';
 
 /**
  * Hosts a repoint campaign may never target. Every installation in the org
@@ -120,6 +121,9 @@ function publicAuthConfig(row: AuthConfigRow) {
       clientId: row.entra_client_id ?? '',
       clientSecretSet: !!row.entra_client_secret_enc,
       requiredRole: row.entra_required_role ?? null,
+      // Set by the operator (AGENFK_HUB_ENTRA_ASSERTION), not by this form.
+      assertionEnabled: entraAssertionEnabled(),
+      lastExchange: entraExchangeStatus(),
     },
     joinMode: row.join_mode,
     selfEnrollTtlDays: Number(row.self_enroll_ttl_days ?? DEFAULT_SELF_ENROLL_TTL_DAYS),
@@ -153,7 +157,7 @@ export function adminCanStillSignIn(cfg: AuthConfigRow, admins: SignInAdmin[]): 
   if (byPassword) return true;
   const google = !!cfg.google_enabled && !!cfg.google_client_id?.trim() && !!cfg.google_client_secret_enc;
   const entra = !!cfg.entra_enabled && !!cfg.entra_tenant_id?.trim() && !isEntraTenantAlias(cfg.entra_tenant_id ?? '')
-    && !!cfg.entra_client_id?.trim() && !!cfg.entra_client_secret_enc;
+    && !!cfg.entra_client_id?.trim() && (!!cfg.entra_client_secret_enc || entraAssertionEnabled());
   const unbound = (a: SignInAdmin) => a.provider === 'password';
   const allowed = (a: SignInAdmin) => checkEmailAllowlist(a.email, cfg.email_allowlist).allowed;
   const inWorkspace = (a: SignInAdmin) => checkHostedDomain(a.email.split('@').pop(), cfg.google_hosted_domains ?? null).allowed;
