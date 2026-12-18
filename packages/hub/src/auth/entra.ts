@@ -5,7 +5,7 @@ import jwt, { JwtHeader, SigningKeyCallback } from 'jsonwebtoken';
 import jwksClient, { JwksClient } from 'jwks-rsa';
 import { HubServerContext } from '../server.js';
 import { decryptSecret } from '../crypto.js';
-import { checkEmailAllowlist, classifyProviderError, completeSsoLogin, createSsoMember, findInvitedSsoUser, issueOAuthState, refuseSso, ssoRefusal, verifyOAuthState } from './oauth.js';
+import { checkEmailAllowlist, classifyProviderError, completeSsoLogin, consumeOAuthNext, createSsoMember, findInvitedSsoUser, issueOAuthState, refuseSso, setOAuthNext, ssoRefusal, verifyOAuthState } from './oauth.js';
 import { rateLimit } from '../util/rateLimit.js';
 import { asyncRoute } from '../util/asyncRoute.js';
 
@@ -121,6 +121,7 @@ export function entraRouter(ctx: HubServerContext): Router {
     }
 
     const state = issueOAuthState(res);
+    setOAuthNext(res, req.query.next);
     const url = new URL(disc.doc.authorization_endpoint);
     url.searchParams.set('client_id', cfg.entra_client_id);
     url.searchParams.set('redirect_uri', callbackUrl(req));
@@ -222,7 +223,7 @@ export function entraRouter(ctx: HubServerContext): Router {
       return refuseSso(req, res, 403, 'missing_app_role', MISSING_APP_ROLE);
     }
     await completeSsoLogin(ctx.db, res, user, ctx.config.sessionSecret);
-    res.redirect('/');
+    res.redirect(consumeOAuthNext(req, res));
   }));
 
   return router;

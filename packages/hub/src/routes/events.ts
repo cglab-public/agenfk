@@ -266,6 +266,35 @@ export function eventsRouter(ctx: HubServerContext): Router {
     // lands it on the merged identity instead of starting a second one. Loaded
     // once per batch, like the hidden set above.
     const aliasMap = await loadAliasMap(ctx.db, orgId);
+    const keyMemberEmail = req.hubApiKey!.memberEmail ?? null;
+    const keyMemberUserId = req.hubApiKey!.userId ?? null;
+    // Only admin-authored merges (not member:* auto-aliases) may remap a
+    // verified member email, so one member's auto-alias can never capture
+    // another member's identity. Also pre-load org member emails and the
+    // member's current auto-alias count (capped at 5 per member).
+    const MAX_AUTO_ALIASES_PER_MEMBER = 5;
+    let adminAliasMap: Map<string, string> | null = null;
+    let orgMemberEmails: Set<string> | null = null;
+    let memberAutoAliasCount = 0;
+    // Emails already decided this batch (claimed or aliased): one lookup each.
+    const aliasDecided = new Set<string>();
+    if (keyMemberEmail && keyMemberUserId) {
+      const adminAliasRows = await ctx.db.all<{ alias_key: string; canonical_key: string }>(
+        "SELECT alias_key, canonical_key FROM user_key_aliases WHERE org_id = ? AND merge_id NOT LIKE 'member:%'",
+        [orgId],
+      );
+      adminAliasMap = new Map(adminAliasRows.map(r => [r.alias_key, r.canonical_key]));
+      const memberRows = await ctx.db.all<{ email: string }>(
+        'SELECT email FROM users WHERE org_id = ?',
+        [orgId],
+      );
+      orgMemberEmails = new Set(memberRows.map(r => r.email.trim().toLowerCase()));
+      const cnt = await ctx.db.get<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM user_key_aliases WHERE org_id = ? AND merge_id = ?',
+        [orgId, `member:${keyMemberUserId}`],
+      );
+      memberAutoAliasCount = Number(cnt?.n ?? 0);
+    }
 
     // installations.id is a GLOBAL primary key and admin-issued keys are UNBOUND
     // by default, so the per-event binding check below does not fire for them.
@@ -309,7 +338,9 @@ export function eventsRouter(ctx: HubServerContext): Router {
     // org to approve an onboarding. The remaining gap is the unbound case above:
     // a genuinely-moved machine whose org issued only org-wide keys is still
     // refused, now loudly rather than silently.
-    if (keyInstallation && foreignInstalls.has(keyInstallation)) {
+    // Only admin-issued / non-member-bound keys may adopt a foreign org's
+    // installation row (CGLAB-75 / Phase 2 self-enrollment boundary).
+    if (keyInstallation && !keyMemberUserId && foreignInstalls.has(keyInstallation)) {
       const moved = await ctx.db.run(
         'UPDATE installations SET org_id = ? WHERE id = ? AND org_id <> ?',
         [orgId, keyInstallation, orgId],
@@ -352,8 +383,56 @@ export function eventsRouter(ctx: HubServerContext): Router {
         if (e.type === 'tokens.logged') { skipped++; continue; }
         // Resolve BEFORE the hidden check: hiding applies to the person, so a
         // merged-away key must not be a hole in the rule.
-        const userKey = resolveAliasKey(userKeyFor(e.actor, e.installationId), aliasMap);
+        // Phase 2 (INFRA-463): a member-bound key attributes events directly to
+        // its verified member identity (only admin merges can remap it) and
+        // records a different, unclaimed git email as a bounded alias.
+        const userKey = keyMemberEmail
+          ? resolveAliasKey(keyMemberEmail, adminAliasMap ?? new Map())
+          : resolveAliasKey(userKeyFor(e.actor, e.installationId), aliasMap);
         if (hiddenUserKeys.has(userKey)) { hiddenDropped++; rejections.push({ eventId: e.eventId, reason: 'hidden_user' }); continue; }
+        if (keyMemberEmail && keyMemberUserId && memberAutoAliasCount < MAX_AUTO_ALIASES_PER_MEMBER) {
+          const gitEmailLower = e.actor.gitEmail?.trim().toLowerCase() ?? '';
+          if (
+            gitEmailLower
+            && gitEmailLower !== userKey
+            && isEmailShapedKey(gitEmailLower)
+            && !aliasMap.has(gitEmailLower)
+            && !orgMemberEmails?.has(gitEmailLower)
+            && !hiddenUserKeys.has(gitEmailLower)
+            && !aliasDecided.has(gitEmailLower)
+          ) {
+            aliasDecided.add(gitEmailLower);
+            // Never claim an email already used by another installation or
+            // historical events belonging to someone else in this org. The
+            // member's own installations (any key they hold) do not count, so
+            // their own history under their git email still earns the alias.
+            // user_key is stored lowercased (userKeyFor), so it compares with
+            // `=` and can use idx_events_user_time.
+            const ownInstalls = `SELECT installation_id FROM api_keys WHERE org_id = ? AND user_id = ? AND installation_id IS NOT NULL`;
+            const claimedElsewhere = await ctx.db.get<{ x: number }>(
+              `SELECT 1 AS x FROM installations WHERE org_id = ? AND id <> ? AND lower(git_email) = ?
+                  AND id NOT IN (${ownInstalls})
+               UNION ALL
+               SELECT 1 AS x FROM events WHERE org_id = ? AND user_key = ?
+                  AND installation_id <> ? AND installation_id NOT IN (${ownInstalls})
+               LIMIT 1`,
+              [orgId, e.installationId, gitEmailLower, orgId, keyMemberUserId,
+               orgId, gitEmailLower, e.installationId, orgId, keyMemberUserId],
+            );
+            if (!claimedElsewhere) {
+              const ins = await ctx.db.run(
+                `INSERT INTO user_key_aliases (org_id, alias_key, canonical_key, merge_id)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(org_id, alias_key) DO NOTHING`,
+                [orgId, gitEmailLower, userKey, `member:${keyMemberUserId}`],
+              );
+              if (ins.changes > 0) {
+                aliasMap.set(gitEmailLower, userKey);
+                memberAutoAliasCount++;
+              }
+            }
+          }
+        }
         // The Airlock dataset (DS-2): kept in its own bounded table while the org's
         // switch is on, after the transaction - never stored as an event, never
         // forwarded to a parent hub. Accepted either way, so the outbox lets it go.

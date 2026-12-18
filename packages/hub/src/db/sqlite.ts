@@ -23,7 +23,9 @@ const SCHEMA_SQLITE = `
     installation_id TEXT,
     os_user TEXT,
     git_name TEXT,
-    git_email TEXT
+    git_email TEXT,
+    user_id TEXT,
+    expires_at TEXT
   );
 
   CREATE TABLE IF NOT EXISTS installations (
@@ -128,6 +130,27 @@ const SCHEMA_SQLITE = `
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_device_codes_user_code ON device_codes(user_code);
+
+  -- Loopback PKCE self-enrollment grants (INFRA-463, phase 2). One-time
+  -- authorization codes exchanged by 'agenfk hub login' for a member-bound,
+  -- expiring installation API key. Stored as SHA-256 hashes so plaintext codes
+  -- never rest in the database, and claimed atomically via consumed_at so any
+  -- hub replica can answer the exchange.
+  CREATE TABLE IF NOT EXISTS enroll_grants (
+    code_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    os_user TEXT,
+    git_name TEXT,
+    git_email TEXT,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_enroll_grants_expires ON enroll_grants(expires_at);
 
   -- Admin CLI sign-in (CGLAB-702). A code the CLI starts and a signed-in admin
   -- approves in the browser; kept apart from device_codes so an admin code can
@@ -341,7 +364,8 @@ const SCHEMA_SQLITE = `
     email_allowlist TEXT,
     google_hosted_domains TEXT,
     join_mode TEXT NOT NULL DEFAULT 'off',
-    entra_required_role TEXT
+    entra_required_role TEXT,
+    self_enroll_ttl_days INTEGER NOT NULL DEFAULT 30
   );
 
   -- Per-org registry choice (CGLAB-138). An admin of a hub-connected company
@@ -1191,15 +1215,21 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
   if (!akHave.has('os_user'))         raw.exec("ALTER TABLE api_keys ADD COLUMN os_user TEXT");
   if (!akHave.has('git_name'))        raw.exec("ALTER TABLE api_keys ADD COLUMN git_name TEXT");
   if (!akHave.has('git_email'))       raw.exec("ALTER TABLE api_keys ADD COLUMN git_email TEXT");
+  if (!akHave.has('user_id'))         raw.exec("ALTER TABLE api_keys ADD COLUMN user_id TEXT");
+  if (!akHave.has('expires_at'))      raw.exec("ALTER TABLE api_keys ADD COLUMN expires_at TEXT");
+  raw.exec('CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(org_id, user_id)');
 
   // auth_config.google_hosted_domains: the Workspace domains a Google sign-in's
   // hd claim must match (INFRA-463, phase 0).
   const acCols = raw.prepare("PRAGMA table_info(auth_config)").all() as Array<{ name: string }>;
-  if (!new Set(acCols.map(c => c.name)).has('google_hosted_domains')) raw.exec("ALTER TABLE auth_config ADD COLUMN google_hosted_domains TEXT");
+  const acHave = new Set(acCols.map(c => c.name));
+  if (!acHave.has('google_hosted_domains')) raw.exec("ALTER TABLE auth_config ADD COLUMN google_hosted_domains TEXT");
   // auth_config.join_mode and entra_required_role: whether a first SSO sign-in
   // creates the member, and the Entra app role it needs (INFRA-463, phase 1a).
-  if (!new Set(acCols.map(c => c.name)).has('join_mode')) raw.exec("ALTER TABLE auth_config ADD COLUMN join_mode TEXT NOT NULL DEFAULT 'off'");
-  if (!new Set(acCols.map(c => c.name)).has('entra_required_role')) raw.exec("ALTER TABLE auth_config ADD COLUMN entra_required_role TEXT");
+  if (!acHave.has('join_mode')) raw.exec("ALTER TABLE auth_config ADD COLUMN join_mode TEXT NOT NULL DEFAULT 'off'");
+  if (!acHave.has('entra_required_role')) raw.exec("ALTER TABLE auth_config ADD COLUMN entra_required_role TEXT");
+  // auth_config.self_enroll_ttl_days: re-sign-in window for member-bound keys (INFRA-463, phase 2).
+  if (!acHave.has('self_enroll_ttl_days')) raw.exec("ALTER TABLE auth_config ADD COLUMN self_enroll_ttl_days INTEGER NOT NULL DEFAULT 30");
   // users.email is UNIQUE as typed, but sign-in matches it case-insensitively;
   // with automatic join two first sign-ins could otherwise create Bob@ and bob@.
   // A hub that already holds such a pair keeps working without the index.

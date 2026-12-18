@@ -10,6 +10,7 @@ import { registerHubAdminCommands } from './hubAdmin';
 import { registerHubSkillCommands } from '../hubAdmin/skill';
 import { DEFAULT_SERVICE_TOKEN_ENV, runReadonlyHubSync } from './hubSyncReadonly';
 import { openUrlInBrowser } from '../openUrl';
+import { canUseLoopbackBrowser, runLoopbackEnrollment } from '../hub/loopbackLogin';
 import {
   parseDeadletterLines,
   deadletterReasonOf,
@@ -494,7 +495,8 @@ export function registerHubCommands(program: Command): void {
     .requiredOption('--url <url>', 'Hub base URL, e.g. https://hub.acme.com')
     .option('--token <token>', 'Installation API key (legacy: skips browser flow)')
     .option('--org <orgId>', 'Org identifier (only required with --token)')
-    .option('--no-open', 'Do not auto-open the browser; just print the URL')
+    .option('--device', 'Use the device-code flow instead of the local browser loopback redirect')
+    .option('--no-open', 'Do not auto-open the browser; print a device-code URL instead')
     .action(async (opts) => {
       const url = String(opts.url).replace(/\/$/, '');
 
@@ -530,65 +532,111 @@ export function registerHubCommands(program: Command): void {
         return;
       }
 
-      // Device-code flow.
-      warnIfNoGitEmail(localInstallationIdentity());
+      const identity = localInstallationIdentity();
+      warnIfNoGitEmail(identity);
       if (!await isHubEndpoint(url, 'hub login')) {
         process.exit(1);
       }
-      let start;
-      try {
-        // Send who we are: the hub binds this onto the issued key, and an
-        // unbound key is never handed a fleet directive — that made
-        // device-onboarded installs invisible to upgrades and repoints.
-        start = (await axios.post(
-          `${url}/hub/device/start`,
-          { installation: localInstallationIdentity() },
-          { timeout: 10_000 },
-        )).data;
-      } catch (e: any) {
-        console.error(chalk.red(`Could not reach ${url}: ${e?.message ?? 'unknown'}`));
-        console.error(chalk.gray('Tip: pass --token <key> --org <id> to skip the browser flow.'));
-        process.exit(1);
-      }
-      console.log();
-      console.log(chalk.bold('Device code: ') + chalk.cyan(start.userCode));
-      console.log(chalk.gray('Open this URL in your browser to approve:'));
-      console.log('  ' + chalk.underline(start.verificationUri));
-      if (opts.open !== false && !openUrlInBrowser(String(start.verificationUri))) {
-        console.log(chalk.yellow('Not opening that URL automatically (it is not http/https); check it before opening it yourself.'));
-      }
 
-      const interval = Math.max(1, Number(start.interval) || 2);
-      const expiresAt = Date.now() + Math.max(60, Number(start.expiresIn) || 600) * 1000;
-      process.stdout.write(chalk.gray('Waiting for approval'));
+      // Phase 2 (INFRA-463): loopback redirect to 127.0.0.1 with PKCE by
+      // default when a local browser can be opened AND the Hub supports
+      // loopback enrollment; fall back to device-code immediately for
+      // --device, --no-open, headless/SSH sessions, or older Hubs.
       let approved: any = null;
-      while (Date.now() < expiresAt) {
-        await new Promise(r => setTimeout(r, interval * 1000));
-        process.stdout.write(chalk.gray('.'));
+      let useLoopback = opts.open !== false && !opts.device && canUseLoopbackBrowser();
+      if (useLoopback) {
         try {
-          const { data } = await axios.post(`${url}/hub/device/poll`, { deviceCode: start.deviceCode }, { timeout: 10_000 });
-          if (data.status === 'approved') {
-            approved = data;
-            break;
-          }
-          if (data.status === 'expired') {
-            console.log();
-            console.error(chalk.red('Device code expired. Re-run `agenfk hub login --url <hub>`.'));
-            process.exit(1);
-          }
+          const { data: prov } = await axios.get(`${url}/auth/providers`, { timeout: 5_000 });
+          if (!prov?.loopbackEnroll) useLoopback = false;
+        } catch {
+          useLoopback = false;
+        }
+      }
+      if (useLoopback) {
+        try {
+          let browserOpened = true;
+          approved = await runLoopbackEnrollment({
+            hubUrl: url,
+            installation: identity,
+            onAuthorizeUrl: (authorizeUrl) => {
+              console.log();
+              console.log(chalk.gray('Opening your browser to sign in and connect this machine:'));
+              console.log('  ' + chalk.underline(authorizeUrl));
+              if (!openUrlInBrowser(authorizeUrl)) {
+                browserOpened = false;
+                throw new Error('BROWSER_NOT_OPENED');
+              }
+              console.log(chalk.gray('Waiting for browser approval...'));
+            },
+          });
+          if (!browserOpened) approved = null;
         } catch (e: any) {
-          // 404/410/etc — keep going until expiry, surface message at end.
-          if (e?.response?.status === 410) {
-            console.log();
-            console.error(chalk.red('Login session ended unexpectedly. Re-run the command.'));
+          if (e?.message === 'BROWSER_NOT_OPENED' || e?.code === 'EACCES' || e?.code === 'EADDRINUSE' || e?.response?.status === 404) {
+            console.log(chalk.yellow('Falling back to the device-code flow.'));
+            approved = null;
+          } else {
+            console.error(chalk.red(`Hub sign-in failed: ${e?.response?.data?.error ?? e?.message ?? 'unknown'}`));
             process.exit(1);
           }
         }
       }
+
       if (!approved) {
+        // Device-code fallback flow.
+        let start;
+        try {
+          // Send who we are: the hub binds this onto the issued key, and an
+          // unbound key is never handed a fleet directive — that made
+          // device-onboarded installs invisible to upgrades and repoints.
+          start = (await axios.post(
+            `${url}/hub/device/start`,
+            { installation: identity },
+            { timeout: 10_000 },
+          )).data;
+        } catch (e: any) {
+          console.error(chalk.red(`Could not reach ${url}: ${e?.message ?? 'unknown'}`));
+          console.error(chalk.gray('Tip: pass --token <key> --org <id> to skip the browser flow.'));
+          process.exit(1);
+        }
         console.log();
-        console.error(chalk.red('Timed out waiting for approval.'));
-        process.exit(1);
+        console.log(chalk.bold('Device code: ') + chalk.cyan(start.userCode));
+        console.log(chalk.gray('Open this URL in your browser to approve:'));
+        console.log('  ' + chalk.underline(start.verificationUri));
+        if (opts.open !== false && !openUrlInBrowser(String(start.verificationUri))) {
+          console.log(chalk.yellow('Not opening that URL automatically (it is not http/https); check it before opening it yourself.'));
+        }
+
+        const interval = Math.max(1, Number(start.interval) || 2);
+        const expiresAt = Date.now() + Math.max(60, Number(start.expiresIn) || 600) * 1000;
+        process.stdout.write(chalk.gray('Waiting for approval'));
+        while (Date.now() < expiresAt) {
+          await new Promise(r => setTimeout(r, interval * 1000));
+          process.stdout.write(chalk.gray('.'));
+          try {
+            const { data } = await axios.post(`${url}/hub/device/poll`, { deviceCode: start.deviceCode }, { timeout: 10_000 });
+            if (data.status === 'approved') {
+              approved = data;
+              break;
+            }
+            if (data.status === 'expired') {
+              console.log();
+              console.error(chalk.red('Device code expired. Re-run `agenfk hub login --url <hub>`.'));
+              process.exit(1);
+            }
+          } catch (e: any) {
+            // 404/410/etc — keep going until expiry, surface message at end.
+            if (e?.response?.status === 410) {
+              console.log();
+              console.error(chalk.red('Login session ended unexpectedly. Re-run the command.'));
+              process.exit(1);
+            }
+          }
+        }
+        if (!approved) {
+          console.log();
+          console.error(chalk.red('Timed out waiting for approval.'));
+          process.exit(1);
+        }
       }
       // Config handling lives OUTSIDE the poll loop's try/catch: a thrown
       // exit/abort signal there was being swallowed as a transient poll
@@ -607,7 +655,9 @@ export function registerHubCommands(program: Command): void {
       writeHubConfig(cfg);
       await stampPendingOutbox(cfg.orgId);
       const applied = await reloadServerHubConfig();
-      console.log(chalk.green(`✓ Hub configured at ${cfg.url} (org=${cfg.orgId}).`));
+      const who = approved.user?.email ? `, as ${approved.user.email}` : '';
+      const exp = approved.expiresAt ? `, expires ${String(approved.expiresAt).slice(0, 10)}` : '';
+      console.log(chalk.green(`✓ Hub configured at ${cfg.url} (org=${cfg.orgId}${who}${exp}).`));
       console.log(applied === 'unavailable'
         ? chalk.gray('  Local API server not reachable; the next `agenfk up` will pick it up.')
         : chalk.gray('  Running server is now pushing events with this config.'));
