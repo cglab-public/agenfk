@@ -146,6 +146,11 @@ describe('vitest HOME pin factory (scripts/vitest-home-pin.mjs)', () => {
     expect(a.HOME, 'sandbox name must carry the recognizable prefix')
       .toContain(pin.testHomePrefix());
     expect(a.USERPROFILE, 'Windows parity key').toBe(a.HOME);
+    // The run-level value: what stryker-home-wrap.mjs spreads into a Stryker
+    // run and pinWorkerHome puts back there. A worker that pinWorkerHome gave
+    // its own home never sees it, so the worker tests cannot cover it.
+    expect(a.XDG_CONFIG_HOME, 'git must read its ignore and config from the sandbox')
+      .toBe(path.join(a.HOME, '.config'));
     expect(a.AGENFK_REAL_HOME, 'real home must be preserved for assertions').toBeTruthy();
     expect(a.AGENFK_REAL_HOME).not.toBe(a.HOME);
     // Pre-seeded framework dir: readers of verify-token/server-port see
@@ -227,11 +232,13 @@ describe('vitest worker HOME (scripts/vitest-home-pin.mjs)', () => {
     const { pinWorkerHome } = await load();
     const run = runSandbox();
     try {
-      const env: Record<string, string | undefined> = { HOME: run, USERPROFILE: run, AGENFK_TEST_RUN_HOME: run, VITEST_POOL_ID: '5', AGENFK_SPAWN_PIN: '1' };
+      const xdg = path.join(run, '.config');
+      const env: Record<string, string | undefined> = { HOME: run, USERPROFILE: run, XDG_CONFIG_HOME: xdg, AGENFK_TEST_RUN_HOME: run, VITEST_POOL_ID: '5', AGENFK_SPAWN_PIN: '1' };
       // HOME would say one directory and os.homedir() another: worse than sharing the run's.
       expect(pinWorkerHome(env, () => run)).toBe(false);
       expect(env.HOME).toBe(run);
       expect(env.USERPROFILE).toBe(run);
+      expect(env.XDG_CONFIG_HOME).toBe(xdg);
       expect(env.AGENFK_TEST_DB_DIR).toBeUndefined();
     } finally {
       fs.rmSync(run, { recursive: true, force: true });
