@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation } from '@tanstack/react-query';
 import { api, ProvidersResponse } from '../api';
 import { Logo } from '../components/Logo';
@@ -11,6 +11,31 @@ const NOTICES: Record<LoginNotice, string> = {
   'admin-created': 'Admin account created. Sign in with it.',
 };
 
+/** Static messages for ?sso_error=<code> redirects from OAuth callbacks (STORY cc296e35). */
+const SSO_ERRORS = new Map<string, string>([
+  ['entra_not_assigned', 'Microsoft Entra did not grant access to AgEnFK Hub (AADSTS50105). Ask your admin to add your account to the group assigned to the AgEnFK app, then try again.'],
+  ['missing_app_role', "Your Microsoft account does not carry this hub's required app role. Ask your admin to add you to the group assigned to the AgEnFK app."],
+  ['wrong_tenant', 'This Microsoft account belongs to a different tenant than the one this hub accepts.'],
+  ['not_invited', 'Your account is not invited to this hub. Ask your admin to invite you first.'],
+  ['bound_elsewhere', 'This email is linked to another sign-in identity. Ask your admin to reset your sign-in.'],
+  ['email_not_allowed', 'Your email address is outside the domains allowed to sign in to this hub.'],
+  ['workspace_domain', 'This Google account is not in a Google Workspace domain accepted by this hub.'],
+  ['unverified_email', 'Your Google account email address is not verified.'],
+  ['account_deactivated', 'Your account has been deactivated. Contact your hub admin.'],
+  ['invalid_state', 'Your sign-in session expired or did not match. Try signing in again.'],
+  ['provider_denied', 'The identity provider refused your sign-in request. Try again or contact your admin.'],
+  ['provider_disabled', 'That single sign-on provider is not enabled on this hub.'],
+  ['tenant_not_configured', 'Microsoft Entra sign-in is not configured for a single tenant on this hub. Contact your admin.'],
+  ['sign_in_failed', 'Sign-in could not be completed. Try again, or contact your admin if it keeps failing.'],
+]);
+
+const GENERIC_SSO_ERROR = 'Sign-in could not be completed. Try again, or contact your admin if it keeps failing.';
+
+function resolveSsoError(code: string | null): string | null {
+  if (!code) return null;
+  return SSO_ERRORS.get(code) ?? GENERIC_SSO_ERROR;
+}
+
 export function LoginPage() {
   const providers = useQuery<ProvidersResponse>({
     queryKey: ['providers'],
@@ -18,12 +43,25 @@ export function LoginPage() {
   });
   const nav = useNavigate();
   const location = useLocation();
+  const [params] = useSearchParams();
   // Read once, then drop it from history: a reload or Back must not announce
   // the account again. Local state keeps it on screen for this visit.
   const [notice, setNotice] = useState((location.state as { notice?: LoginNotice } | null)?.notice);
+  const hasSsoErrorParam = params.has('sso_error');
+  const rawSsoError = params.get('sso_error');
+  const [ssoErr, setSsoErr] = useState<string | null>(() => resolveSsoError(rawSsoError));
   useEffect(() => {
-    if (location.state) nav(location.pathname, { replace: true, state: null });
-  }, [location.state, location.pathname, nav]);
+    if (location.state) nav(`${location.pathname}${location.search}${location.hash}`, { replace: true, state: null });
+  }, [location.state, location.pathname, location.search, location.hash, nav]);
+  useEffect(() => {
+    if (hasSsoErrorParam) {
+      if (rawSsoError) setSsoErr(resolveSsoError(rawSsoError));
+      const cleaned = new URLSearchParams(params);
+      cleaned.delete('sso_error');
+      const qs = cleaned.toString();
+      nav(`${location.pathname}${qs ? `?${qs}` : ''}${location.hash}`, { replace: true });
+    }
+  }, [hasSsoErrorParam, rawSsoError, params, location.pathname, location.hash, nav]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [err, setErr] = useState<string | null>(null);
@@ -46,8 +84,13 @@ export function LoginPage() {
         {notice && NOTICES[notice] && (
           <p role="status" className="text-body rounded-lg px-3 py-2 bg-status-ok-bg text-status-ok-text">{NOTICES[notice]}</p>
         )}
+        {ssoErr && (
+          <div role="alert" className="text-small rounded-lg px-3 py-2.5 bg-status-danger-bg border border-status-danger-text/40 text-status-danger-text">
+            {ssoErr}
+          </div>
+        )}
         {providers.data?.password && (
-          <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); setErr(null); setNotice(undefined); login.mutate(); }}>
+          <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); setErr(null); setSsoErr(null); setNotice(undefined); login.mutate(); }}>
             <Field label="Email">
               <Input type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} />
             </Field>
