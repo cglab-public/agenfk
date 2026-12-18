@@ -87,7 +87,9 @@ export function describeEntraFailure(e: any): EntraFailure {
     const errorCodes = Array.isArray(data.error_codes) ? data.error_codes.filter((c: unknown) => typeof c === 'number') : undefined;
     const desc = typeof data.error_description === 'string' ? data.error_description : '';
     const detail = [data.error, desc].filter(Boolean).join(': ').replace(/\s+/g, ' ');
-    return { entraError: typeof data.error === 'string' ? data.error : undefined, errorCodes, detail: detail || String(e?.message) };
+    // The code reaches unauthenticated callers, so only an OAuth-shaped token passes.
+    const entraError = typeof data.error === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(data.error) ? data.error : undefined;
+    return { entraError, errorCodes, detail: detail || String(e?.message) };
   }
   return { detail: String(e?.message ?? e) };
 }

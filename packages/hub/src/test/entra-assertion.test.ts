@@ -59,7 +59,8 @@ describe('Entra callback: client assertion from AWS STS', () => {
       [withSecret ? encryptSecret(CLIENT_SECRET, SECRET) : null]);
     await ctx.db.run('INSERT INTO users (id, org_id, email, password_hash, provider, role) VALUES (?, ?, ?, ?, ?, ?)',
       ['u-pre', 'org', 'bob@acme.com', null, 'password', 'viewer']);
-    mockClaims = { oid: 'entra-oid-1', email: 'bob@acme.com' };
+    // tid must name the issuer's tenant: the callback refuses any other since Phase 0 (INFRA-463).
+    mockClaims = { oid: 'entra-oid-1', email: 'bob@acme.com', tid: 'tenant-uuid' };
   };
   const callback = async () => {
     const start = await supertest(server).get('/auth/entra/start').redirects(0);
@@ -295,6 +296,15 @@ describe('Entra callback: client assertion from AWS STS', () => {
     expect(r.body.entra_error).toBe('invalid_client');
     expect(logged.join('\n')).toMatch(/7000222/);
     expect(logged.join('\n')).not.toContain(CLIENT_SECRET);
+  });
+
+  it('does not echo an error field that is not an OAuth error code', async () => {
+    await configure(true);
+    postSpy.mockRejectedValueOnce(entraError(400, { error: '<script>alert(1)</script>', error_codes: [90000] }));
+    const r = await callback();
+    expect(r.status).toBe(502);
+    expect(r.body.entra_error).toBeUndefined();
+    expect(JSON.stringify(r.body)).not.toContain('<script>');
   });
 });
 
