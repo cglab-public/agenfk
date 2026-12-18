@@ -61,6 +61,7 @@ export function authRouter(ctx: HubServerContext): Router {
       google: !!cfg?.google_enabled,
       entra: !!cfg?.entra_enabled,
       requiresSetup: (await countUsers(ctx.db)) === 0,
+      loopbackEnroll: true,
     });
   }));
 

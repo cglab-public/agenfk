@@ -28,6 +28,7 @@ export const ORG_ID_CHILD_TABLES: readonly string[] = [
   'ci_tokens',
   'config_audit',
   'device_codes',
+  'enroll_grants',
   'events',
   'federation_keys',
   'flow_assignments',

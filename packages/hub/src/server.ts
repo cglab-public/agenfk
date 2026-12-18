@@ -400,6 +400,8 @@ export async function createHubApp(
       if (req.method !== 'GET') return next();
       if (API_PREFIXES.some(p => req.path === p || req.path.startsWith(p + '/'))) return next();
       if (!indexHtml) return next();
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
       res.type('html').send(indexHtml);
     };
     app.use(spaFallback);
