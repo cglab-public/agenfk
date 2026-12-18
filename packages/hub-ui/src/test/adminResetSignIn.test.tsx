@@ -65,6 +65,16 @@ describe('Reset sign-in in the Users table', () => {
     expect(said).toMatch(/allowlist/i);
   });
 
+  // The server revokes the user's keys in the same transaction (PR #457 review).
+  it('says their enrolled machines lose their keys and must sign in again', async () => {
+    mount();
+    const row = (await screen.findByText('bob@acme.com')).closest('tr') as HTMLElement;
+    fireEvent.click(within(row).getByRole('button', { name: /reset sign-in for bob@acme.com/i }));
+    const said = await answerConfirm(false);
+    expect(said).toMatch(/enrolled machines lose their keys/i);
+    expect(said).toMatch(/agenfk hub login/);
+  });
+
   it('sends nothing when the admin cancels', async () => {
     mount();
     const row = (await screen.findByText('bob@acme.com')).closest('tr') as HTMLElement;

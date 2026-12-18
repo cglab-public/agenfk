@@ -477,7 +477,7 @@ function backendSuite(name: string, makeApp: () => Promise<Awaited<ReturnType<ty
     });
 
     describe('ingest attribution from member and git email alias', () => {
-      it('sets user_key from the bound member email and records a different git email as an alias', async () => {
+      it('sets user_key from the bound member email and does not alias a different git email with no history, even in the member domain', async () => {
         const { verifier, challenge } = pkcePair();
         const redirectUri = 'http://127.0.0.1:43220/callback';
         const authz = await supertest(server)
@@ -498,7 +498,7 @@ function backendSuite(name: string, makeApp: () => Promise<Awaited<ReturnType<ty
                 installationId: 'inst-alice-1',
                 orgId: 'org',
                 occurredAt: '2026-12-15T12:00:00Z',
-                actor: { osUser: 'alice', gitName: 'Alice Dev', gitEmail: 'Alice.Personal@gmail.com' },
+                actor: { osUser: 'alice', gitName: 'Alice Dev', gitEmail: 'Alice.Dev@cglab.com' },
                 type: 'item.created',
                 payload: {},
               },
@@ -524,9 +524,44 @@ function backendSuite(name: string, makeApp: () => Promise<Awaited<ReturnType<ty
 
         const alias = await ctx.db.get<any>(
           'SELECT alias_key, canonical_key FROM user_key_aliases WHERE org_id = ? AND alias_key = ?',
-          ['org', 'alice.personal@gmail.com'],
+          ['org', 'alice.dev@cglab.com'],
         );
-        expect(alias).toEqual({ alias_key: 'alice.personal@gmail.com', canonical_key: 'alice@cglab.com' });
+        // Same domain is no evidence: an ex-member or a colleague with no Hub account
+        // shares it too (PR #457 review). Member-key events need no alias.
+        expect(alias).toBeUndefined();
+      });
+
+      // Review round 1 of PR #457: an address outside the member's verified domain
+      // with no history (a contractor, an ex-member, a personal account) must not
+      // become the member's alias, or later events an unbound key sends under it
+      // would count as the member's.
+      it('does not alias a git email that has no history on their machines, in or outside the member domain', async () => {
+        const tok = await issueApiKey(ctx.db, 'org', 'member:alice@cglab.com', {
+          installationId: 'inst-alice-foreign', userId: aliceId, expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+        });
+        const now = new Date().toISOString();
+        const r = await supertest(server).post('/v1/events').set('Authorization', `Bearer ${tok}`).send({ events: [
+          {
+            eventId: 'ev-foreign-1', installationId: 'inst-alice-foreign', orgId: 'org', occurredAt: now,
+            actor: { osUser: 'alice', gitName: null, gitEmail: 'contractor@vendor.example' }, type: 'item.created', payload: {},
+          },
+          {
+            eventId: 'ev-foreign-3', installationId: 'inst-alice-foreign', orgId: 'org', occurredAt: now,
+            actor: { osUser: 'alice', gitName: null, gitEmail: 'ex.member@cglab.com' }, type: 'item.created', payload: {},
+          },
+          // A second event in the batch: the installation row the first one wrote
+          // must not count as history.
+          {
+            eventId: 'ev-foreign-2', installationId: 'inst-alice-foreign', orgId: 'org', occurredAt: now,
+            actor: { osUser: 'alice', gitName: null, gitEmail: 'contractor@vendor.example' }, type: 'item.created', payload: {},
+          },
+        ] });
+        expect(r.status, JSON.stringify(r.body)).toBe(200);
+        expect(r.body.ingested).toBe(3);
+        const ev = await ctx.db.get<any>("SELECT user_key FROM events WHERE event_id = 'ev-foreign-1'");
+        expect(ev.user_key).toBe('alice@cglab.com');
+        expect(await ctx.db.get("SELECT * FROM user_key_aliases WHERE alias_key = 'contractor@vendor.example'")).toBeUndefined();
+        expect(await ctx.db.get("SELECT * FROM user_key_aliases WHERE alias_key = 'ex.member@cglab.com'")).toBeUndefined();
       });
 
       it('does not record another org member email as an alias when gitEmail matches someone else', async () => {
@@ -819,6 +854,15 @@ function backendSuite(name: string, makeApp: () => Promise<Awaited<ReturnType<ty
            VALUES ('ev-legacy-1', 'org', 'inst-charlie', 'charlie@cglab.com', ?, ?, 'item.created', '{}')`,
           [now, now],
         );
+        // Pre-enrollment history on Alice's own machine for each address, so each
+        // one is eligible and only the cap stops the sixth.
+        for (let i = 0; i < 8; i++) {
+          await ctx.db.run(
+            `INSERT INTO events (event_id, org_id, installation_id, user_key, occurred_at, received_at, type, payload)
+             VALUES (?, 'org', 'inst-alice-cap', ?, ?, ?, 'item.created', '{}')`,
+            [`ev-pre-${i}`, `alias${i}@cglab.com`, now, now],
+          );
+        }
 
         const batch = [
           {
@@ -827,7 +871,7 @@ function backendSuite(name: string, makeApp: () => Promise<Awaited<ReturnType<ty
           },
           ...Array.from({ length: 8 }, (_, i) => ({
             eventId: `ev-a-extra-${i}`, installationId: 'inst-alice-cap', orgId: 'org', occurredAt: now,
-            actor: { osUser: 'alice', gitName: null, gitEmail: `alias${i}@personal.example` }, type: 'item.created', payload: {},
+            actor: { osUser: 'alice', gitName: null, gitEmail: `alias${i}@cglab.com` }, type: 'item.created', payload: {},
           })),
         ];
         const r = await supertest(server).post('/v1/events').set('Authorization', `Bearer ${tok}`).send({ events: batch });
@@ -837,7 +881,7 @@ function backendSuite(name: string, makeApp: () => Promise<Awaited<ReturnType<ty
         expect(await ctx.db.get("SELECT * FROM user_key_aliases WHERE alias_key = 'charlie@cglab.com'")).toBeUndefined();
         // Auto-aliases capped at 5 per member
         const autoAliases = await ctx.db.all("SELECT * FROM user_key_aliases WHERE merge_id = ?", [`member:${aliceId}`]);
-        expect(autoAliases.length).toBeLessThanOrEqual(5);
+        expect(autoAliases.length).toBe(5);
       });
 
       it('gives a member the alias when their own earlier events already used that git email', async () => {

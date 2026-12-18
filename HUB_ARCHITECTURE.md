@@ -421,8 +421,11 @@ session the board's cookie carries, through a device flow:
   Self-enrolled keys are bound to `(installation_id, user_id)` with
   `expires_at` governed by `auth_config.self_enroll_ttl_days` (default 30 days),
   revoked automatically if the member is deactivated or deleted. At ingest,
-  member-bound keys set `user_key` from the member's verified email and record
-  a different, non-conflicting git email in `user_key_aliases`.
+  member-bound keys set `user_key` from the member's verified email. A
+  different git email goes into `user_key_aliases` (at most 5 per member) only
+  when the member's own installations already hold events keyed by it from
+  before enrollment, and no other installation or person has used it; a
+  matching domain is not enough.
 
 Issuing a token to a developer:
 
@@ -1285,11 +1288,13 @@ After provider config + invite:
    the binding should move, an admin uses **Reset** next to the provider in
    **Admin → Users**; the person's next sign-in links the account again,
    keeping its id, role and history. The reset also removes any password
-   stored on the account, so an old one cannot come back with it. It does
-   not end existing sessions: deactivate a user who has left first. The hub
-   refuses (409) a reset of an account on email and password, which has
-   nothing to unlink. Admin recovery (`AGENFK_HUB_RESET_ADMIN_EMAIL`) unlinks
-   the recovered admin the same way.
+   stored on the account, so an old one cannot come back with it, and
+   revokes the API keys bound to the account in the same transaction: the
+   person's enrolled machines stop reporting until each one runs `agenfk hub
+   login` again. It does not end existing sessions: deactivate a user who has
+   left first. The hub refuses (409) a reset of an account on email and
+   password, which has nothing to unlink. Admin recovery
+   (`AGENFK_HUB_RESET_ADMIN_EMAIL`) unlinks the recovered admin the same way.
 
 ### 11.4 Automatic join
 

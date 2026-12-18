@@ -385,7 +385,8 @@ export function eventsRouter(ctx: HubServerContext): Router {
         // merged-away key must not be a hole in the rule.
         // Phase 2 (INFRA-463): a member-bound key attributes events directly to
         // its verified member identity (only admin merges can remap it) and
-        // records a different, unclaimed git email as a bounded alias.
+        // records a different git email as a bounded alias only when the
+        // member's own machines already sent events under it before enrollment.
         const userKey = keyMemberEmail
           ? resolveAliasKey(keyMemberEmail, adminAliasMap ?? new Map())
           : resolveAliasKey(userKeyFor(e.actor, e.installationId), aliasMap);
@@ -419,7 +420,20 @@ export function eventsRouter(ctx: HubServerContext): Router {
               [orgId, e.installationId, gitEmailLower, orgId, keyMemberUserId,
                orgId, gitEmailLower, e.installationId, orgId, keyMemberUserId],
             );
-            if (!claimedElsewhere) {
+            // An address with no row anywhere is not evidence of ownership, and
+            // neither is a shared domain: a member could name a contractor's, an
+            // ex-member's or a colleague's address and own what an unbound key
+            // later sends under it (PR #457 review). Events this key sends are the
+            // member's whatever the alias, so the alias only exists to carry
+            // pre-enrollment history: it needs events already keyed by that
+            // address on the member's own machines, which only an admin-issued
+            // key could have written.
+            const ownHistory = claimedElsewhere ? null : await ctx.db.get<{ x: number }>(
+              `SELECT 1 AS x FROM events WHERE org_id = ? AND user_key = ?
+                  AND installation_id IN (${ownInstalls}) LIMIT 1`,
+              [orgId, gitEmailLower, orgId, keyMemberUserId],
+            );
+            if (!claimedElsewhere && ownHistory) {
               const ins = await ctx.db.run(
                 `INSERT INTO user_key_aliases (org_id, alias_key, canonical_key, merge_id)
                  VALUES (?, ?, ?, ?)
