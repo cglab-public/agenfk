@@ -5,7 +5,7 @@ import jwt, { JwtHeader, SigningKeyCallback } from 'jsonwebtoken';
 import jwksClient, { JwksClient } from 'jwks-rsa';
 import { HubServerContext } from '../server.js';
 import { decryptSecret } from '../crypto.js';
-import { checkEmailAllowlist, completeSsoLogin, createSsoMember, findInvitedSsoUser, issueOAuthState, ssoRefusal, verifyOAuthState } from './oauth.js';
+import { checkEmailAllowlist, completeSsoLogin, consumeOAuthNext, createSsoMember, findInvitedSsoUser, issueOAuthState, setOAuthNext, ssoRefusal, verifyOAuthState } from './oauth.js';
 import { rateLimit } from '../util/rateLimit.js';
 import { asyncRoute } from '../util/asyncRoute.js';
 
@@ -118,6 +118,7 @@ export function entraRouter(ctx: HubServerContext): Router {
     catch (e: any) { return res.status(502).json({ error: 'Entra discovery failed', detail: e?.message }); }
 
     const state = issueOAuthState(res);
+    setOAuthNext(res, req.query.next);
     const url = new URL(disc.doc.authorization_endpoint);
     url.searchParams.set('client_id', cfg.entra_client_id);
     url.searchParams.set('redirect_uri', callbackUrl(req));
@@ -209,7 +210,7 @@ export function entraRouter(ctx: HubServerContext): Router {
       return res.status(403).json({ error: MISSING_APP_ROLE });
     }
     await completeSsoLogin(ctx.db, res, user, ctx.config.sessionSecret);
-    res.redirect('/');
+    res.redirect(consumeOAuthNext(req, res));
   }));
 
   return router;

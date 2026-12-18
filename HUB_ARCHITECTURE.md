@@ -407,8 +407,21 @@ session the board's cookie carries, through a device flow:
 - The client sends `Authorization: Bearer <token>` plus
   `X-Installation-Id: <uuid>` and `X-Agenfk-Version: <semver>` on every
   request. `requireApiKey` middleware looks the token up by hash, attaches
-  `req.hubApiKey = { orgId, tokenHash, installationId }`, and rejects
-  revoked or unknown tokens.
+  `req.hubApiKey = { orgId, tokenHash, installationId, userId, memberEmail }`,
+  and rejects revoked, expired (`code: 'token_expired'`), inactive-member, or
+  unknown tokens.
+- **Self-enrollment (INFRA-463, Phase 2)**: when `auth_config.join_mode = 'auto'`,
+  any active signed-in member can approve their own machine without an admin.
+  `agenfk hub login` starts a `127.0.0.1` loopback listener with PKCE (`S256`) by
+  default, opens `/connect?mode=loopback&...` (preserving the return path across
+  Entra or Google SSO), and exchanges the single-use code at
+  `POST /hub/enroll/exchange` after approval at `POST /hub/enroll/authorize`.
+  Headless or `--device`/`--no-open` sessions fall back to `/hub/device/{start,approve,poll}`.
+  Self-enrolled keys are bound to `(installation_id, user_id)` with
+  `expires_at` governed by `auth_config.self_enroll_ttl_days` (default 30 days),
+  revoked automatically if the member is deactivated or deleted. At ingest,
+  member-bound keys set `user_key` from the member's verified email and record
+  a different, non-conflicting git email in `user_key_aliases`.
 
 Issuing a token to a developer:
 

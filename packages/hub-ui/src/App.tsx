@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api, MeResponse, ProvidersResponse } from './api';
 import { LoginPage } from './pages/Login';
@@ -46,12 +46,17 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   const me = useMe();
   const providers = useProviders();
   const nav = useNavigate();
+  const location = useLocation();
   useEffect(() => {
     if (!me.isLoading && !me.data) {
       if (providers.data?.requiresSetup) nav('/setup');
-      else nav('/login');
+      else {
+        const dest = `${location.pathname}${location.search}`;
+        const nextQuery = dest && dest !== '/' ? `?next=${encodeURIComponent(dest)}` : '';
+        nav(`/login${nextQuery}`);
+      }
     }
-  }, [me.isLoading, me.data, providers.data, nav]);
+  }, [me.isLoading, me.data, providers.data, nav, location.pathname, location.search]);
   if (me.isLoading || !me.data) return <div className="p-8 bg-canvas text-ink-tertiary min-h-screen">Loading…</div>;
   return <>{children}</>;
 }

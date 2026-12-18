@@ -1,9 +1,14 @@
 import { useEffect, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { useQuery, useMutation } from '@tanstack/react-query';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api, ProvidersResponse } from '../api';
 import { Logo } from '../components/Logo';
 import { Button, buttonClass, Field, Input } from '../components/ui';
+
+function safeNext(raw: string | null): string | null {
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) return null;
+  return raw;
+}
 
 /** Router state a page can hand the sign-in page when it redirects here. */
 export type LoginNotice = 'admin-created';
@@ -17,20 +22,33 @@ export function LoginPage() {
     queryFn: async () => (await api.get('/auth/providers')).data,
   });
   const nav = useNavigate();
+  const qc = useQueryClient();
   const location = useLocation();
+  const [params] = useSearchParams();
+  const nextPath = safeNext(params.get('next'));
+  const nextSuffix = nextPath ? `?next=${encodeURIComponent(nextPath)}` : '';
   // Read once, then drop it from history: a reload or Back must not announce
   // the account again. Local state keeps it on screen for this visit.
   const [notice, setNotice] = useState((location.state as { notice?: LoginNotice } | null)?.notice);
   useEffect(() => {
-    if (location.state) nav(location.pathname, { replace: true, state: null });
-  }, [location.state, location.pathname, nav]);
+    if (location.state) nav(`${location.pathname}${location.search}`, { replace: true, state: null });
+  }, [location.state, location.pathname, location.search, nav]);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [err, setErr] = useState<string | null>(null);
 
   const login = useMutation({
-    mutationFn: () => api.post('/auth/login', { email, password }),
-    onSuccess: () => nav('/'),
+    mutationFn: async () => (await api.post('/auth/login', { email, password })).data,
+    onSuccess: (data: any) => {
+      // Seed ['me'] before navigating so RequireAuth on /connect?... does not
+      // see a stale null cache entry and bounce straight back to /login.
+      if (data?.id && data?.orgId && data?.role) {
+        qc.setQueryData(['me'], { userId: data.id, orgId: data.orgId, role: data.role, email: data.email });
+      } else {
+        qc.removeQueries({ queryKey: ['me'] });
+      }
+      nav(nextPath ?? '/');
+    },
     onError: (e: any) => setErr(e?.response?.data?.error ?? 'Login failed'),
   });
 
@@ -62,10 +80,10 @@ export function LoginPage() {
         )}
         <div className="space-y-2">
           {providers.data?.google && (
-            <a href="/auth/google/start" className={buttonClass('secondary', 'md', 'w-full')}>Sign in with Google</a>
+            <a href={`/auth/google/start${nextSuffix}`} className={buttonClass('secondary', 'md', 'w-full')}>Sign in with Google</a>
           )}
           {providers.data?.entra && (
-            <a href="/auth/entra/start" className={buttonClass('secondary', 'md', 'w-full')}>Sign in with Microsoft</a>
+            <a href={`/auth/entra/start${nextSuffix}`} className={buttonClass('secondary', 'md', 'w-full')}>Sign in with Microsoft</a>
           )}
         </div>
       </div>

@@ -8,8 +8,9 @@ import type { HubDb } from '../db/types';
 import { openPgMemDb, __migrateForTest } from '../db/postgres';
 
 const ADDED: Record<string, string[]> = {
-  auth_config: ['google_hosted_domains', 'join_mode', 'entra_required_role'],
+  auth_config: ['google_hosted_domains', 'join_mode', 'entra_required_role', 'self_enroll_ttl_days'],
   users: ['join_source'],
+  api_keys: ['user_id', 'expires_at'],
 };
 
 async function columnsOf(db: HubDb, table: string): Promise<string[]> {
@@ -42,7 +43,7 @@ function withStaleColumnProbe(db: HubDb): HubDb {
     close: () => db.close(),
     all: async <T>(sql: string, params?: any) => {
       const rows = await db.all<T>(sql, params);
-      if (!/information_schema\.columns/.test(sql) || !/'(auth_config|users)'/.test(sql)) return rows;
+      if (!/information_schema\.columns/.test(sql) || !/'(auth_config|users|api_keys)'/.test(sql)) return rows;
       return rows.filter(r => !hidden.has((r as { column_name: string }).column_name));
     },
   };

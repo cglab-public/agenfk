@@ -92,9 +92,13 @@ interface AuthConfigRow {
   google_hosted_domains: string | null;
   join_mode: string;
   entra_required_role: string | null;
+  self_enroll_ttl_days?: number | null;
 }
 
 export const JOIN_MODES = ['off', 'auto'] as const;
+const MIN_SELF_ENROLL_TTL_DAYS = 1;
+const MAX_SELF_ENROLL_TTL_DAYS = 365;
+const DEFAULT_SELF_ENROLL_TTL_DAYS = 30;
 /** An Entra app role value as the manifest allows it: no whitespace. */
 const APP_ROLE_VALUE = /^[^\s]{1,120}$/;
 
@@ -118,6 +122,7 @@ function publicAuthConfig(row: AuthConfigRow) {
       requiredRole: row.entra_required_role ?? null,
     },
     joinMode: row.join_mode,
+    selfEnrollTtlDays: Number(row.self_enroll_ttl_days ?? DEFAULT_SELF_ENROLL_TTL_DAYS),
     emailAllowlist: parseStoredList(row.email_allowlist) ?? [],
     emailAllowlistUnreadable: parseStoredList(row.email_allowlist) === null,
   };
@@ -302,6 +307,13 @@ export function adminRouter(ctx: HubServerContext): Router {
       }
       setField('entra_required_role', role || null);
     }
+    if (b.selfEnrollTtlDays !== undefined) {
+      const days = Number(b.selfEnrollTtlDays);
+      if (!Number.isInteger(days) || days < MIN_SELF_ENROLL_TTL_DAYS || days > MAX_SELF_ENROLL_TTL_DAYS) {
+        return res.status(400).json({ error: `Re-sign-in window must be a whole number of days between ${MIN_SELF_ENROLL_TTL_DAYS} and ${MAX_SELF_ENROLL_TTL_DAYS}` });
+      }
+      setField('self_enroll_ttl_days', days);
+    }
 
     if (updates.length === 0) return res.status(400).json({ error: 'No fields to update' });
     // The app role is what keeps automatic join closed when the enterprise
@@ -360,9 +372,16 @@ export function adminRouter(ctx: HubServerContext): Router {
   // ── API keys (installation tokens) ───────────────────────────────────────
   router.get('/api-keys', guard, asyncRoute(async (req: Request, res: Response) => {
     const rows = await ctx.db.all<any>(
-      'SELECT token_hash, label, created_at, revoked_at, installation_id, os_user, git_name, git_email FROM api_keys WHERE org_id = ? ORDER BY created_at DESC',
+      `SELECT k.token_hash, k.label, k.created_at, k.revoked_at, k.installation_id,
+              k.os_user, k.git_name, k.git_email, k.user_id, k.expires_at,
+              u.email AS member_email
+         FROM api_keys k
+         LEFT JOIN users u ON u.id = k.user_id
+        WHERE k.org_id = ?
+        ORDER BY k.created_at DESC`,
       [req.session!.orgId],
     );
+    const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
     res.json(rows.map(r => ({
       tokenHashPreview: r.token_hash.slice(0, 8),
       label: r.label,
@@ -372,6 +391,9 @@ export function adminRouter(ctx: HubServerContext): Router {
       osUser: r.os_user ?? null,
       gitName: r.git_name ?? null,
       gitEmail: r.git_email ?? null,
+      userId: r.user_id ?? null,
+      memberEmail: r.member_email ?? null,
+      expiresAt: iso(r.expires_at),
     })));
   }));
 
@@ -491,11 +513,17 @@ export function adminRouter(ctx: HubServerContext): Router {
       const r = await ctx.db.run(
         `UPDATE api_keys SET revoked_at = datetime('now')
           WHERE org_id = ? AND revoked_at IS NULL
-            AND installation_id IN (
-              SELECT id FROM installations
-               WHERE org_id = ? AND lower(git_email) = ?
+            AND (
+              installation_id IN (
+                SELECT id FROM installations
+                 WHERE org_id = ? AND lower(git_email) = ?
+              )
+              OR user_id IN (
+                SELECT id FROM users
+                 WHERE org_id = ? AND lower(email) = ?
+              )
             )`,
-        [orgId, orgId, userKey],
+        [orgId, orgId, userKey, orgId, userKey],
       );
       revokedApiKeys = r.changes;
       await purgeRevokedJiraConnections(ctx.db, orgId);
@@ -1611,8 +1639,19 @@ export function adminRouter(ctx: HubServerContext): Router {
       where += ` AND ${NOT_LAST_ACTIVE_ADMIN}`;
       params.push(orgId, req.params.id);
     }
-    const result = await ctx.db.run(`UPDATE users SET ${sets.join(', ')} WHERE ${where}`, params);
-    if (result.changes === 0) {
+    let updated = 0;
+    await ctx.db.transaction(async () => {
+      const result = await ctx.db.run(`UPDATE users SET ${sets.join(', ')} WHERE ${where}`, params);
+      updated = result.changes;
+      if (updated > 0 && (active === false || resetSignIn === true)) {
+        await ctx.db.run(
+          "UPDATE api_keys SET revoked_at = datetime('now') WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL",
+          [orgId, req.params.id],
+        );
+        await purgeRevokedJiraConnections(ctx.db, orgId);
+      }
+    });
+    if (updated === 0) {
       const exists = await ctx.db.get('SELECT id FROM users WHERE id = ? AND org_id = ?', [req.params.id, orgId]);
       if (!exists) return res.status(404).json({ error: 'User not found' });
       return res.status(409).json({ error: LAST_ADMIN_ERROR });
@@ -1624,11 +1663,22 @@ export function adminRouter(ctx: HubServerContext): Router {
     if (req.session!.userId === req.params.id) return res.status(400).json({ error: 'Cannot delete the signed-in user' });
     const orgId = req.session!.orgId;
     if (await removalStrandsSignIn(orgId, String(req.params.id))) return res.status(409).json({ error: STRANDS_SIGN_IN });
-    const result = await ctx.db.run(
-      `DELETE FROM users WHERE id = ? AND org_id = ? AND ${NOT_LAST_ACTIVE_ADMIN}`,
-      [req.params.id, orgId, orgId, req.params.id],
-    );
-    if (result.changes === 0) {
+    let deleted = 0;
+    await ctx.db.transaction(async () => {
+      const result = await ctx.db.run(
+        `DELETE FROM users WHERE id = ? AND org_id = ? AND ${NOT_LAST_ACTIVE_ADMIN}`,
+        [req.params.id, orgId, orgId, req.params.id],
+      );
+      deleted = result.changes;
+      if (deleted > 0) {
+        await ctx.db.run(
+          "UPDATE api_keys SET revoked_at = datetime('now') WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL",
+          [orgId, req.params.id],
+        );
+        await purgeRevokedJiraConnections(ctx.db, orgId);
+      }
+    });
+    if (deleted === 0) {
       const exists = await ctx.db.get('SELECT id FROM users WHERE id = ? AND org_id = ?', [req.params.id, orgId]);
       if (!exists) return res.status(404).json({ error: 'User not found' });
       return res.status(409).json({ error: LAST_ADMIN_ERROR });

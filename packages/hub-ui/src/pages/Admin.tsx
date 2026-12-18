@@ -83,6 +83,7 @@ interface AuthConfig {
   emailAllowlist: string[];
   emailAllowlistUnreadable?: boolean;
   joinMode?: 'off' | 'auto';
+  selfEnrollTtlDays?: number;
 }
 
 const inputCls = controlClass;
@@ -195,6 +196,21 @@ export function AdminAuth() {
             <option value="off">Off: only invited people sign in</option>
             <option value="auto">Automatic: first sign-in creates a viewer</option>
           </select>
+        </Field>
+        <Field label="Re-sign-in window (days)" className="mt-3">
+          <input
+            type="number"
+            min={1}
+            max={365}
+            className={`${inputCls} w-32 font-mono`}
+            value={c.selfEnrollTtlDays ?? 30}
+            onChange={(e) => {
+              const raw = e.target.value.trim();
+              if (!raw) return;
+              const n = Number(raw);
+              if (Number.isFinite(n)) setDraft({ ...draft, selfEnrollTtlDays: n });
+            }}
+          />
         </Field>
         {c.joinMode === 'auto' && c.googleEnabled && (c.google.hostedDomains ?? []).length === 0 && (
           <p role="status" className="mt-2 text-small text-status-warn-text">Google creates nobody until a Workspace domain is set: without one, any Google account would pass.</p>

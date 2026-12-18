@@ -7,7 +7,40 @@ import { SessionPayload } from '../types.js';
 import { recordAudit } from '../services/configAudit.js';
 
 export const OAUTH_STATE_COOKIE = 'agenfk_hub_oauth_state';
+export const OAUTH_NEXT_COOKIE = 'agenfk_hub_oauth_next';
 export const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Validate a relative return-to path (e.g. `/connect?mode=loopback&...`) so
+ * SSO callbacks can send a freshly signed-in member back to self-enrollment
+ * without ever opening a redirect to another origin.
+ */
+export function sanitizeReturnTo(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  if (raw.length === 0 || raw.length > 2048) return null;
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) return null;
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null;
+  return raw;
+}
+
+export function setOAuthNext(res: Response, next: unknown): void {
+  const safe = sanitizeReturnTo(next);
+  if (!safe) {
+    res.clearCookie(OAUTH_NEXT_COOKIE, { path: '/' });
+    return;
+  }
+  res.cookie(OAUTH_NEXT_COOKIE, safe, {
+    httpOnly: true, sameSite: 'lax', secure: cookieSecure(res.req),
+    maxAge: OAUTH_STATE_TTL_MS, path: '/',
+  });
+}
+
+export function consumeOAuthNext(req: Request, res: Response): string {
+  const raw = req.cookies?.[OAUTH_NEXT_COOKIE];
+  res.clearCookie(OAUTH_NEXT_COOKIE, { path: '/' });
+  return sanitizeReturnTo(raw) ?? '/';
+}
 
 export interface AllowlistResult { allowed: boolean; reason?: string }
 

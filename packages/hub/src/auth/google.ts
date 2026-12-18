@@ -3,7 +3,7 @@ import { requestOrigin } from '../util/publicUrl.js';
 import axios from 'axios';
 import { HubServerContext } from '../server.js';
 import { decryptSecret } from '../crypto.js';
-import { checkEmailAllowlist, checkHostedDomain, completeSsoLogin, createSsoMember, findInvitedSsoUser, issueOAuthState, parseStoredList, ssoRefusal, verifyOAuthState } from './oauth.js';
+import { checkEmailAllowlist, checkHostedDomain, completeSsoLogin, consumeOAuthNext, createSsoMember, findInvitedSsoUser, issueOAuthState, parseStoredList, setOAuthNext, ssoRefusal, verifyOAuthState } from './oauth.js';
 import { rateLimit } from '../util/rateLimit.js';
 import { asyncRoute } from '../util/asyncRoute.js';
 
@@ -43,6 +43,7 @@ export function googleRouter(ctx: HubServerContext): Router {
       return res.status(404).json({ error: 'Google sign-in is not enabled' });
     }
     const state = issueOAuthState(res);
+    setOAuthNext(res, req.query.next);
     const url = new URL(GOOGLE_AUTH);
     url.searchParams.set('client_id', cfg.google_client_id);
     url.searchParams.set('redirect_uri', callbackUrl(req));
@@ -107,7 +108,7 @@ export function googleRouter(ctx: HubServerContext): Router {
     const { user } = found;
     if (!user.active) return res.status(403).json({ error: 'Account is deactivated' });
     await completeSsoLogin(ctx.db, res, user, ctx.config.sessionSecret);
-    res.redirect('/');
+    res.redirect(consumeOAuthNext(req, res));
   }));
 
   return router;

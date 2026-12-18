@@ -23,7 +23,9 @@ const SCHEMA_PG = `
     installation_id TEXT,
     os_user TEXT,
     git_name TEXT,
-    git_email TEXT
+    git_email TEXT,
+    user_id TEXT,
+    expires_at TIMESTAMPTZ
   );
 
   -- agenfk_version + agenfk_version_updated_at added in Story 7 of EPIC 541c12b3.
@@ -119,6 +121,23 @@ const SCHEMA_PG = `
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE INDEX IF NOT EXISTS idx_device_codes_user_code ON device_codes(user_code);
+
+  -- Loopback PKCE self-enrollment grants (INFRA-463, phase 2). See sqlite.ts.
+  CREATE TABLE IF NOT EXISTS enroll_grants (
+    code_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    installation_id TEXT NOT NULL,
+    os_user TEXT,
+    git_name TEXT,
+    git_email TEXT,
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE INDEX IF NOT EXISTS idx_enroll_grants_expires ON enroll_grants(expires_at);
 
   -- Admin CLI sign-in (CGLAB-702). A code the CLI starts and a signed-in admin
   -- approves in the browser; kept apart from device_codes so an admin code can
@@ -332,7 +351,8 @@ const SCHEMA_PG = `
     email_allowlist TEXT,
     google_hosted_domains TEXT,
     join_mode TEXT NOT NULL DEFAULT 'off',
-    entra_required_role TEXT
+    entra_required_role TEXT,
+    self_enroll_ttl_days INTEGER NOT NULL DEFAULT 30
   );
 
   -- Per-org registry choice (CGLAB-138). Mirrors the SQLite table; see the
@@ -1201,6 +1221,14 @@ async function migrate(adapter: HubDb): Promise<void> {
   if (!akHave.has('os_user'))         await adapter.exec("ALTER TABLE api_keys ADD COLUMN os_user TEXT");
   if (!akHave.has('git_name'))        await adapter.exec("ALTER TABLE api_keys ADD COLUMN git_name TEXT");
   if (!akHave.has('git_email'))       await adapter.exec("ALTER TABLE api_keys ADD COLUMN git_email TEXT");
+  if (!akHave.has('user_id'))         await adapter.exec("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS user_id TEXT");
+  if (!akHave.has('expires_at'))      await adapter.exec("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ");
+  const apiKeysUserIndex = 'CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys (org_id, user_id)';
+  try { await adapter.exec(apiKeysUserIndex); }
+  catch {
+    // Two hub tasks starting together can race on the catalog; a retry sees the index.
+    await adapter.exec(apiKeysUserIndex);
+  }
 
   // auth_config.google_hosted_domains: the Workspace domains a Google sign-in's
   // hd claim must match (INFRA-463, phase 0).
@@ -1209,15 +1237,20 @@ async function migrate(adapter: HubDb): Promise<void> {
   const acCols = await adapter.all<{ column_name: string }>(
     "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='auth_config'"
   );
-  if (!new Set(acCols.map(c => c.column_name)).has('google_hosted_domains')) {
+  const acHave = new Set(acCols.map(c => c.column_name));
+  if (!acHave.has('google_hosted_domains')) {
     await adapter.exec("ALTER TABLE auth_config ADD COLUMN IF NOT EXISTS google_hosted_domains TEXT");
   }
   // auth_config.join_mode and entra_required_role (INFRA-463, phase 1a).
-  if (!new Set(acCols.map(c => c.column_name)).has('join_mode')) {
+  if (!acHave.has('join_mode')) {
     await adapter.exec("ALTER TABLE auth_config ADD COLUMN IF NOT EXISTS join_mode TEXT NOT NULL DEFAULT 'off'");
   }
-  if (!new Set(acCols.map(c => c.column_name)).has('entra_required_role')) {
+  if (!acHave.has('entra_required_role')) {
     await adapter.exec("ALTER TABLE auth_config ADD COLUMN IF NOT EXISTS entra_required_role TEXT");
+  }
+  // auth_config.self_enroll_ttl_days (INFRA-463, phase 2).
+  if (!acHave.has('self_enroll_ttl_days')) {
+    await adapter.exec("ALTER TABLE auth_config ADD COLUMN IF NOT EXISTS self_enroll_ttl_days INTEGER NOT NULL DEFAULT 30");
   }
   // Case-insensitive email uniqueness, as in db/sqlite.ts.
   const emailIndex = 'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (lower(email))';
