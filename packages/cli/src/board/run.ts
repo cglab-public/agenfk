@@ -1,5 +1,5 @@
 /**
- * GH-458 — `agenfk board`: the terminal side. Owns the TTY (alternate screen,
+ * GH-458 — `agenfk ui --terminal`: the terminal side. Owns the TTY (alternate screen,
  * raw keys, resize) and the server (REST for data, Socket.io for changes); the
  * pure parts are model / render / keys / source.
  */
@@ -76,7 +76,7 @@ export async function runBoard(opts: RunBoardOptions): Promise<void> {
 
   const connect = (): SocketLike | null => {
     try {
-      // Loaded lazily: `agenfk board --once` and every other command never pay for it.
+      // Loaded lazily: a piped board and every other command never pay for it.
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const { io } = require('socket.io-client');
       return io(opts.apiUrl, { transports: ['websocket'], reconnection: true, reconnectionDelayMax: 10_000 });
