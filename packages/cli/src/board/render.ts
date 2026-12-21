@@ -9,6 +9,7 @@
 import chalk from 'chalk';
 import type { Board, BoardItem, BoardColumn } from './model';
 import type { BoardView } from './keys';
+import { textOn } from './colors';
 
 export const WIDE_MIN = 80;
 /** Narrowest column worth laying side by side: type, id and ~14 characters of title. */
@@ -212,7 +213,7 @@ function renderWide(board: Board, view: BoardView, width: number, bodyH: number,
   if (!open.length) return [];
   const sep = chalk.gray('│');
   const colW = Math.floor((width - (open.length - 1)) / open.length);
-  const lines: string[] = [open.map(({ c }) => pad(chalk.bold(cut(heading(c), colW)), colW)).join(sep)];
+  const lines: string[] = [open.map(({ c }) => pad(chalk.hex(c.color).bold(cut(heading(c), colW)), colW)).join(sep)];
   const rowsH = bodyH - 1;
   const starts = open.map(({ c, i }) => (i === view.col ? scrollStart(view.row, c.rows.length, rowsH) : 0));
   for (let r = 0; r < rowsH; r++) {
@@ -235,7 +236,7 @@ function renderStacked(board: Board, view: BoardView, width: number, bodyH: numb
   let selLine = 0;
   for (const [i, c] of board.columns.entries()) {
     if (c.collapsed) continue;
-    all.push(chalk.bold(take(`── ${heading(c)} ${'─'.repeat(width)}`, width)));
+    all.push(chalk.hex(c.color).bold(take(`── ${heading(c)} ${'─'.repeat(width)}`, width)));
     if (!c.rows.length) all.push(chalk.gray(cut('  (empty)', width)));
     for (const [r, row] of c.rows.entries()) {
       const line = cardLine(row.item, row.depth, width, !!live?.has(row.item.id));
@@ -297,15 +298,11 @@ function renderCompact(board: Board, view: BoardView, opts: RenderOptions): stri
 
 /* ------------------------------------------------------------------ tiles */
 
-/** Column accents, in flow order. */
-const ACCENTS: Array<{ bar: (s: string) => string; fg: (s: string) => string }> = [
-  { bar: chalk.bgBlue.whiteBright.bold, fg: chalk.blueBright },
-  { bar: chalk.bgMagenta.whiteBright.bold, fg: chalk.magentaBright },
-  { bar: chalk.bgCyan.black.bold, fg: chalk.cyanBright },
-  { bar: chalk.bgYellow.black.bold, fg: chalk.yellowBright },
-  { bar: chalk.bgGreen.black.bold, fg: chalk.greenBright },
-  { bar: chalk.bgRed.whiteBright.bold, fg: chalk.redBright },
-];
+/** A column's accent from its step colour (colors.ts): a filled bar, and the selected tile's border. */
+function accentOf(c: BoardColumn): { bar: (s: string) => string; fg: (s: string) => string } {
+  const text = textOn(c.color) === 'black' ? chalk.black : chalk.whiteBright;
+  return { bar: s => chalk.bgHex(c.color)(text.bold(s)), fg: chalk.hex(c.color) };
+}
 const BADGE: Record<string, (s: string) => string> = {
   E: chalk.bgMagenta.whiteBright.bold,
   S: chalk.bgBlue.whiteBright.bold,
@@ -358,11 +355,11 @@ function fitCells(line: string, width: number): string {
   return take(stripAnsi(line), width);
 }
 
-function columnBar(c: BoardColumn, accentIdx: number, width: number): string {
+function columnBar(c: BoardColumn, width: number): string {
   const label = ` ${cut(clean(c.label), Math.max(1, width - 6))}`;
   const count = `${c.count} `;
   const gap = Math.max(1, width - cellWidth(label) - cellWidth(count));
-  return ACCENTS[accentIdx % ACCENTS.length].bar(fitCells(label + ' '.repeat(gap) + count, width));
+  return accentOf(c).bar(fitCells(label + ' '.repeat(gap) + count, width));
 }
 
 const FOOTER_KEYS: Array<[string, string, string]> = [
@@ -459,10 +456,10 @@ function layoutTiles(board: Board, view: BoardView, opts: RenderOptions): Layout
     const colW = open.length ? Math.floor((width - (open.length - 1)) / open.length) : width;
     const bodyY = head.length;
     if (width >= WIDE_MIN && colW >= MIN_TILE_COLUMN) {
-      body.push(open.map(({ c, i }) => columnBar(c, i, colW)).join(' '));
+      body.push(open.map(({ c, i }) => columnBar(c, colW)).join(' '));
       const rowsH = bodyH - 1;
       const cols = open.map(({ c, i }) => {
-        const t = columnTiles(c, i, view, colW, ACCENTS[i % ACCENTS.length].fg, opts);
+        const t = columnTiles(c, i, view, colW, accentOf(c).fg, opts);
         const sel = i === view.col ? t.blocks.find(b => b.row === view.row) : undefined;
         const start = sel ? windowStart(sel.start, sel.end, t.lines.length, rowsH) : 0;
         return { ...t, start };
@@ -484,8 +481,8 @@ function layoutTiles(board: Board, view: BoardView, opts: RenderOptions): Layout
       const blocks: Array<TileBlock & { col: number }> = [];
       let sel: TileBlock | undefined;
       for (const { c, i } of open) {
-        all.push(columnBar(c, i, width));
-        const t = columnTiles(c, i, view, width, ACCENTS[i % ACCENTS.length].fg, opts);
+        all.push(columnBar(c, width));
+        const t = columnTiles(c, i, view, width, accentOf(c).fg, opts);
         for (const b of t.blocks) {
           const moved = { ...b, start: b.start + all.length, end: b.end + all.length, col: i };
           blocks.push(moved);
