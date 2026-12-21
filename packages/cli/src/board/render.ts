@@ -177,7 +177,7 @@ export interface RenderOptions {
 const HELP = 'q quit · ↑↓←→ move · ⏎ details · o open · / filter · a all · p project';
 
 function topLine(opts: RenderOptions): string {
-  const left = `agenfk board${opts.title ? ` · ${clean(opts.title)}` : ''}`;
+  const left = `agenfk ui${opts.title ? ` · ${clean(opts.title)}` : ''}`;
   const right = opts.status ? clean(opts.status) : '';
   const room = opts.width - cellWidth(right) - 1;
   if (!right || room < 10) return chalk.bold(cut(left, opts.width));

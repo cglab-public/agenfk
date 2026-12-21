@@ -341,17 +341,17 @@ describe('herdr launch', () => {
 
   const env = { HERDR_PANE_ID: 'w4A:p1', HERDR_SOCKET_PATH: '/tmp/s', HERDR_WORKSPACE_ID: 'w4A' };
 
-  it('side: splits the current pane to the right and runs the board in the new pane', () => {
+  it('pane: splits the current pane to the right and runs the board in the new pane', () => {
     const calls: string[][] = [];
     const run = (args: string[]) => {
       calls.push(args);
       return args[1] === 'split' ? JSON.stringify({ result: { pane: { pane_id: 'w4A:p9' } } }) : '{}';
     };
-    const pane = launchInHerdr('side', env, ['agenfk', 'board', '--project', 'p1'], { cwd: '/repo', run });
+    const pane = launchInHerdr('pane', env, ['agenfk', 'ui', '--terminal', '--project', 'p1'], { cwd: '/repo', run });
     expect(pane).toBe('w4A:p9');
     // herdr's --ratio is the share the ORIGINAL pane keeps (measured: 0.35 gave the new pane 65%).
     expect(calls[0]).toEqual(['pane', 'split', 'w4A:p1', '--direction', 'right', '--ratio', '0.65', '--cwd', '/repo', '--focus']);
-    expect(calls[calls.length - 1]).toEqual(['pane', 'run', 'w4A:p9', 'clear; agenfk board --project p1']);
+    expect(calls[calls.length - 1]).toEqual(['pane', 'run', 'w4A:p9', 'clear; agenfk ui --terminal --project p1']);
   });
 
   it('tab: creates a labelled tab in the CURRENT workspace (herdr defaults to another one) and runs the board in it', () => {
@@ -360,16 +360,16 @@ describe('herdr launch', () => {
       calls.push(args);
       return args[1] === 'create' ? JSON.stringify({ result: { root_pane: { pane_id: 'w4A:p7' }, tab: { tab_id: 'w4A:t3' } } }) : '{}';
     };
-    expect(launchInHerdr('tab', env, ['agenfk', 'board'], { cwd: '/repo', run })).toBe('w4A:p7');
-    expect(calls[0]).toEqual(['tab', 'create', '--workspace', 'w4A', '--label', 'agenfk board', '--cwd', '/repo', '--focus']);
-    expect(calls[calls.length - 1]).toEqual(['pane', 'run', 'w4A:p7', 'clear; agenfk board']);
+    expect(launchInHerdr('tab', env, ['agenfk', 'ui', '--terminal'], { cwd: '/repo', run })).toBe('w4A:p7');
+    expect(calls[0]).toEqual(['tab', 'create', '--workspace', 'w4A', '--label', 'agenfk ui', '--cwd', '/repo', '--focus']);
+    expect(calls[calls.length - 1]).toEqual(['pane', 'run', 'w4A:p7', 'clear; agenfk ui --terminal']);
   });
 
   it('quotes arguments so a project name with spaces or quotes survives the shell in the pane', () => {
     const calls: string[][] = [];
     const run = (args: string[]) => { calls.push(args); return JSON.stringify({ result: { pane: { pane_id: 'x' } } }); };
-    launchInHerdr('side', env, ['agenfk', 'board', '--filter', "it's a test"], { cwd: '/repo', run });
-    expect(calls[calls.length - 1][3]).toBe(`clear; agenfk board --filter 'it'\\''s a test'`);
+    launchInHerdr('pane', env, ['agenfk', 'ui', '--terminal', '--filter', "it's a test"], { cwd: '/repo', run });
+    expect(calls[calls.length - 1][3]).toBe(`clear; agenfk ui --terminal --filter 'it'\\''s a test'`);
   });
 
   it('types the command only once the new shell has RUN a probe, re-probing until it does', () => {
@@ -380,7 +380,7 @@ describe('herdr launch', () => {
       if (args[1] === 'wait-output' && ++waits < 3) throw new Error('timeout');
       return JSON.stringify({ result: { pane: { pane_id: 'p' } } });
     };
-    launchInHerdr('side', env, ['agenfk', 'board'], { cwd: '/r', run });
+    launchInHerdr('pane', env, ['agenfk', 'ui', '--terminal'], { cwd: '/r', run });
     expect(calls.map(c => c[1])).toEqual(['split', 'run', 'wait-output', 'run', 'wait-output', 'run', 'wait-output', 'run']);
     // The probe's typed text must NOT match what is waited for; only its output does.
     const probe = calls[1][3];
@@ -388,7 +388,7 @@ describe('herdr launch', () => {
     expect(probe).toBe('echo __agenfk""_board_ready');
     expect(pattern.test(`❯ ${probe}`)).toBe(false);
     expect(pattern.test(`❯ ${probe}\n__agenfk_board_ready\n❯ `)).toBe(true);
-    expect(calls[7][3]).toBe('clear; agenfk board');
+    expect(calls[7][3]).toBe('clear; agenfk ui --terminal');
   });
 
   it('still types the command when the shell never answers the probes', () => {
@@ -398,17 +398,17 @@ describe('herdr launch', () => {
       if (args[1] === 'wait-output') throw new Error('timeout');
       return JSON.stringify({ result: { pane: { pane_id: 'p' } } });
     };
-    launchInHerdr('side', env, ['agenfk', 'board'], { cwd: '/r', run, attempts: 2 });
+    launchInHerdr('pane', env, ['agenfk', 'ui', '--terminal'], { cwd: '/r', run, attempts: 2 });
     expect(calls.map(c => c[1])).toEqual(['split', 'run', 'wait-output', 'run', 'wait-output', 'run']);
-    expect(calls[5][3]).toBe('clear; agenfk board');
+    expect(calls[5][3]).toBe('clear; agenfk ui --terminal');
   });
 
   it('throws a readable error when herdr returns no pane id', () => {
-    expect(() => launchInHerdr('side', env, ['agenfk', 'board'], { cwd: '/r', run: () => '{"error":"nope"}' })).toThrow(/herdr/i);
+    expect(() => launchInHerdr('pane', env, ['agenfk', 'ui', '--terminal'], { cwd: '/r', run: () => '{"error":"nope"}' })).toThrow(/herdr/i);
   });
 
   it('refuses outside herdr', () => {
-    expect(() => launchInHerdr('side', {}, ['agenfk', 'board'], { cwd: '/r', run: () => '' })).toThrow(/not inside herdr/i);
+    expect(() => launchInHerdr('pane', {}, ['agenfk', 'ui', '--terminal'], { cwd: '/r', run: () => '' })).toThrow(/not inside herdr/i);
   });
 });
 

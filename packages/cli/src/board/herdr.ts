@@ -1,6 +1,6 @@
 /**
  * GH-458 — open the terminal board beside the agent in herdr: a split to the
- * right of the current pane (`side`) or a new tab (`tab`).
+ * right of the current pane (`pane`) or a new tab (`tab`).
  *
  * Shapes probed against herdr's socket CLI: `pane split` answers
  * `{result:{pane:{pane_id}}}`, `tab create` answers
@@ -10,7 +10,7 @@
  */
 import { execFileSync } from 'child_process';
 
-export type HerdrMode = 'side' | 'tab';
+export type HerdrMode = 'pane' | 'tab';
 
 type Env = Record<string, string | undefined>;
 
@@ -28,7 +28,7 @@ export interface HerdrLaunchOptions {
   cwd: string;
   /** Runs `herdr <args>` and returns its stdout. */
   run?: (args: string[]) => string;
-  /** Share of the width the current pane keeps (side mode). */
+  /** Share of the width the current pane keeps (pane mode). */
   ratio?: number;
   /** Readiness probes before typing the command anyway. */
   attempts?: number;
@@ -80,14 +80,14 @@ export function launchInHerdr(mode: HerdrMode, env: Env, command: string[], opts
   if (!inHerdr(env)) throw new Error('Not inside herdr (HERDR_PANE_ID / HERDR_SOCKET_PATH are not set).');
   const run = opts.run ?? defaultRun(env);
   let pane: string;
-  if (mode === 'side') {
+  if (mode === 'pane') {
     // herdr's ratio is the share the ORIGINAL pane keeps: 0.65 leaves the board ~35%.
     const ratio = String(opts.ratio ?? 0.65);
     pane = paneIdFrom(run(['pane', 'split', env.HERDR_PANE_ID!, '--direction', 'right', '--ratio', ratio, '--cwd', opts.cwd, '--focus']), 'pane');
   } else {
     const args = ['tab', 'create'];
     if (env.HERDR_WORKSPACE_ID) args.push('--workspace', env.HERDR_WORKSPACE_ID);
-    args.push('--label', 'agenfk board', '--cwd', opts.cwd, '--focus');
+    args.push('--label', 'agenfk ui', '--cwd', opts.cwd, '--focus');
     pane = paneIdFrom(run(args), 'root_pane');
   }
   waitForShell(run, pane, opts.attempts ?? 6);
