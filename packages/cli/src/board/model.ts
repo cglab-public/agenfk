@@ -5,6 +5,7 @@
  * custom flow (DISCOVERY, CREATE_UNIT_TESTS, ...) shows its own steps rather
  * than the default five.
  */
+import { stepColor } from './colors';
 
 export interface BoardItem {
   id: string;
@@ -23,6 +24,8 @@ export interface BoardStep {
   order?: number;
   isAnchor?: boolean;
   isSpecial?: boolean;
+  /** The flow author's hex colour for the step, if any. */
+  color?: string;
 }
 
 export interface BoardFlow {
@@ -37,6 +40,8 @@ export interface BoardRow {
 export interface BoardColumn {
   name: string;
   label: string;
+  /** `#rrggbb`, chosen as the web board chooses it (see colors.ts). */
+  color: string;
   /** An anchor step (TODO, DONE) shown only as a count. */
   collapsed: boolean;
   /** Cards in the column after filtering, collapsed or not. */
@@ -116,12 +121,12 @@ export function buildBoard(flow: BoardFlow, items: BoardItem[], opts: BuildOptio
   const columns: BoardColumn[] = steps.map(s => {
     const its = byStatus.get(s.name) ?? [];
     const collapsed = !!(s.isAnchor || s.isSpecial) && !opts.showAnchors;
-    return { name: s.name, label: s.label || s.name, collapsed, count: its.length, rows: collapsed ? [] : nest(its) };
+    return { name: s.name, label: s.label || s.name, color: stepColor(s.name, s.color), collapsed, count: its.length, rows: collapsed ? [] : nest(its) };
   });
 
   const held = byStatus.get(HELD_COLUMN);
   if (held?.length) {
-    columns.push({ name: HELD_COLUMN, label: 'Paused / Blocked', collapsed: false, count: held.length, rows: nest(held) });
+    columns.push({ name: HELD_COLUMN, label: 'Paused / Blocked', color: stepColor('PAUSED'), collapsed: false, count: held.length, rows: nest(held) });
   }
   return { columns };
 }
