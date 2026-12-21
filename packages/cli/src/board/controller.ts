@@ -31,7 +31,10 @@ export interface BoardController {
   /** Advance the live spinner; repaints only when something is live. */
   tick(): void;
   input(chunk: string): void;
+  /** Repaint what changed since the last frame (nothing, when nothing did). */
   paint(): void;
+  /** Repaint the whole screen, whatever the last frame was. */
+  repaintAll(): void;
   /** After this nothing is written, whatever answers arrive later. */
   close(): void;
 }
@@ -85,6 +88,8 @@ export function createBoardController(io: BoardControllerIO): BoardController {
   let closed = false;
   let live: ReadonlySet<string> = new Set();
   let frame = 0;
+  /** What is on screen now, to rewrite only the lines that change. */
+  let shown: { lines: string[]; width: number; height: number } | null = null;
 
   const rebuild = () => {
     board = buildBoard(data.flow, data.items, { filter: view.filter, showAnchors: view.showAnchors });
@@ -99,9 +104,28 @@ export function createBoardController(io: BoardControllerIO): BoardController {
     if (details) view = { ...view, detailScroll: Math.min(view.detailScroll, Math.max(0, details.length - (height - 3))) };
     const layout = layoutBoard(board, view, { width, height, title, status, details, loading: !loaded, style: 'tiles', liveIds: live, liveFrame: SPINNER[frame % SPINNER.length] });
     hits = layout.hits;
+    const lines = layout.lines;
     // Erase each line BEFORE drawing it: after a full-width line the cursor
     // waits on the last column, and an erase-to-end there wipes that last cell.
-    io.write('\u001b[H' + layout.lines.map(l => '\u001b[2K' + l).join('\r\n') + '\u001b[J');
+    let out: string;
+    if (!shown || shown.width !== width || shown.height !== height) {
+      out = '\u001b[H' + lines.map(l => '\u001b[2K' + l).join('\r\n') + '\u001b[J';
+    } else {
+      // Only the lines that changed: rewriting every line on each key, socket
+      // update and spinner tick made the screen flicker.
+      out = '';
+      lines.forEach((l, i) => { if (l !== shown!.lines[i]) out += `\u001b[${i + 1};1H\u001b[2K` + l; });
+      if (lines.length < shown.lines.length) out += `\u001b[${lines.length + 1};1H\u001b[J`;
+    }
+    shown = { lines, width, height };
+    if (!out) return;
+    // Synchronized output: the terminal shows the frame at once, never half drawn.
+    io.write('\u001b[?2026h' + out + '\u001b[?2026l');
+  }
+
+  function repaintAll() {
+    shown = null;
+    paint();
   }
 
   async function showDetails(itemId: string) {
@@ -178,6 +202,7 @@ export function createBoardController(io: BoardControllerIO): BoardController {
       paint();
     },
     paint,
+    repaintAll,
     close() { closed = true; },
   };
 }

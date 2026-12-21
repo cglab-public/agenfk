@@ -134,7 +134,7 @@ export async function runBoard(opts: RunBoardOptions): Promise<void> {
   let done!: () => void;
   const finished = new Promise<void>(r => { done = r; });
   const onData = (buf: Buffer) => ctl.input(buf.toString('utf8'));
-  const onResize = () => ctl.paint();
+  const onResize = () => ctl.repaintAll();
   // Mouse: button presses and the wheel (1000), reported as SGR coordinates (1006).
   const MOUSE_ON = '\u001b[?1000h\u001b[?1006h';
   const MOUSE_OFF = '\u001b[?1006l\u001b[?1000l';
