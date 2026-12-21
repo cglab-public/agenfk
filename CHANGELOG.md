@@ -2,6 +2,17 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.8] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.7: everything in 2.2.0-beta.1 to 2.2.0-beta.7, plus the changes below.
+
+**CLI: the terminal board**
+
+- **It is `agenfk ui --terminal` only (#458, #461).** `agenfk board` from 2.2.0-beta.7 is removed. `agenfk ui --terminal` shows the board in the current terminal, also inside herdr. `agenfk ui --terminal tab` opens it in a new tab of the current herdr workspace, and `agenfk ui --terminal pane` in a side pane of the current tab (the herdr mode `side` is now `pane`). `--project` and `--open <id>` still apply. Piped, it prints the board once, so `--once` is gone.
+- **↑/↓ and the mouse wheel walk every card (#462).** At a column's last card they go on into the next column with cards, so the stacked layout of a narrow pane scrolls as one list.
+- **No more flicker (#462).** A repaint writes only the lines that changed, inside one synchronized frame, and nothing when nothing changed.
+- **Agents can open it in herdr (#462).** From an agent's tool shell (herdr's socket, workspace and tab, but no pane of its own), `--terminal pane` splits the focused pane of the agent's tab and `--terminal tab` opens in its workspace. `--terminal tab|pane` that cannot open in herdr now exits 1 instead of running the board in place, and with `TERM=dumb` the board prints once and exits.
+
 ## [2.2.0-beta.7] — 2026-12-21
 
 Beta, cumulative over 2.2.0-beta.6: everything in 2.2.0-beta.1 to 2.2.0-beta.6, plus the changes below.
