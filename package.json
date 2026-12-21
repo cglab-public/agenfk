@@ -69,6 +69,9 @@
     },
     "mermaid": {
       "katex": "^0.18.2"
+    },
+    "vitest": {
+      "vite": "^7.3.8"
     }
   },
   "type": "module",

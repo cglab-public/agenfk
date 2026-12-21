@@ -1072,13 +1072,76 @@ program
     }
   });
 
+/**
+ * `agenfk board`, and `agenfk ui --terminal` (GH-458): the terminal board, here,
+ * or - with `herdr` set and inside herdr - beside you in a side pane or tab.
+ */
+async function boardCommand(options: { project?: string; filter?: string; once?: boolean; herdr?: string | boolean }): Promise<void> {
+    const projectId = options.project || findProjectId(process.cwd());
+    if (!projectId) {
+      console.error(chalk.red('No project here: run inside an agenfk project, or pass --project <id> (see agenfk list-projects).'));
+      process.exitCode = 1;
+      return;
+    }
+    if (options.herdr !== undefined) {
+      const mode = options.herdr === true ? 'side' : String(options.herdr);
+      if (mode !== 'side' && mode !== 'tab') {
+        console.error(chalk.red(`--herdr takes side or tab, not "${mode}".`));
+        process.exitCode = 1;
+        return;
+      }
+      const { inHerdr, launchInHerdr } = await import('./board/herdr.js');
+      if (inHerdr(process.env)) {
+        // This very CLI, not whatever `agenfk` the pane's PATH finds first.
+        const argv = [process.execPath, process.argv[1], 'board', '--project', projectId];
+        if (options.filter) argv.push('--filter', options.filter);
+        try {
+          launchInHerdr(mode, process.env, argv, { cwd: process.cwd() });
+          return;
+        } catch (e: any) {
+          console.error(chalk.red(`Could not open the board in herdr: ${e?.message ?? e}`));
+          process.exitCode = 1;
+          return;
+        }
+      }
+      console.error(chalk.yellow('Not inside herdr: showing the board here instead.'));
+    }
+    const { runBoard } = await import('./board/run.js');
+    try {
+      await runBoard({ apiUrl: API_URL, projectId, filter: options.filter, once: options.once, selfArgv: [process.execPath, process.argv[1]] });
+    } catch (e: any) {
+      console.error(chalk.red(`Could not load the board from ${API_URL}: ${e?.message ?? e}. Is the server up? (agenfk up)`));
+      process.exitCode = 1;
+    }
+}
+
+program
+  .command('board')
+  .description('Show the project board in the terminal (read-only, live). --herdr opens it beside you in herdr')
+  .option('--project <id>', 'Project to show (default: the current directory\'s project)')
+  .option('--filter <text>', 'Start filtered by title, id prefix or external key')
+  .option('--once', 'Print the board once and exit (also what happens when stdout is not a terminal)')
+  .option('--herdr [mode]', 'Inside herdr: open the board in a side pane (side, the default) or a new tab (tab)')
+  .action(boardCommand);
+
 program
   .command('ui')
   .description('Open the dashboard: the desktop app when there is one, otherwise the browser')
   .option('--open <itemId>', 'Open the dashboard with that item highlighted (deep-links the Search Box to the item id)')
   .option('--details', 'With --open: open the card itself, on its Overview tab (where a step is approved), instead of only highlighting it')
   .option('--web', 'Force the browser, even when the desktop app is installed or running')
-  .action(async (options: { open?: string; web?: boolean; details?: boolean }) => {
+  .option('--terminal [mode]', 'Open the board in this terminal instead (read-only, live); inside herdr in a side pane (side, the default) or a new tab (tab)')
+  .option('--project <id>', 'With --terminal: the project to show (default: the current directory\'s project)')
+  .action(async (options: { open?: string; web?: boolean; details?: boolean; terminal?: string | boolean; project?: string }) => {
+    if (options.terminal !== undefined) {
+      const inHerdrNow = !!(process.env.HERDR_PANE_ID && process.env.HERDR_SOCKET_PATH);
+      await boardCommand({
+        project: options.project,
+        filter: options.open?.trim() || undefined,
+        herdr: inHerdrNow ? (options.terminal === true ? 'side' : options.terminal) : undefined,
+      });
+      return;
+    }
     console.log(chalk.cyan('🌐 Opening UI...'));
 
     const rootDir = path.resolve(__dirname, '../../..');
