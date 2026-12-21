@@ -1104,7 +1104,12 @@ async function terminalBoard(options: { project?: string; filter?: string; mode?
           return;
         }
       }
-      console.error(chalk.yellow(`Not inside herdr: --terminal ${options.mode} needs herdr, showing the board here instead.`));
+      // Never fall back to running here: whoever asked for a tab or a pane (an
+      // agent, often) is not looking at this terminal, and the board would run
+      // unseen and never exit.
+      console.error(chalk.red(`--terminal ${options.mode} opens the board in herdr, and this is not inside herdr. Run agenfk ui --terminal to show it here.`));
+      process.exitCode = 1;
+      return;
     }
     const { runBoard } = await import('./board/run.js');
     try {

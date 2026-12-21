@@ -14,8 +14,39 @@ export type HerdrMode = 'pane' | 'tab';
 
 type Env = Record<string, string | undefined>;
 
+/**
+ * Inside herdr: its socket, and a pane, tab or workspace to open beside. An
+ * agent's tool shell (Antigravity's run_command, for one) gets the socket,
+ * workspace and tab from herdr but no pane of its own.
+ */
 export function inHerdr(env: Env): boolean {
-  return !!(env.HERDR_PANE_ID && env.HERDR_SOCKET_PATH);
+  return !!(env.HERDR_SOCKET_PATH && (env.HERDR_PANE_ID || env.HERDR_TAB_ID || env.HERDR_WORKSPACE_ID));
+}
+
+/** The workspace: its own variable, else the part of the tab id before the colon. */
+function workspaceOf(env: Env): string | undefined {
+  return env.HERDR_WORKSPACE_ID || env.HERDR_TAB_ID?.split(':')[0] || undefined;
+}
+
+/** The pane to split: this one, else the focused pane of this tab (or workspace). */
+function paneToSplit(run: (args: string[]) => string, env: Env): string {
+  if (env.HERDR_PANE_ID) return env.HERDR_PANE_ID;
+  const ws = workspaceOf(env);
+  const out = run(['pane', 'list', ...(ws ? ['--workspace', ws] : [])]);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(out)?.result?.panes;
+  } catch {
+    /* fall through to the error below */
+  }
+  // Only well-formed entries: an unexpected shape is "no pane", never a crash or a wrong split.
+  const panes = (Array.isArray(raw) ? raw : []).filter(
+    (p): p is { pane_id: string; tab_id?: unknown; focused?: unknown } => !!p && typeof p === 'object' && typeof p.pane_id === 'string' && !!p.pane_id,
+  );
+  const mine = env.HERDR_TAB_ID ? panes.filter(p => p.tab_id === env.HERDR_TAB_ID) : panes;
+  const pick = mine.find(p => p.focused === true) ?? mine[0];
+  if (!pick) throw new Error(`herdr listed no pane to split${env.HERDR_TAB_ID ? ` in tab ${env.HERDR_TAB_ID}` : ''}.`);
+  return pick.pane_id;
 }
 
 /** POSIX single-quote an argument unless it is plainly safe. */
@@ -77,16 +108,17 @@ function paneIdFrom(out: string, path: 'pane' | 'root_pane'): string {
 
 /** Opens the pane or tab, starts `command` in it, and returns the new pane id. */
 export function launchInHerdr(mode: HerdrMode, env: Env, command: string[], opts: HerdrLaunchOptions): string {
-  if (!inHerdr(env)) throw new Error('Not inside herdr (HERDR_PANE_ID / HERDR_SOCKET_PATH are not set).');
+  if (!inHerdr(env)) throw new Error('Not inside herdr (HERDR_SOCKET_PATH, and a HERDR_PANE_ID, HERDR_TAB_ID or HERDR_WORKSPACE_ID, are not set).');
   const run = opts.run ?? defaultRun(env);
   let pane: string;
   if (mode === 'pane') {
     // herdr's ratio is the share the ORIGINAL pane keeps: 0.65 leaves the board ~35%.
     const ratio = String(opts.ratio ?? 0.65);
-    pane = paneIdFrom(run(['pane', 'split', env.HERDR_PANE_ID!, '--direction', 'right', '--ratio', ratio, '--cwd', opts.cwd, '--focus']), 'pane');
+    pane = paneIdFrom(run(['pane', 'split', paneToSplit(run, env), '--direction', 'right', '--ratio', ratio, '--cwd', opts.cwd, '--focus']), 'pane');
   } else {
     const args = ['tab', 'create'];
-    if (env.HERDR_WORKSPACE_ID) args.push('--workspace', env.HERDR_WORKSPACE_ID);
+    const ws = workspaceOf(env);
+    if (ws) args.push('--workspace', ws);
     args.push('--label', 'agenfk ui', '--cwd', opts.cwd, '--focus');
     pane = paneIdFrom(run(args), 'root_pane');
   }

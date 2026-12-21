@@ -3,6 +3,7 @@
  * raw keys, resize) and the server (REST for data, Socket.io for changes); the
  * pure parts are model / render / keys / source.
  */
+import { isInteractive } from './tty';
 import axios from 'axios';
 import { spawn } from 'child_process';
 import { buildBoard, type BoardFlow, type BoardItem } from './model';
@@ -44,7 +45,7 @@ export { parseKeys } from './keys-input';
 export async function runBoard(opts: RunBoardOptions): Promise<void> {
   let projectId = opts.projectId;
 
-  if (opts.once || !process.stdout.isTTY || !process.stdin.isTTY) {
+  if (opts.once || !isInteractive({ stdinTTY: !!process.stdin.isTTY, stdoutTTY: !!process.stdout.isTTY, term: process.env.TERM })) {
     const data = await loadBoardData(opts.apiUrl, projectId);
     const projects = await loadProjects(opts.apiUrl).catch(() => [] as Project[]);
     const board = buildBoard(data.flow, data.items, { filter: opts.filter ?? '' });
@@ -134,7 +135,7 @@ export async function runBoard(opts: RunBoardOptions): Promise<void> {
   let done!: () => void;
   const finished = new Promise<void>(r => { done = r; });
   const onData = (buf: Buffer) => ctl.input(buf.toString('utf8'));
-  const onResize = () => ctl.paint();
+  const onResize = () => ctl.repaintAll();
   // Mouse: button presses and the wheel (1000), reported as SGR coordinates (1006).
   const MOUSE_ON = '\u001b[?1000h\u001b[?1006h';
   const MOUSE_OFF = '\u001b[?1006l\u001b[?1000l';

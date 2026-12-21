@@ -85,13 +85,23 @@ export function reduceKey(board: Board, view: BoardView, key: string): KeyResult
   const cols = selectable(board);
   const id = selectedId(board, view);
   switch (key) {
+    // ↑/↓ (and the wheel) walk every card: past a column's end they go on into the
+    // next column with cards. Stacked in a narrow pane the board reads as one
+    // list, and stopping at a column's last card left the rest out of reach.
     case 'up':
-    case 'k':
-      return { view: { ...view, row: Math.max(0, view.row - 1) } };
+    case 'k': {
+      if (view.row > 0) return { view: { ...view, row: view.row - 1 } };
+      const prev = [...cols].reverse().find(c => c < view.col);
+      if (prev === undefined) return { view };
+      return { view: { ...view, col: prev, row: board.columns[prev].rows.length - 1 } };
+    }
     case 'down':
     case 'j': {
       const max = (board.columns[view.col]?.rows.length ?? 1) - 1;
-      return { view: { ...view, row: Math.max(0, Math.min(max, view.row + 1)) } };
+      if (view.row < max) return { view: { ...view, row: view.row + 1 } };
+      const next = cols.find(c => c > view.col);
+      if (next === undefined) return { view };
+      return { view: { ...view, col: next, row: 0 } };
     }
     case 'left':
     case 'h':
