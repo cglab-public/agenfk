@@ -2,6 +2,18 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.7] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.6: everything in 2.2.0-beta.1 to 2.2.0-beta.6, plus the changes below.
+
+**CLI**
+
+- **`agenfk board`: the board in the terminal (#458, #459).** A read-only Kanban of the project's active flow, live over the server's socket. Cards show as tiles with a type badge, the short id and the issue key. TODO and DONE show as counts. A card an agent is working on gets a spinning icon and a green border. Arrows or the mouse select a card, and Enter or a second click opens its details. The details show the description and the last comments with Markdown formatted. `/` filters, `p` switches project, `o` opens the card on the web board, and `--once` prints the board and exits. Inside herdr, `--herdr side` opens it in a side pane and `--herdr tab` in a new tab. `agenfk ui --terminal [side|tab]` opens the same board instead of the browser.
+
+**Security**
+
+- **vite 7.3.8 for the test runner.** The vite that vitest uses moves from 7.3.7 to 7.3.8 (critical advisory GHSA-p4f5-76q4-ffq7). The board and hub UI already used vite 8.
+
 ## [2.2.0-beta.6] — 2026-12-15
 
 Beta, cumulative over 2.2.0-beta.5: everything in 2.2.0-beta.1 to 2.2.0-beta.5, plus the changes below.
