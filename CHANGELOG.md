@@ -2,6 +2,14 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.9] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.8: everything in 2.2.0-beta.1 to 2.2.0-beta.8, plus the changes below.
+
+**CLI: the terminal board**
+
+- **Columns take the flow's step colours, like the web board (#458, #463).** `agenfk ui --terminal` used a fixed palette by column position. It now uses the step's own colour, else the web board's default for the status, else the colour the web board gives that step name, with the dark-theme values. The column bars, the selected card's border and the compact headings use it, with dark or white bar text picked for contrast. Terminals without true colour get the nearest colour, and piped output stays plain.
+
 ## [2.2.0-beta.8] — 2026-12-21
 
 Beta, cumulative over 2.2.0-beta.7: everything in 2.2.0-beta.1 to 2.2.0-beta.7, plus the changes below.
