@@ -81,6 +81,13 @@ describePosix('agenfk airlock agy (GH-429)', () => {
     expect(spec.network.allow).toEqual(expect.arrayContaining(['generativelanguage.googleapis.com', 'api.github.com']));
     expect(spec.maskedEnv).toEqual([{ name: 'GEMINI_API_KEY', injectHosts: ['generativelanguage.googleapis.com'] }]);
     expect(spec.filesystem.allowWrite).toContain('/home/u/.gemini/antigravity-cli');
+    expect(spec.filesystem.allowWrite).toContain('/home/u/.gemini/config');
+    expect(spec.filesystem.denyWrite).toEqual(expect.arrayContaining([
+      '/home/u/.gemini/config/hooks.json',
+      '/home/u/.gemini/config/plugins',
+      '/home/u/.gemini/config/skills',
+      '/home/u/.gemini/config/mcp_config.json',
+    ]));
     expect(JSON.stringify(spec)).not.toContain('AIza-real-secret');
   });
 

@@ -369,7 +369,7 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
     opencode: () => [j(home, '.local', 'share', 'opencode'), j(home, '.local', 'state', 'opencode'), j(home, '.cache', 'opencode'), j(home, '.config', 'opencode')],
     claude: () => [claudeDir],
     codex: () => [codexDir],
-    agy: () => [j(home, '.gemini', 'antigravity-cli')],
+    agy: () => [j(home, '.gemini', 'antigravity-cli'), j(home, '.gemini', 'config')],
   };
   const clientState = command ? [] : STATE[session.client]();
   // GH-356: the login file is the machine's own in either mode; only 'mount' seeds it from the host's.
