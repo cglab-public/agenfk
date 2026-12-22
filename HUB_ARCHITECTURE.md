@@ -147,6 +147,7 @@ server (the UI, CLI, install script) reads that file rather than assuming
 | `AGENFK_HUB_INITIAL_ADMIN_EMAIL` / `_PASSWORD` | no | Bootstraps the first admin without the `/setup` wizard. |
 | `AGENFK_HUB_UI_DIR` | no | Override for the SPA bundle path (auto-detected). |
 | `AGENFK_HUB_LIVE_INSTALL_WINDOW_HOURS` | no | How recently an installation must have reported to block an identity merge (default `48`). A machine dormant longer stops blocking; the alias the merge records is what prevents it resurrecting the key. |
+| `AGENFK_HUB_ENTRA_ASSERTION` | no | Set to `aws-sts` to exchange the Entra sign-in code with an AWS STS web identity token (`sts:GetWebIdentityToken`, audience `api://AzureADTokenExchange`, RS256, 60 s) instead of the client secret. Off by default. Needs `sts:GetWebIdentityToken` on the hub's IAM role, IAM outbound web identity federation on in the account, and a federated credential on the Entra app matching the role ARN. A stored client secret stays the one retry when STS fails or Entra answers `invalid_client`; Admin → Sign-in warns when sign-ins fall back to it. |
 | `AGENFK_HUB_ALLOW_PRIVATE_PARENT` | no | Set to `1` to let this hub enrol with a parent on a private or loopback address. Off by default — see §2.7. |
 | `AGENFK_HUB_TRUST_PROXY` | no | How many reverse proxies stand in front of the hub (default `1`: an ALB, nginx or Caddy), `0` when the hub is exposed directly, or a list of proxy addresses/CIDRs. Decides which `X-Forwarded-For` hop is the client, and so every per-client rate limit. A proxy appends the address it saw, so with the wrong value a client can pick its own bucket; `true` (trust every hop), more than 5 hops, and list items that are not addresses/CIDRs are refused at boot. Assumes the proxy APPENDS to `X-Forwarded-For` - an ALB's default (`routing.http.xff_header_processing.mode=append`); with `preserve` the client-written value comes through and limits are spoofable again. |
 | `AGENFK_HUB_FORCE_PASSWORD_LOGIN` | no | Break-glass. `1` accepts email + password sign-in (and shows the form) even while Admin → Sign-in has it switched off, so an operator can get back in after SSO breaks (a wrong secret, a revoked app, an IdP outage). Passwords are still checked. Any other value is off. The hub logs a warning on every boot while it is set: sign in, repair the sign-in settings, then unset it and restart. |
@@ -407,8 +408,24 @@ session the board's cookie carries, through a device flow:
 - The client sends `Authorization: Bearer <token>` plus
   `X-Installation-Id: <uuid>` and `X-Agenfk-Version: <semver>` on every
   request. `requireApiKey` middleware looks the token up by hash, attaches
-  `req.hubApiKey = { orgId, tokenHash, installationId }`, and rejects
-  revoked or unknown tokens.
+  `req.hubApiKey = { orgId, tokenHash, installationId, userId, memberEmail }`,
+  and rejects revoked, expired (`code: 'token_expired'`), inactive-member, or
+  unknown tokens.
+- **Self-enrollment (INFRA-463, Phase 2)**: when `auth_config.join_mode = 'auto'`,
+  any active signed-in member can approve their own machine without an admin.
+  `agenfk hub login` starts a `127.0.0.1` loopback listener with PKCE (`S256`) by
+  default, opens `/connect?mode=loopback&...` (preserving the return path across
+  Entra or Google SSO), and exchanges the single-use code at
+  `POST /hub/enroll/exchange` after approval at `POST /hub/enroll/authorize`.
+  Headless or `--device`/`--no-open` sessions fall back to `/hub/device/{start,approve,poll}`.
+  Self-enrolled keys are bound to `(installation_id, user_id)` with
+  `expires_at` governed by `auth_config.self_enroll_ttl_days` (default 30 days),
+  revoked automatically if the member is deactivated or deleted. At ingest,
+  member-bound keys set `user_key` from the member's verified email. A
+  different git email goes into `user_key_aliases` (at most 5 per member) only
+  when the member's own installations already hold events keyed by it from
+  before enrollment, and no other installation or person has used it; a
+  matching domain is not enough.
 
 Issuing a token to a developer:
 
@@ -1177,6 +1194,11 @@ work out your hub's public origin first (`AGENFK_HUB_PUBLIC_URL`, e.g.
    - Paste the client ID and client secret. The secret is encrypted with
      `AGENFK_HUB_SECRET_KEY` (AES-256-GCM) before persisting; only the
      decrypted form ever leaves memory during the OIDC exchange.
+   - Set **Workspace domains** (`acme.com`, `eu.acme.com`) to accept only
+     accounts of those Google Workspace domains. The hub checks Google's
+     `hd` claim, which a consumer account does not carry; the domain of the
+     email address does not prove Workspace membership. Leave it empty to
+     accept any Google account.
    - Optionally tighten the **email allowlist** (`acme.com`,
      `*.subsidiary.com`, or specific addresses).
    - Save.
@@ -1223,15 +1245,19 @@ design).
    email. Adding the optional claim avoids surprises.
 5. **In the hub** (**Admin → Auth**):
    - Toggle **Microsoft Entra** on.
-   - **Tenant ID**: paste the Directory (tenant) ID from step 1, or
-     `organizations` for any work/school tenant, or `common` for any
-     account (only if your "Supported account types" allows it).
+   - **Tenant ID**: paste the Directory (tenant) ID from step 1, a GUID,
+     or one of the tenant's verified domains (`contoso.onmicrosoft.com`).
+     The hub refuses `organizations`, `common` and `consumers`: their
+     discovery document names the issuer as a `{tenantid}` template, so no
+     token verifies against it, and nothing would say which tenant a
+     sign-in belongs to. Every sign-in's `tid` claim is checked against
+     the tenant the discovery document's issuer names.
    - **Client ID**: the Application (client) ID.
    - **Client secret**: the *Value* you copied from step 3.
    - Optionally restrict the email allowlist.
    - Save.
 6. **Invite users** the same way as for Google. The user-lookup gate is
-   provider-agnostic.
+   provider-agnostic. Or let them join on their own (section 11.4).
 
 Things that commonly go wrong: registering the wrong tenant id (Directory
 ID vs Application ID — these are easy to swap); using *Secret ID* instead
@@ -1248,10 +1274,60 @@ After provider config + invite:
    **Sign in with Microsoft** buttons (only the providers you enabled).
 2. Click → IdP consent → redirected back to
    `/auth/{google,entra}/callback?code=…&state=…`.
-3. Hub validates state cookie + exchanges the code, runs the allowlist,
-   then `findInvitedSsoUser`. If they're invited, a session cookie is set
-   and they land on `/`. If not, **403 "Account not invited — ask your
-   admin to invite you first"** — no session cookie, no row created.
+3. Hub validates state cookie + exchanges the code, checks the tenant
+   (Entra `tid`) or the Workspace domain (Google `hd`), runs the
+   allowlist, then `findInvitedSsoUser`. If they're invited, a session
+   cookie is set and they land on `/`. If not, **403 "Account not invited —
+   ask your admin to invite you first"** — no session cookie, no row
+   created.
+4. The first sign-in binds the invited row to the provider's immutable
+   subject (Entra `oid`, Google `sub`) and writes a `user.sso_bind` entry to
+   the audit log. A row already bound is matched by that subject only,
+   never by email: an address reused after its owner left gets **403 "This
+   email belongs to an account linked to another sign-in identity"**. If
+   the binding should move, an admin uses **Reset** next to the provider in
+   **Admin → Users**; the person's next sign-in links the account again,
+   keeping its id, role and history. The reset also removes any password
+   stored on the account, so an old one cannot come back with it, and
+   revokes the API keys bound to the account in the same transaction: the
+   person's enrolled machines stop reporting until each one runs `agenfk hub
+   login` again. It does not end existing sessions: deactivate a user who has
+   left first. The hub refuses (409) a reset of an account on email and
+   password, which has nothing to unlink. Admin recovery
+   (`AGENFK_HUB_RESET_ADMIN_EMAIL`) unlinks the recovered admin the same way.
+
+### 11.4 Automatic join
+
+With **Admin → Sign-in → Joining** set to *Automatic*, a first sign-in that
+finds no row creates the member instead of answering "Account not invited".
+The member gets the `viewer` role, is bound to the provider's subject from
+the start, and the audit log records `user.jit_create`. Invited rows, rows
+bound to another identity and deactivated rows behave as in 11.3; join mode
+never recreates a deactivated member.
+
+For Entra the gate is a group, set up once in the Entra admin center:
+
+1. In the app registration, **App roles → Create app role**: allowed member
+   types *Users/Groups*, value `AgEnFK.Member` (any value without spaces).
+2. In **Enterprise applications** → the app → **Properties**, set
+   *Assignment required* to *Yes*. Under **Users and groups**, assign the
+   group that may join (CG/lab: `agenfk`, filled at onboarding) to that role.
+3. In the hub, put the role value in **Microsoft Entra → Required app role**
+   and set **Join mode** to *Automatic*. The hub refuses to save automatic
+   join with Entra on and no required role.
+
+Entra itself refuses a person outside the group (`AADSTS50105`). The hub
+also checks the token's `roles` claim for the required role, so an app whose
+assignment requirement was switched off still creates nobody. Removing a
+person from the group blocks their next sign-in; it does not end a session
+they already hold. Deleting the member in **Admin → Users** is not enough on
+its own: while they are still in the group, their next sign-in creates them
+again as a viewer. To take someone out, remove them from the group or
+deactivate their row; a deactivated row is never recreated.
+
+For Google, automatic join needs at least one Workspace domain under
+**Google → Workspace domains**: without one every Google account passes the
+`hd` check, so the hub creates nobody.
 
 ---
 

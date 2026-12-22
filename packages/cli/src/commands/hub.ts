@@ -10,10 +10,12 @@ import { registerHubAdminCommands } from './hubAdmin';
 import { registerHubSkillCommands } from '../hubAdmin/skill';
 import { DEFAULT_SERVICE_TOKEN_ENV, runReadonlyHubSync } from './hubSyncReadonly';
 import { openUrlInBrowser } from '../openUrl';
+import { canUseLoopbackBrowser, runLoopbackEnrollment } from '../hub/loopbackLogin';
 import {
   parseDeadletterLines,
   deadletterReasonOf,
   deadletterIndicator,
+  sameHubUrl,
   indicatorHint,
   refusalHint,
   validateRequeueFilters,
@@ -23,6 +25,7 @@ import {
   type RequeueFilters,
   type RequeueSummary,
 } from '@agenfk/core';
+import { discoverHub, type HubSource } from '../hub/discovery';
 
 function readGitConfig(key: string): string | null {
   try {
@@ -70,7 +73,9 @@ function verifyTokenFile(): string { return path.join(os.homedir(), '.agenfk', '
 function deadletterFile(): string { return path.join(os.homedir(), '.agenfk', 'hub-deadletter.jsonl'); }
 function auditFile(): string { return path.join(os.homedir(), '.agenfk', 'hub-audit.jsonl'); }
 
-interface HubConfig { url: string; token: string; orgId: string }
+// `source` records where the URL came from (INFRA-463); files written before
+// discovery existed have none, and `hub status` reports them as unknown.
+interface HubConfig { url: string; token: string; orgId: string; source?: HubSource }
 
 // One line of ~/.agenfk/hub-deadletter.jsonl (written by the server flusher),
 // and one physical line of the file: an unparseable line keeps entry null and
@@ -491,32 +496,70 @@ export function registerHubCommands(program: Command): void {
   hub
     .command('login')
     .description('Configure this installation to push events to a corporate Hub')
-    .requiredOption('--url <url>', 'Hub base URL, e.g. https://hub.acme.com')
+    .option('--url <url>', 'Hub base URL, e.g. https://hub.acme.com (default: discovered from env, managed config, ~/.agenfk/hub.json or DNS)')
     .option('--token <token>', 'Installation API key (legacy: skips browser flow)')
     .option('--org <orgId>', 'Org identifier (only required with --token)')
-    .option('--no-open', 'Do not auto-open the browser; just print the URL')
+    .option('--device', 'Use the device-code flow instead of the local browser loopback redirect')
+    .option('--no-open', 'Do not auto-open the browser; print a device-code URL instead')
     .action(async (opts) => {
-      const url = String(opts.url).replace(/\/$/, '');
+      let url: string;
+      let source: HubSource;
+      let discoveredOrg: string | undefined;
+      if (opts.url) {
+        url = String(opts.url).replace(/\/$/, '');
+        source = 'flag';
+      } else {
+        let found;
+        try {
+          found = await discoverHub();
+        } catch (e: any) {
+          console.error(chalk.red(`Hub discovery failed: ${e?.message ?? e}`));
+          console.error(chalk.gray('Pass the hub explicitly: `agenfk hub login --url <hub>`.'));
+          process.exit(1);
+        }
+        if (!found.url || !found.source) {
+          console.error(chalk.red('No Hub found. Discovery tried:'));
+          for (const r of found.reasons) console.error(chalk.red(`  - ${r}`));
+          console.error(chalk.gray('Pass the hub explicitly: `agenfk hub login --url <hub>`.'));
+          process.exit(1);
+        }
+        url = found.url;
+        source = found.source;
+        discoveredOrg = found.orgId;
+        console.log(chalk.gray(`Hub ${url} (source: ${source}).`));
+      }
 
       // Legacy path — explicit token + org, no browser.
       if (opts.token) {
+        // Only an org taken from discovery is checked against the Hub below;
+        // one typed with --org stays the operator's word, as before.
+        const orgFromDiscovery = !opts.org && !!discoveredOrg;
+        if (orgFromDiscovery) opts.org = discoveredOrg;
         if (!opts.org) {
           console.error(chalk.red('--org is required when using --token.'));
           process.exit(1);
         }
-        const cfg: HubConfig = { url, token: String(opts.token), orgId: String(opts.org) };
+        const cfg: HubConfig = { url, token: String(opts.token), orgId: String(opts.org), source };
         // Identity gate BEFORE the token leaves this machine (CGLAB-117).
         if (!await isHubEndpoint(cfg.url, 'hub login')) {
           process.exit(1);
         }
+        let ping: any;
         try {
-          await axios.get(`${cfg.url}/v1/ping`, {
+          ping = (await axios.get(`${cfg.url}/v1/ping`, {
             headers: { Authorization: `Bearer ${cfg.token}`, 'X-Installation-Id': 'cli-login' },
             timeout: 10_000,
-          });
+          })).data;
         } catch (e: any) {
           console.error(chalk.red(`Hub /v1/ping failed: ${e?.response?.status ?? ''} ${e?.message}`));
           console.error(chalk.gray('Refusing to write hub.json — fix the URL/token and try again.'));
+          process.exit(1);
+        }
+        // Same rule as `hub repoint`: the Hub's own answer decides, so an older
+        // Hub whose ping carries no orgId is refused too.
+        if (orgFromDiscovery && ping?.orgId !== cfg.orgId) {
+          console.error(chalk.red(`Refusing login: hub reports orgId=${ping?.orgId} but the discovered source (${source}) says orgId=${cfg.orgId}.`));
+          console.error(chalk.gray('  Nothing was written. Confirm the org with your administrator, or pass --org.'));
           process.exit(1);
         }
         writeHubConfig(cfg);
@@ -530,65 +573,111 @@ export function registerHubCommands(program: Command): void {
         return;
       }
 
-      // Device-code flow.
-      warnIfNoGitEmail(localInstallationIdentity());
+      const identity = localInstallationIdentity();
+      warnIfNoGitEmail(identity);
       if (!await isHubEndpoint(url, 'hub login')) {
         process.exit(1);
       }
-      let start;
-      try {
-        // Send who we are: the hub binds this onto the issued key, and an
-        // unbound key is never handed a fleet directive — that made
-        // device-onboarded installs invisible to upgrades and repoints.
-        start = (await axios.post(
-          `${url}/hub/device/start`,
-          { installation: localInstallationIdentity() },
-          { timeout: 10_000 },
-        )).data;
-      } catch (e: any) {
-        console.error(chalk.red(`Could not reach ${url}: ${e?.message ?? 'unknown'}`));
-        console.error(chalk.gray('Tip: pass --token <key> --org <id> to skip the browser flow.'));
-        process.exit(1);
-      }
-      console.log();
-      console.log(chalk.bold('Device code: ') + chalk.cyan(start.userCode));
-      console.log(chalk.gray('Open this URL in your browser to approve:'));
-      console.log('  ' + chalk.underline(start.verificationUri));
-      if (opts.open !== false && !openUrlInBrowser(String(start.verificationUri))) {
-        console.log(chalk.yellow('Not opening that URL automatically (it is not http/https); check it before opening it yourself.'));
-      }
 
-      const interval = Math.max(1, Number(start.interval) || 2);
-      const expiresAt = Date.now() + Math.max(60, Number(start.expiresIn) || 600) * 1000;
-      process.stdout.write(chalk.gray('Waiting for approval'));
+      // Phase 2 (INFRA-463): loopback redirect to 127.0.0.1 with PKCE by
+      // default when a local browser can be opened AND the Hub supports
+      // loopback enrollment; fall back to device-code immediately for
+      // --device, --no-open, headless/SSH sessions, or older Hubs.
       let approved: any = null;
-      while (Date.now() < expiresAt) {
-        await new Promise(r => setTimeout(r, interval * 1000));
-        process.stdout.write(chalk.gray('.'));
+      let useLoopback = opts.open !== false && !opts.device && canUseLoopbackBrowser();
+      if (useLoopback) {
         try {
-          const { data } = await axios.post(`${url}/hub/device/poll`, { deviceCode: start.deviceCode }, { timeout: 10_000 });
-          if (data.status === 'approved') {
-            approved = data;
-            break;
-          }
-          if (data.status === 'expired') {
-            console.log();
-            console.error(chalk.red('Device code expired. Re-run `agenfk hub login --url <hub>`.'));
-            process.exit(1);
-          }
+          const { data: prov } = await axios.get(`${url}/auth/providers`, { timeout: 5_000 });
+          if (!prov?.loopbackEnroll) useLoopback = false;
+        } catch {
+          useLoopback = false;
+        }
+      }
+      if (useLoopback) {
+        try {
+          let browserOpened = true;
+          approved = await runLoopbackEnrollment({
+            hubUrl: url,
+            installation: identity,
+            onAuthorizeUrl: (authorizeUrl) => {
+              console.log();
+              console.log(chalk.gray('Opening your browser to sign in and connect this machine:'));
+              console.log('  ' + chalk.underline(authorizeUrl));
+              if (!openUrlInBrowser(authorizeUrl)) {
+                browserOpened = false;
+                throw new Error('BROWSER_NOT_OPENED');
+              }
+              console.log(chalk.gray('Waiting for browser approval...'));
+            },
+          });
+          if (!browserOpened) approved = null;
         } catch (e: any) {
-          // 404/410/etc — keep going until expiry, surface message at end.
-          if (e?.response?.status === 410) {
-            console.log();
-            console.error(chalk.red('Login session ended unexpectedly. Re-run the command.'));
+          if (e?.message === 'BROWSER_NOT_OPENED' || e?.code === 'EACCES' || e?.code === 'EADDRINUSE' || e?.response?.status === 404) {
+            console.log(chalk.yellow('Falling back to the device-code flow.'));
+            approved = null;
+          } else {
+            console.error(chalk.red(`Hub sign-in failed: ${e?.response?.data?.error ?? e?.message ?? 'unknown'}`));
             process.exit(1);
           }
         }
       }
+
       if (!approved) {
+        // Device-code fallback flow.
+        let start;
+        try {
+          // Send who we are: the hub binds this onto the issued key, and an
+          // unbound key is never handed a fleet directive — that made
+          // device-onboarded installs invisible to upgrades and repoints.
+          start = (await axios.post(
+            `${url}/hub/device/start`,
+            { installation: identity },
+            { timeout: 10_000 },
+          )).data;
+        } catch (e: any) {
+          console.error(chalk.red(`Could not reach ${url}: ${e?.message ?? 'unknown'}`));
+          console.error(chalk.gray('Tip: pass --token <key> --org <id> to skip the browser flow.'));
+          process.exit(1);
+        }
         console.log();
-        console.error(chalk.red('Timed out waiting for approval.'));
-        process.exit(1);
+        console.log(chalk.bold('Device code: ') + chalk.cyan(start.userCode));
+        console.log(chalk.gray('Open this URL in your browser to approve:'));
+        console.log('  ' + chalk.underline(start.verificationUri));
+        if (opts.open !== false && !openUrlInBrowser(String(start.verificationUri))) {
+          console.log(chalk.yellow('Not opening that URL automatically (it is not http/https); check it before opening it yourself.'));
+        }
+
+        const interval = Math.max(1, Number(start.interval) || 2);
+        const expiresAt = Date.now() + Math.max(60, Number(start.expiresIn) || 600) * 1000;
+        process.stdout.write(chalk.gray('Waiting for approval'));
+        while (Date.now() < expiresAt) {
+          await new Promise(r => setTimeout(r, interval * 1000));
+          process.stdout.write(chalk.gray('.'));
+          try {
+            const { data } = await axios.post(`${url}/hub/device/poll`, { deviceCode: start.deviceCode }, { timeout: 10_000 });
+            if (data.status === 'approved') {
+              approved = data;
+              break;
+            }
+            if (data.status === 'expired') {
+              console.log();
+              console.error(chalk.red('Device code expired. Re-run `agenfk hub login --url <hub>`.'));
+              process.exit(1);
+            }
+          } catch (e: any) {
+            // 404/410/etc — keep going until expiry, surface message at end.
+            if (e?.response?.status === 410) {
+              console.log();
+              console.error(chalk.red('Login session ended unexpectedly. Re-run the command.'));
+              process.exit(1);
+            }
+          }
+        }
+        if (!approved) {
+          console.log();
+          console.error(chalk.red('Timed out waiting for approval.'));
+          process.exit(1);
+        }
       }
       // Config handling lives OUTSIDE the poll loop's try/catch: a thrown
       // exit/abort signal there was being swallowed as a transient poll
@@ -601,13 +690,17 @@ export function registerHubCommands(program: Command): void {
       // unverified endpoint and start streaming this org's events and
       // token there (CGLAB-117 story 4).
       const cfg: HubConfig = { url: String(approved.hubUrl ?? url).replace(/\/$/, ''), token: String(approved.token), orgId: String(approved.orgId) };
+      // The recorded source only stays true while the URL does (as in join).
+      if (sameHubUrl(cfg.url, url)) cfg.source = source;
       if (!await isHubEndpoint(cfg.url, 'hub login')) {
         process.exit(1);
       }
       writeHubConfig(cfg);
       await stampPendingOutbox(cfg.orgId);
       const applied = await reloadServerHubConfig();
-      console.log(chalk.green(`✓ Hub configured at ${cfg.url} (org=${cfg.orgId}).`));
+      const who = approved.user?.email ? `, as ${approved.user.email}` : '';
+      const exp = approved.expiresAt ? `, expires ${String(approved.expiresAt).slice(0, 10)}` : '';
+      console.log(chalk.green(`✓ Hub configured at ${cfg.url} (org=${cfg.orgId}${who}${exp}).`));
       console.log(applied === 'unavailable'
         ? chalk.gray('  Local API server not reachable; the next `agenfk up` will pick it up.')
         : chalk.gray('  Running server is now pushing events with this config.'));
@@ -652,6 +745,8 @@ export function registerHubCommands(program: Command): void {
             { timeout: 10_000 },
           );
           const cfg: HubConfig = { url: String(data.hubUrl ?? url).replace(/\/$/, ''), token: String(data.token), orgId: String(data.orgId) };
+          // The recorded source only stays true while the URL does.
+          if (existing?.source && sameHubUrl(existing.url, cfg.url)) cfg.source = existing.source;
           // Same gate as login: the redeemed response's hubUrl is
           // server-supplied and must identify as agenfk-hub BEFORE the
           // joined token is persisted against it (CGLAB-117 story 4).
@@ -714,9 +809,15 @@ export function registerHubCommands(program: Command): void {
         printRefusals(localDeadletterIndicator());
         return;
       }
-      console.log(`Hub URL:   ${cfg.url}`);
-      console.log(`Org:       ${cfg.orgId}`);
-      console.log(`Token:     ${cfg.token.slice(0, 8)}…`);
+      // AGENFK_HUB_URL wins over hub.json on the server, so show what it uses.
+      const envUrl = process.env.AGENFK_HUB_URL?.trim();
+      console.log(`Hub URL:   ${envUrl ? envUrl.replace(/\/$/, '') : cfg.url}`);
+      console.log(`Source:    ${envUrl ? 'env' : (cfg.source ?? 'unknown')}`);
+      // AGENFK_HUB_ORG / AGENFK_HUB_TOKEN win too (packages/server/src/hub/hubClient.ts).
+      const envOrg = process.env.AGENFK_HUB_ORG?.trim();
+      const envToken = process.env.AGENFK_HUB_TOKEN?.trim();
+      console.log(`Org:       ${envOrg || cfg.orgId}`);
+      console.log(`Token:     ${(envToken || cfg.token).slice(0, 8)}…`);
       const verifyToken = readVerifyToken();
       if (!verifyToken) {
         console.log(chalk.yellow('  (cannot reach local server: ~/.agenfk/verify-token missing)'));
@@ -809,6 +910,8 @@ export function registerHubCommands(program: Command): void {
         token: opts.token ? String(opts.token) : existing.token,
         orgId: opts.orgId ? String(opts.orgId) : existing.orgId,
       };
+      // The source names where the old URL was learnt: a new URL has none.
+      if (existing.source && sameHubUrl(existing.url, candidate.url)) candidate.source = existing.source;
       if (candidate.url === existing.url && candidate.orgId === existing.orgId && candidate.token === existing.token) {
         console.log(chalk.gray('Nothing to change — supply at least one of --url, --org-id, --token.'));
         return;
