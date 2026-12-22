@@ -1,6 +1,6 @@
 import axios from 'axios';
 import type { PricesData } from '@agenfk/flow-editor';
-import { AgEnFKItem, ItemType, Status, Flow, RegistryFlow, ActiveRunOutput, VerifyRunEntry, TokenEvent, NoCardUsage } from './types'; // We need to copy types or import from core if possible, but symlinking in Vite monorepo can be tricky without proper setup.
+import { AgEnFKItem, ItemType, Status, Flow, RegistryFlow, ActiveRunOutput, VerifyRunEntry, TokenEvent, NoCardUsage, ItemUsage } from './types'; // We need to copy types or import from core if possible, but symlinking in Vite monorepo can be tricky without proper setup.
 import { API_URL } from './apiUrl';
 import type { AirlockHostListsDto } from './airlockHostText';
 
@@ -306,6 +306,11 @@ export const api = {
   getTokenEvents: async (params: { itemId: string; since?: string }): Promise<TokenEvent[]> => {
     const { data } = await axios.get(`${API_URL}/token-events`, { params });
     return Array.isArray(data) ? data : [];
+  },
+  /** GH-411: a card's usage so far with its sub-cards', closed or not. */
+  getItemUsage: async (id: string): Promise<ItemUsage> => {
+    const { data } = await axios.get(`${API_URL}/items/${id}/usage`);
+    return data;
   },
   getItem: async (id: string) => {
     try {

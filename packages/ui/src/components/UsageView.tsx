@@ -23,7 +23,7 @@ import React from 'react';
 import { clsx } from 'clsx';
 import type { AgEnFKItem, UsageTotals } from '../types';
 import { useCardUsage } from '../useCardUsage';
-import { cardTotalOf, costTotal, estimateCost, fallbackPricesLabel, tokenMix, tokensOf, type PricesData, type TokenKind } from '../usage';
+import { costTotal, estimateCost, fallbackPricesLabel, tokenMix, tokensOf, type PricesData, type TokenKind } from '../usage';
 import { usePriceTable } from '../usePriceTable';
 import { formatCost } from '../utils';
 
@@ -116,7 +116,7 @@ export function UsageView({ itemId, item, prices }: {
       <div className="w-full max-w-md py-2">
         <div className="rounded-xl border border-border-soft bg-surface p-4 text-[12px] text-ink-tertiary">
           <p className="font-medium text-ink-secondary">No usage recorded for this card.</p>
-          <p className="mt-1">Usage is measured for Claude Code, Codex and pi sessions; other harnesses are not measured.</p>
+          <p className="mt-1">Usage is measured for Claude Code, Codex, pi and Antigravity sessions; other harnesses are not measured.</p>
           {!summary.complete && <p className="mt-2 text-status-warn-text">{INCOMPLETE}</p>}
         </div>
       </div>
@@ -135,7 +135,6 @@ export function UsageView({ itemId, item, prices }: {
   const stepMax = Math.max(0, ...usedSteps.map((r) => tokensOf(r.total)));
 
   const subCards = children
-    .map((c) => ({ id: c.id, title: c.title, total: cardTotalOf(c) }))
     .filter((c) => c.total.turns > 0)
     .sort((a, b) => tokensOf(b.total) - tokensOf(a.total));
   const subMax = Math.max(0, ...subCards.map((c) => tokensOf(c.total)));
@@ -211,7 +210,7 @@ export function UsageView({ itemId, item, prices }: {
           </Section>
         )}
 
-        <Section title="Usage by step">
+        {summary.steps.length > 0 && <Section title="Usage by step">
           <ul className="flex flex-col gap-2.5">
             {usedSteps.map((r, i) => (
               <BarRow
@@ -231,7 +230,7 @@ export function UsageView({ itemId, item, prices }: {
               {idleSteps.length} step{idleSteps.length === 1 ? '' : 's'} with no usage: {idleSteps.join(', ')}
             </p>
           )}
-        </Section>
+        </Section>}
 
         <Section title="Usage by model">
           <ul aria-label="Models" className="flex flex-col gap-2.5">

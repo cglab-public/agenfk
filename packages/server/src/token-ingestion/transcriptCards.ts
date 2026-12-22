@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { StorageProvider, StepUsage, TokenEvent } from '@agenfk/core';
 import { aggregateUsage, computeCardUsage } from '../usage/stepUsage';
+import { agyDescendants, agyDirOf, agySpawnChain } from './agyConversations';
 
 export interface TranscriptCard {
   itemId: string | null;
@@ -75,6 +76,7 @@ export async function spawnChainOf(subagentLog: string): Promise<string[]> {
 export async function transcriptCardOf(
   storage: StorageProvider, client: string, sessionId: string, agentId: string, ts: string, sourcePath?: string,
 ): Promise<{ card: TranscriptCard | null; inherited: boolean; from: string }> {
+  if (client === 'agy' && sourcePath) return agyCardOf(storage, sessionId, ts, sourcePath);
   const chain = agentId ? [agentId, ...(sourcePath && isSubagentLog(sourcePath) ? await spawnChainOf(sourcePath) : [])] : [];
   for (const id of chain) {
     const own = await storage.transcriptCardAt(client, sessionId, id, ts);
@@ -85,6 +87,40 @@ export async function transcriptCardOf(
     }
   }
   return { card: await storage.transcriptCardAt(client, sessionId, '', ts), inherited: !!agentId, from: '' };
+}
+
+/**
+ * GH-411: the same rule for agy, whose subagents are sessions of their own: a
+ * subagent goes by its own claims, before its first by that one, and with none
+ * by the conversation that spawned it, up to the one a person started. That
+ * one goes by its own claims only, as a Claude Code session does.
+ */
+async function agyCardOf(
+  storage: StorageProvider, sessionId: string, ts: string, sourcePath: string,
+): Promise<{ card: TranscriptCard | null; inherited: boolean; from: string }> {
+  const chain = [sessionId, ...agySpawnChain(agyDirOf(sourcePath), sessionId)];
+  for (const [i, id] of chain.entries()) {
+    const isRoot = i === chain.length - 1;
+    const card = await storage.transcriptCardAt('agy', id, '', ts)
+      ?? (isRoot ? null : await storage.firstTranscriptClaim('agy', id, ''));
+    if (card) {
+      return { card: { itemId: card.itemId, ...(card.projectId ? { projectId: card.projectId } : {}) }, inherited: i > 0, from: id };
+    }
+  }
+  return { card: null, inherited: false, from: '' };
+}
+
+const TURNS_PER_SLICE = 200;
+
+/**
+ * Call once per stored turn handled in a long pass: every so many, the server
+ * gets to answer requests. The store is synchronous, so awaiting it does not.
+ */
+export function turnPacer(): () => Promise<void> {
+  let handled = 0;
+  return async () => {
+    if (++handled % TURNS_PER_SLICE === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+  };
 }
 
 /** Charges a stored turn to `card` if it is on another; returns whether it moved. */
@@ -114,7 +150,10 @@ export async function chargeStoredTurn(
 export async function rechargeAfterClaims(
   storage: StorageProvider, client: TokenEvent['client'], claims: Array<{ sessionId: string; agentId: string; at: string }>,
   touched: Set<string>,
+  /** The log the claims were read from. */
+  sourcePath?: string,
 ): Promise<number> {
+  if (client === 'agy') return sourcePath ? rechargeAgyAfterClaims(storage, claims, touched, sourcePath) : 0;
   const bySession = new Map<string, Array<{ agentId: string; atMs: number }>>();
   for (const c of claims) {
     const atMs = Date.parse(c.at);
@@ -144,6 +183,33 @@ export async function rechargeAfterClaims(
       if (!affected) continue;
       const { card } = await transcriptCardOf(storage, client, sessionId, agentId, ev.ts, ev.sourcePath);
       if (await chargeStoredTurn(storage, ev, card, touched)) moved++;
+    }
+  }
+  return moved;
+}
+
+/**
+ * GH-411: agy's version of the above. A claim decides the later turns of its
+ * conversation and of the subagents under it, and a subagent's first claim
+ * their earlier ones too.
+ */
+async function rechargeAgyAfterClaims(
+  storage: StorageProvider, claims: Array<{ sessionId: string; at: string }>, touched: Set<string>, sourcePath: string,
+): Promise<number> {
+  const agyDir = agyDirOf(sourcePath);
+  const pace = turnPacer();
+  let moved = 0;
+  for (const sessionId of new Set(claims.map((c) => c.sessionId))) {
+    const times = claims.filter((c) => c.sessionId === sessionId).map((c) => c.at).sort();
+    const first = await storage.firstTranscriptClaim('agy', sessionId, '');
+    const decidesEarlier = !!first && times.includes(first.at) && agySpawnChain(agyDir, sessionId).length > 0;
+    for (const id of [sessionId, ...agyDescendants(agyDir, sessionId)]) {
+      const events = await storage.queryTokenEvents({ client: 'agy', sessionId: id, ...(decidesEarlier ? {} : { since: times[0] }) });
+      for (const ev of events) {
+        await pace();
+        const { card } = await agyCardOf(storage, id, ev.ts, ev.sourcePath);
+        if (await chargeStoredTurn(storage, ev, card, touched)) moved++;
+      }
     }
   }
   return moved;

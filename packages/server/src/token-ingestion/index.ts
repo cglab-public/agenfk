@@ -14,6 +14,7 @@ export type {
 export { parseClaudeCodeJsonl } from './parsers/claude-code';
 export { parseCodexJsonl } from './parsers/codex';
 export { parsePiJsonl } from './parsers/pi';
-export { parseAgyJsonl, resolveAgyCwd } from './parsers/agy';
+export { parseAgyJsonl } from './parsers/agy';
+export { resolveAgyCwd } from './agyConversations';
 export { createUsageIngestion, defaultIngestionSources } from './service';
 export type { UsageIngestion, SessionRef } from './service';

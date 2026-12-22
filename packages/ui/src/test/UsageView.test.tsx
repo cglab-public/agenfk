@@ -19,7 +19,7 @@ import { WorktreePanel } from '../components/WorktreePanel';
 import { api } from '../api';
 import { guardTokens } from './helpers/tokenGuard';
 
-vi.mock('../api', () => ({ api: { getItem: vi.fn(), getTokenEvents: vi.fn(), listItems: vi.fn(), getGitStatus: vi.fn(), getFileDiff: vi.fn(), getPriceTable: vi.fn() } }));
+vi.mock('../api', () => ({ api: { getItem: vi.fn(), getTokenEvents: vi.fn(), listItems: vi.fn(), getGitStatus: vi.fn(), getFileDiff: vi.fn(), getPriceTable: vi.fn(), getItemUsage: vi.fn() } }));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -132,6 +132,43 @@ describe('UsageView', () => {
     expect(within(section('Usage summary')).getByText(/2 sub-cards/)).toBeDefined();
   });
 
+  it('on an open parent, counts what its sub-cards have used so far', async () => {
+    const used = totals({ turns: 375, input: 900, cacheRead: 9000, output: 100, estimatedCostUsd: 12.5 });
+    vi.mocked(api.getItem).mockResolvedValue({ id: 'epic', status: 'TODO', createdAt: '2026-12-22T08:00:00.000Z', history: [] } as never);
+    vi.mocked(api.listItems).mockResolvedValue([{ id: 'story', title: 'Open story', status: 'WORK' }] as never);
+    vi.mocked(api.getItemUsage).mockResolvedValue({
+      byModel: [{ client: 'agy', model: 'gemini-4-neon-medium', ...used }], total: used, byStep: [], cards: 15,
+      subCards: [{ id: 'story', title: 'Open story', total: used }, { id: 'idle', title: 'Idle story', total: totals() }],
+    } as never);
+    wrap(<UsageView itemId="epic" />);
+
+    const summary = await screen.findByRole('region', { name: 'Usage summary' });
+    expect(within(summary).getByText('10,000')).toBeDefined();
+    expect(within(summary).getByText('≈ $12.50')).toBeDefined();
+    expect(within(summary).getByText(/includes 14 sub-cards/i)).toBeDefined();
+    // The story's own steps say nothing yet: its row is what is under it.
+    expect(within(section('Usage by sub-card')).getAllByRole('listitem').map((li) => li.textContent)).toEqual([expect.stringMatching(/Open story.*10,000.*375 turns/)]);
+    expect(within(screen.getByRole('list', { name: 'Models' })).getByText('gemini-4-neon-medium')).toBeDefined();
+    expect(screen.queryByRole('region', { name: 'Usage by step' })).toBeNull();
+    expect(api.getItemUsage).toHaveBeenCalledWith('epic');
+  });
+
+  it('on an open parent whose sub-card usage cannot be read, says so instead of passing its own off as the total', async () => {
+    vi.mocked(api.getItem).mockResolvedValue(card as never);
+    vi.mocked(api.listItems).mockResolvedValue([{ id: 'story', title: 'Open story', status: 'WORK' }] as never);
+    vi.mocked(api.getItemUsage).mockRejectedValue(new Error('down'));
+    wrap(<UsageView itemId="i1" />);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/could not read/i);
+    expect(screen.queryByRole('region', { name: 'Usage summary' })).toBeNull();
+  });
+
+  it('asks for sub-card usage only on an open parent', async () => {
+    vi.mocked(api.getItem).mockResolvedValue(card as never);
+    wrap(<UsageView itemId="i1" />);
+    await screen.findByRole('region', { name: 'Usage summary' });
+    expect(api.getItemUsage).not.toHaveBeenCalled();
+  });
+
   it('a reopened sub-card shows its recorded steps, not the stale total of its earlier close', async () => {
     const closed = { byModel: [], total: totals({ turns: 3, input: 42 }), byStep: [], cards: 2, atStatus: 'DONE' };
     vi.mocked(api.getItem).mockResolvedValue({ id: 'story', status: 'DONE', createdAt: 'x', usageByStep: [], cardUsage: closed } as never);
@@ -149,7 +186,7 @@ describe('UsageView', () => {
     vi.mocked(api.getItem).mockResolvedValue({ ...card, usageByStep: [] } as never);
     wrap(<UsageView itemId="i1" />);
     expect(await screen.findByText(/no usage recorded/i)).toBeDefined();
-    expect(screen.getByText(/Claude Code, Codex and pi/)).toBeDefined();
+    expect(screen.getByText(/Claude Code, Codex, pi and Antigravity/)).toBeDefined();
   });
 
   it('says when the totals may be missing turns, and marks the step', async () => {

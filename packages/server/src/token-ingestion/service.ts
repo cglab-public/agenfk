@@ -2,7 +2,8 @@ import * as path from 'path';
 import type { PricesData, StorageProvider } from '@agenfk/core';
 import { ingestOnce, type IngestionSource } from './watcher';
 import { parseClaudeCodeJsonl, hasSubagents } from './parsers/claude-code';
-import { reattributeNestedHelpers, reattributeSubagentUsage } from './reattribute';
+import { reattributeAgySubagents, reattributeNestedHelpers, reattributeSubagentUsage } from './reattribute';
+import { agyDescendants } from './agyConversations';
 import { parseCodexJsonl } from './parsers/codex';
 import { parsePiJsonl } from './parsers/pi';
 import { parseAgyJsonl } from './parsers/agy';
@@ -90,6 +91,8 @@ export function createUsageIngestion(opts: {
     .catch((e: Error) => console.error('[USAGE] GH-398 re-attribution failed:', e.message));
   serial(() => reattributeNestedHelpers(opts.storage))
     .catch((e: Error) => console.error('[USAGE] GH-400 re-attribution failed:', e.message));
+  serial(() => reattributeAgySubagents(opts.storage))
+    .catch((e: Error) => console.error('[USAGE] GH-411 re-attribution failed:', e.message));
 
   const pass = (fileFilter?: (client: string, abs: string, rel: string) => boolean) =>
     serial(async () => ingestOnce({
@@ -114,7 +117,12 @@ export function createUsageIngestion(opts: {
     runOnce: () => pass(),
     flush: async (sessions) => {
       if (!sessions.length) return 0;
-      return pass((client, _abs, rel) => sessions.some((s) => s.client === client && rel.includes(s.sessionId)));
+      // GH-411: an agy subagent is a session of its own, and one with no card is on its spawner's.
+      const agyDirs = opts.sources.filter((s) => s.client === 'agy').map((s) => path.dirname(s.rootDir));
+      const wanted = sessions.flatMap((s) => (s.client === 'agy'
+        ? [s, ...agyDirs.flatMap((dir) => agyDescendants(dir, s.sessionId)).map((sessionId) => ({ client: 'agy', sessionId }))]
+        : [s]));
+      return pass((client, _abs, rel) => wanted.some((s) => s.client === client && rel.includes(s.sessionId)));
     },
     start: () => {
       if (!stopped) return;
