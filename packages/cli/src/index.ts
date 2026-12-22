@@ -1073,13 +1073,71 @@ program
     }
   });
 
+/**
+ * `agenfk ui --terminal [tab|pane]` (GH-458): the read-only board in the terminal.
+ * No mode runs it here; `tab` and `pane` open it inside herdr, in a new tab of the
+ * current workspace or a side pane of the current tab, relaunching it plain there.
+ */
+async function terminalBoard(options: { project?: string; filter?: string; mode?: string }): Promise<void> {
+    if (options.mode !== undefined && options.mode !== 'tab' && options.mode !== 'pane') {
+      console.error(chalk.red(`--terminal takes tab or pane, not "${options.mode}".`));
+      process.exitCode = 1;
+      return;
+    }
+    const projectId = options.project || findProjectId(process.cwd());
+    if (!projectId) {
+      console.error(chalk.red('No project here: run inside an agenfk project, or pass --project <id> (see agenfk list-projects).'));
+      process.exitCode = 1;
+      return;
+    }
+    if (options.mode) {
+      const { inHerdr, launchInHerdr } = await import('./board/herdr.js');
+      if (inHerdr(process.env)) {
+        // This very CLI, not whatever `agenfk` the pane's PATH finds first.
+        const argv = [process.execPath, process.argv[1], 'ui', '--terminal', '--project', projectId];
+        if (options.filter) argv.push('--open', options.filter);
+        try {
+          launchInHerdr(options.mode as 'tab' | 'pane', process.env, argv, { cwd: process.cwd() });
+          return;
+        } catch (e: any) {
+          console.error(chalk.red(`Could not open the board in herdr: ${e?.message ?? e}`));
+          process.exitCode = 1;
+          return;
+        }
+      }
+      // Never fall back to running here: whoever asked for a tab or a pane (an
+      // agent, often) is not looking at this terminal, and the board would run
+      // unseen and never exit.
+      console.error(chalk.red(`--terminal ${options.mode} opens the board in herdr, and this is not inside herdr. Run agenfk ui --terminal to show it here.`));
+      process.exitCode = 1;
+      return;
+    }
+    const { runBoard } = await import('./board/run.js');
+    try {
+      await runBoard({ apiUrl: API_URL, projectId, filter: options.filter, selfArgv: [process.execPath, process.argv[1]] });
+    } catch (e: any) {
+      console.error(chalk.red(`Could not load the board from ${API_URL}: ${e?.message ?? e}. Is the server up? (agenfk up)`));
+      process.exitCode = 1;
+    }
+}
+
 program
   .command('ui')
   .description('Open the dashboard: the desktop app when there is one, otherwise the browser')
   .option('--open <itemId>', 'Open the dashboard with that item highlighted (deep-links the Search Box to the item id)')
   .option('--details', 'With --open: open the card itself, on its Overview tab (where a step is approved), instead of only highlighting it')
   .option('--web', 'Force the browser, even when the desktop app is installed or running')
-  .action(async (options: { open?: string; web?: boolean; details?: boolean }) => {
+  .option('--terminal [mode]', 'Show the board in the terminal instead (read-only, live): here, or inside herdr in a new tab (tab) or a side pane (pane). Piped, it prints once')
+  .option('--project <id>', 'With --terminal: the project to show (default: the current directory\'s project)')
+  .action(async (options: { open?: string; web?: boolean; details?: boolean; terminal?: string | boolean; project?: string }) => {
+    if (options.terminal !== undefined) {
+      await terminalBoard({
+        project: options.project,
+        filter: options.open?.trim() || undefined,
+        mode: options.terminal === true ? undefined : String(options.terminal),
+      });
+      return;
+    }
     console.log(chalk.cyan('🌐 Opening UI...'));
 
     const rootDir = path.resolve(__dirname, '../../..');

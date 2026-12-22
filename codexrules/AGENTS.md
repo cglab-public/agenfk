@@ -234,6 +234,7 @@ This is the full workflow surface. In Codex, call the **`mcp__agenfk__*` tool** 
 | Force-kill all processes/ports | `agenfk kill` |
 | Open / show the dashboard | `agenfk ui` |
 | Show item in the dashboard | `agenfk ui --open <itemId> [--details]` — opens the web UI with that item highlighted (deep-links the Search Box to the item id); `--details` also opens the card on its Overview tab |
+| Show the board in the terminal | `agenfk ui --terminal [tab\|pane] [--project <id>] [--open <itemId>]` — read-only, live; no mode shows it in the current terminal; inside herdr, `tab` opens it in a new tab of the current workspace and `pane` in a side pane of the current tab; `--open` starts it filtered to that card; piped, it prints the board once |
 | Check framework health | `agenfk health` |
 | Upgrade the framework | `agenfk upgrade [-f/--force][-b/--beta][--version <ver>][--json][--debuglog]` |
 | Back up the database | `agenfk backup` |

@@ -2,6 +2,37 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.9] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.8: everything in 2.2.0-beta.1 to 2.2.0-beta.8, plus the changes below.
+
+**CLI: the terminal board**
+
+- **Columns take the flow's step colours, like the web board (#458, #463).** `agenfk ui --terminal` used a fixed palette by column position. It now uses the step's own colour, else the web board's default for the status, else the colour the web board gives that step name, with the dark-theme values. The column bars, the selected card's border and the compact headings use it, with dark or white bar text picked for contrast. Terminals without true colour get the nearest colour, and piped output stays plain.
+
+## [2.2.0-beta.8] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.7: everything in 2.2.0-beta.1 to 2.2.0-beta.7, plus the changes below.
+
+**CLI: the terminal board**
+
+- **It is `agenfk ui --terminal` only (#458, #461).** `agenfk board` from 2.2.0-beta.7 is removed. `agenfk ui --terminal` shows the board in the current terminal, also inside herdr. `agenfk ui --terminal tab` opens it in a new tab of the current herdr workspace, and `agenfk ui --terminal pane` in a side pane of the current tab (the herdr mode `side` is now `pane`). `--project` and `--open <id>` still apply. Piped, it prints the board once, so `--once` is gone.
+- **↑/↓ and the mouse wheel walk every card (#462).** At a column's last card they go on into the next column with cards, so the stacked layout of a narrow pane scrolls as one list.
+- **No more flicker (#462).** A repaint writes only the lines that changed, inside one synchronized frame, and nothing when nothing changed.
+- **Agents can open it in herdr (#462).** From an agent's tool shell (herdr's socket, workspace and tab, but no pane of its own), `--terminal pane` splits the focused pane of the agent's tab and `--terminal tab` opens in its workspace. `--terminal tab|pane` that cannot open in herdr now exits 1 instead of running the board in place, and with `TERM=dumb` the board prints once and exits.
+
+## [2.2.0-beta.7] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.6: everything in 2.2.0-beta.1 to 2.2.0-beta.6, plus the changes below.
+
+**CLI**
+
+- **`agenfk board`: the board in the terminal (#458, #459).** A read-only Kanban of the project's active flow, live over the server's socket. Cards show as tiles with a type badge, the short id and the issue key. TODO and DONE show as counts. A card an agent is working on gets a spinning icon and a green border. Arrows or the mouse select a card, and Enter or a second click opens its details. The details show the description and the last comments with Markdown formatted. `/` filters, `p` switches project, `o` opens the card on the web board, and `--once` prints the board and exits. Inside herdr, `--herdr side` opens it in a side pane and `--herdr tab` in a new tab. `agenfk ui --terminal [side|tab]` opens the same board instead of the browser.
+
+**Security**
+
+- **vite 7.3.8 for the test runner.** The vite that vitest uses moves from 7.3.7 to 7.3.8 (critical advisory GHSA-p4f5-76q4-ffq7). The board and hub UI already used vite 8.
+
 ## [2.2.0-beta.6] — 2026-12-15
 
 Beta, cumulative over 2.2.0-beta.5: everything in 2.2.0-beta.1 to 2.2.0-beta.5, plus the changes below.
