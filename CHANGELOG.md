@@ -2,6 +2,24 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.11] — 2026-12-23
+
+Beta, cumulative over 2.2.0-beta.10: everything in 2.2.0-beta.1 to 2.2.0-beta.10, plus the changes below.
+
+**Usage: Antigravity (agy) subagents**
+
+- **Subagent usage is charged to the right card (#411, #466).** An agy subagent's turns go to the card it has claimed, else to the first card it claims later, else to the card its spawner was on. Before, turns before the first claim, and every turn of a subagent that claimed nothing, were on no card.
+- **Subagents in agy worktrees count for their spawner's project (#411, #466).** They used to match any project whose root contains the home directory.
+- **Stored history is corrected once (#466).** The first server start after the upgrade moves stored agy turns onto their cards and projects. It never moves a turn off a card. The hub is not sent closed cards again, so its totals for those can stay too low.
+
+**Board**
+
+- **Open parent cards show their usage (#466).** The Usage tab of an open epic or story adds its own usage and its sub-cards'. Before, a parent showed a total only after it closed. The API is `GET /items/:id/usage`.
+
+**Security**
+
+- **es-toolkit 1.54.0 (#466).** The version that mermaid uses moves from 1.49.0 to 1.54.0 (high-severity advisory GHSA-mc5p-3gj7-h877).
+
 ## [2.2.0-beta.10] — 2026-12-23
 
 Beta, cumulative over 2.2.0-beta.9: everything in 2.2.0-beta.1 to 2.2.0-beta.9, plus the changes below.
