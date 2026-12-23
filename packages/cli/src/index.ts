@@ -29,7 +29,7 @@ import { registerHubCommands } from './commands/hub.js';
 import { HUB_ADMIN_SKILL } from './hubAdmin/skill.js';
 import { registerAirlockCommands } from './commands/airlock.js';
 import { registerCiCommands } from './commands/ci.js';
-import { runHeadlessVerify, formatHeadlessVerifyText, HEADLESS_STEP_ROLES } from './commands/verifyHeadless.js';
+import { runHeadlessVerify, formatHeadlessVerifyText, writeAndExit, HEADLESS_STEP_ROLES } from './commands/verifyHeadless.js';
 import { toonEncode } from './toon.js';
 import { releaseHint } from './releaseHint.js';
 import { ensureLocalIgnored, stripLegacyProjectId, readLegacyProjectId, projectFileTracked, writeLocalProjectId, LOCAL_FILE_REL } from './localProject.js';
@@ -4652,19 +4652,23 @@ program
           json: Boolean(options.json),
         });
         if (options.json) {
-          console.log(JSON.stringify(result, null, 2));
-        } else {
-          const text = formatHeadlessVerifyText(result);
-          if (result.passed) console.log(chalk.green(text));
-          else console.error(chalk.red(text));
+          await writeAndExit(process.stdout, JSON.stringify(result, null, 2), result.exitCode);
+          return;
         }
-        process.exit(result.exitCode);
+        const text = formatHeadlessVerifyText(result);
+        if (result.passed) {
+          await writeAndExit(process.stdout, chalk.green(text), result.exitCode);
+        } else {
+          await writeAndExit(process.stderr, chalk.red(text), result.exitCode);
+        }
         return;
       } catch (e: any) {
         const msg = e?.message || String(e);
-        if (options.json) console.log(JSON.stringify({ passed: false, exitCode: 1, error: msg }));
-        else console.error(chalk.red(`Error: ${msg}`));
-        process.exit(1);
+        if (options.json) {
+          await writeAndExit(process.stdout, JSON.stringify({ passed: false, exitCode: 1, error: msg }), 1);
+        } else {
+          await writeAndExit(process.stderr, chalk.red(`Error: ${msg}`), 1);
+        }
         return;
       }
     }
