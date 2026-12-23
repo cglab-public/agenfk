@@ -2,6 +2,15 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.10] — 2026-12-23
+
+Beta, cumulative over 2.2.0-beta.9: everything in 2.2.0-beta.1 to 2.2.0-beta.9, plus the changes below.
+
+**CLI & Airlock**
+
+- **Mount `~/.gemini/config` for Airlock `agy` sessions (#464).** `STATE.agy` now mounts `~/.gemini/config` alongside `~/.gemini/antigravity-cli` so Antigravity CLI can create project state under `~/.gemini/config/projects/` inside read-only microVMs while keeping host-code paths (`hooks.json`, `plugins`, `skills`, `mcp_config.json`) in `denyWrite`.
+- **Drain stdout before exiting `agenfk verify --headless` (#464).** `verify --headless --json` now flushes stdout before calling `process.exit`, preventing >64 KB JSON payloads from being truncated when piped.
+
 ## [2.2.0-beta.9] — 2026-12-21
 
 Beta, cumulative over 2.2.0-beta.8: everything in 2.2.0-beta.1 to 2.2.0-beta.8, plus the changes below.
