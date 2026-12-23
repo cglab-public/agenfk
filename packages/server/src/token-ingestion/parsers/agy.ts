@@ -1,15 +1,10 @@
 import { randomUUID } from 'crypto';
-import * as fs from 'fs';
 import * as path from 'path';
-import { fileURLToPath } from 'url';
 import type { TokenEvent } from '@agenfk/core';
 import type { SessionLogParser } from '../watcher';
 import type { TranscriptClaim } from './claude-code';
 import { numberOr } from './numbers';
-
-// Built-in Node 22+ sqlite module (same pattern as @agenfk/storage-sqlite).
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const sqlite = require('node:sqlite') as typeof import('node:sqlite');
+import { agyDirOf, isAgyWorktree, resolveAgyCwd } from '../agyConversations';
 
 interface PendingCall {
   kind: 'gatekeeper' | 'verify';
@@ -53,46 +48,6 @@ function conversationIdFromPath(sourcePath: string): string {
   const m = /\/brain\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/.exec(norm);
   if (m) return m[1];
   return path.basename(path.dirname(sourcePath));
-}
-
-/**
- * Resolve workspace `cwd` for an Antigravity conversation from
- * `<agyDir>/conversation_summaries.db` (read-only). Returns undefined when the
- * DB is absent, unreadable, or has no `file://` workspace URI for this id.
- */
-export function resolveAgyCwd(sourcePath: string, conversationId: string): string | undefined {
-  if (!conversationId) return undefined;
-  // <agyDir>/brain/<convId>/.system_generated/logs/transcript.jsonl -> <agyDir>
-  const agyDir = path.resolve(path.dirname(sourcePath), '..', '..', '..', '..');
-  const dbPath = path.join(agyDir, 'conversation_summaries.db');
-  if (!fs.existsSync(dbPath)) return undefined;
-
-  let db: InstanceType<typeof sqlite.DatabaseSync> | null = null;
-  try {
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    const row = db
-      .prepare('SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?')
-      .get(conversationId) as { workspace_uris?: unknown } | undefined;
-    if (!row || typeof row.workspace_uris !== 'string' || !row.workspace_uris.trim()) return undefined;
-    const uris = JSON.parse(row.workspace_uris);
-    if (!Array.isArray(uris)) return undefined;
-    for (const uri of uris) {
-      if (typeof uri !== 'string') continue;
-      if (uri.startsWith('file://')) {
-        try {
-          return fileURLToPath(uri);
-        } catch {
-          continue;
-        }
-      }
-      if (path.isAbsolute(uri)) return uri;
-    }
-  } catch {
-    return undefined;
-  } finally {
-    try { db?.close(); } catch { /* ignore close errors */ }
-  }
-  return undefined;
 }
 
 /** Extract AgEnFK gatekeeper/verify calls from shell `run_command` strings. */
@@ -225,7 +180,9 @@ export const parseAgyJsonl: SessionLogParser = (text, sourcePath, baseOffset, ct
   const events: TokenEvent[] = [];
   const sessionId = conversationIdFromPath(sourcePath);
   const saved = (ctx?.state ?? null) as AgyState | null;
-  const cwd = saved?.cwd || resolveAgyCwd(sourcePath, sessionId);
+  // Before GH-411 a subagent's own worktree was saved here: not the project it works for.
+  const savedCwd = saved?.cwd && !isAgyWorktree(agyDirOf(sourcePath), saved.cwd) ? saved.cwd : undefined;
+  const cwd = savedCwd || resolveAgyCwd(sourcePath, sessionId);
   const pending: Record<string, PendingCall[]> = { ...(saved?.pending ?? {}) };
 
   let off = baseOffset;

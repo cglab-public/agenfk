@@ -5,14 +5,15 @@
  */
 import { useQuery } from '@tanstack/react-query';
 import { api } from './api';
-import type { AgEnFKItem } from './types';
-import { closeTotalOf, currentStepSince, summarizeCardUsage, type CardUsageSummary } from './usage';
+import type { AgEnFKItem, ItemUsage } from './types';
+import { cardTotalOf, closeTotalOf, currentStepSince, summarizeCardUsage, type CardUsageSummary } from './usage';
 
 /** Live turns land within a poll of the ingester (30 s); no need to ask faster. */
 const REFRESH_MS = 15_000;
 
 export function useCardUsage(itemId: string | null, given?: AgEnFKItem | null): {
-  children: AgEnFKItem[];
+  /** Each sub-card's usage, for where a parent's tokens went. */
+  children: ItemUsage['subCards'];
   item: AgEnFKItem | null;
   summary: CardUsageSummary | null;
   isPending: boolean;
@@ -41,11 +42,23 @@ export function useCardUsage(itemId: string | null, given?: AgEnFKItem | null): 
     enabled: Boolean(itemId),
     refetchInterval: REFRESH_MS,
   });
+  const subCards = Array.isArray(children.data) ? (children.data as AgEnFKItem[]) : [];
+  // An open parent has no close total: what is under it is counted as it stands now.
+  const soFar = useQuery({
+    queryKey: ['usage-so-far', itemId],
+    queryFn: () => api.getItemUsage(itemId!),
+    enabled: Boolean(item && !closeTotalOf(item) && subCards.length),
+    refetchInterval: REFRESH_MS,
+  });
+  const usage = item && !closeTotalOf(item) ? soFar.data ?? null : null;
+  const summary = item ? summarizeCardUsage(item, live.data ?? [], usage) : null;
   return {
-    children: Array.isArray(children.data) ? (children.data as AgEnFKItem[]) : [],
+    children: usage?.subCards ?? subCards.map((c) => ({ id: c.id, title: c.title, total: cardTotalOf(c) })),
     item,
-    summary: item ? summarizeCardUsage(item, live.data ?? []) : null,
-    isPending: !item && fetched.isPending,
-    isError: fetched.isError,
+    summary,
+    // "Nothing measured" is not known until what is under the card has been asked for.
+    isPending: item ? !summary?.measured && (children.isLoading || soFar.isLoading) : fetched.isPending,
+    // Without what is under it, an open parent's own turns would pass for its total.
+    isError: fetched.isError || (soFar.isError && !soFar.data),
   };
 }

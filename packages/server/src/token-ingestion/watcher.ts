@@ -298,7 +298,7 @@ export async function ingestOnce(opts: IngestionPollerOptions): Promise<number> 
       const newClaims = await recordClaims(opts.storage, source.client, result.claims, cards);
       const recharged = new Set<string>();
       if (opts.attributeEvents && source.ownClaims && newClaims.length) {
-        await rechargeAfterClaims(opts.storage, source.client as TokenEvent['client'], newClaims, recharged);
+        await rechargeAfterClaims(opts.storage, source.client as TokenEvent['client'], newClaims, recharged, abs);
       }
       if (opts.attributeEvents && ownClaims === undefined) ownClaims = source.ownClaims ? await source.ownClaims(abs) : false;
       // Tag every event with the source's client name (parsers may not know it).
@@ -440,7 +440,7 @@ export async function attributeTokenEvent(storage: StorageProvider, ev: TokenEve
   if (itemId) ev.itemId = itemId;
 }
 
-async function findProjectForCwd(storage: StorageProvider, cwd: string | undefined): Promise<Project | null> {
+export async function findProjectForCwd(storage: StorageProvider, cwd: string | undefined): Promise<Project | null> {
   if (!cwd) return null;
   const projects = await storage.listProjects();
   let best: { project: Project; rootLength: number } | null = null;

@@ -4,9 +4,10 @@ import * as readline from 'readline';
 import { Status, isBoundaryStep } from '@agenfk/core';
 import type { StorageProvider, TokenEvent } from '@agenfk/core';
 import { parseClaudeCodeJsonl, hasSubagents } from './parsers/claude-code';
-import { CardRefs, recordClaims, type ParserContext } from './watcher';
+import { CardRefs, findProjectForCwd, recordClaims, type ParserContext } from './watcher';
+import { agyDirOf, agySpawnChain, resolveAgyCwd } from './agyConversations';
 import {
-  agentIdOf, chargeStoredTurn, isSubagentLog, parentLogOf, rechargeAfterClaims, recomputeStoredUsage, siblingLogOf, spawnerOf, transcriptCardOf,
+  agentIdOf, chargeStoredTurn, isSubagentLog, parentLogOf, rechargeAfterClaims, recomputeStoredUsage, siblingLogOf, spawnerOf, transcriptCardOf, turnPacer,
   type TranscriptCard,
 } from './transcriptCards';
 
@@ -14,6 +15,10 @@ import {
 export const REATTRIBUTION_MIGRATION = 'migration:gh398_subagent_attribution:v1';
 /** The marker of GH-400's one-off pass over the turns of helpers spawned by a subagent. */
 export const NESTED_HELPER_MIGRATION = 'migration:gh400_nested_helper_attribution:v1';
+/** The marker of GH-411's one-off pass over the turns of agy subagents. */
+export const AGY_SUBAGENT_MIGRATION = 'migration:gh411_agy_subagent_attribution:v1';
+/** The cards that pass was about to charge turns to, for a start after one that did not finish. */
+const AGY_SUBAGENT_PENDING = `${AGY_SUBAGENT_MIGRATION}:pending`;
 
 export interface ReattributionReport {
   skipped: boolean;
@@ -224,6 +229,74 @@ export async function reattributeNestedHelpers(
     `[USAGE] GH-400 re-attribution: moved ${report.moved} turn(s) of helpers spawned by a subagent to the card `
     + `that subagent was on, recomputed the stored usage of ${report.cardsRecomputed} card(s). `
     + 'Usage already sent to the hub is not rewritten from here.',
+  );
+  return report;
+}
+
+export interface AgySubagentReport {
+  skipped: boolean;
+  /** Turns of agy subagents moved from no card onto theirs. */
+  moved: number;
+  /** Turns still on no card, moved to the project their subagent worked for. */
+  reprojected: number;
+  /** Cards whose stored usage (step rows, close total) was recomputed. */
+  cardsRecomputed: number;
+}
+
+/**
+ * GH-411: charge again, once, the stored turns of agy subagents that are on no
+ * card. They were stored without knowing who spawned the subagent, so one that
+ * never claimed a card, or had not yet, was on none, and one in a worktree agy
+ * made was counted for whichever project contains agy's data folder. The claims
+ * are in the store already: agy's were always recorded as its logs were read.
+ * Like GH-400's pass this only moves turns onto a card, never off one. The
+ * cards are written down before the first turn moves: a moved turn is on a card
+ * and not looked at again, so a pass cut short would leave their totals stale.
+ * Runs once; `force` runs it again.
+ */
+export async function reattributeAgySubagents(
+  storage: StorageProvider,
+  opts: { force?: boolean; log?: (message: string) => void } = {},
+): Promise<AgySubagentReport> {
+  const report: AgySubagentReport = { skipped: false, moved: 0, reprojected: 0, cardsRecomputed: 0 };
+  if (!opts.force && await storage.getIngestionMeta(AGY_SUBAGENT_MIGRATION)) return { ...report, skipped: true };
+
+  const pace = turnPacer();
+  const toCard: Array<{ ev: TokenEvent; card: TranscriptCard }> = [];
+  const toProject: Array<{ ev: TokenEvent; project: string }> = [];
+  /** The project each subagent worked for, null when unknown. */
+  const projects = new Map<string, string | null>();
+  for (const ev of await storage.queryTokenEvents({ client: 'agy', itemId: null })) {
+    if (!ev.sessionId || !agySpawnChain(agyDirOf(ev.sourcePath), ev.sessionId).length) continue;
+    await pace();
+    const { card } = await transcriptCardOf(storage, 'agy', ev.sessionId, '', ev.ts, ev.sourcePath);
+    if (card?.itemId) { toCard.push({ ev, card }); continue; }
+    if (!projects.has(ev.sessionId)) {
+      projects.set(ev.sessionId, (await findProjectForCwd(storage, resolveAgyCwd(ev.sourcePath, ev.sessionId)))?.id ?? null);
+    }
+    const project = projects.get(ev.sessionId);
+    if (project && project !== ev.projectId) toProject.push({ ev, project });
+  }
+
+  const touched = new Set<string>(JSON.parse(await storage.getIngestionMeta(AGY_SUBAGENT_PENDING) ?? '[]'));
+  for (const { card } of toCard) touched.add(card.itemId!);
+  await storage.setIngestionMeta(AGY_SUBAGENT_PENDING, JSON.stringify([...touched]));
+  for (const { ev, card } of toCard) {
+    await pace();
+    if (await chargeStoredTurn(storage, ev, card, touched)) report.moved++;
+  }
+  for (const { ev, project } of toProject) {
+    await pace();
+    await storage.setTokenEventItem(ev.id, null, project);
+    report.reprojected++;
+  }
+
+  report.cardsRecomputed = await recomputeStoredUsage(storage, touched);
+  await storage.setIngestionMeta(AGY_SUBAGENT_MIGRATION, JSON.stringify({ ...report, at: new Date().toISOString() }));
+  (opts.log ?? console.log)(
+    `[USAGE] GH-411 re-attribution: moved ${report.moved} turn(s) of agy subagents onto the card they were working for, `
+    + `counted ${report.reprojected} turn(s) on no card for the right project, `
+    + `recomputed the stored usage of ${report.cardsRecomputed} card(s).`,
   );
   return report;
 }

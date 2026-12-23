@@ -40,7 +40,7 @@ import { defaultDeadletterPath } from "./hub/flusher.js";
 import { resolveActor } from "./hub/identity";
 import { createUsageIngestion, defaultIngestionSources, type UsageIngestion } from "./token-ingestion/service.js";
 import { createPriceTable, fetchPublicPriceTable, type PriceTable } from "./token-ingestion/priceTable.js";
-import { computeCardUsage, computeOwnUsage, computeStepUsage, describeCardUsage, describeUsage } from "./usage/stepUsage.js";
+import { computeCardUsage, computeItemUsage, computeOwnUsage, computeStepUsage, describeCardUsage, describeUsage } from "./usage/stepUsage.js";
 import { createNoCardUsageSender, fileSentState, localMidnight, mergeUsage, noCardUsageByDay, type NoCardUsageSender } from "./usage/noCardUsage.js";
 import type { CardUsage, StepUsage, UsageSummary } from "@agenfk/core";
 import { spawnSync } from 'child_process';
@@ -7794,6 +7794,13 @@ app.get("/items/:id", asyncHandler(async (req: any, res: any) => {
     return res.status(404).json({ error: "Item not found" });
   }
   res.json(withActiveRun(req.query.records === '1' ? item : listShape(item)));
+}));
+
+/** GH-411: a card's usage so far with its sub-cards', closed or not; the board shows it on an open parent. */
+app.get("/items/:id/usage", limitBoardRoutes, asyncHandler(async (req: any, res: any) => {
+  const usage = await computeItemUsage(storage, req.params.id);
+  if (!usage) return res.status(404).json({ error: "Item not found" });
+  res.json(usage);
 }));
 
 /**
