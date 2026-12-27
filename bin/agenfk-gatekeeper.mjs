@@ -130,9 +130,9 @@ async function checkInProgress() {
 /**
  * Antigravity CLI (agy, GH-451) sends `{ toolCall: { name, args } }` with PascalCase args, and
  * blocks a call only on `{"decision":"deny"}`: the `block` Claude Code reads is not a decision agy
- * knows, so it would let the edit through. `{}` passes the call on without auto-approving it, which
- * `allow` would do. The hook runs from the directory holding its hooks.json, so the agent's own
- * directory is the payload's `cwd`.
+ * knows, so it would let the edit through. With no objection the hook prints nothing: `allow` would
+ * auto-approve the call, and agy 1.5.23 (the Airlock image's) denies it on `{}`. The hook runs from
+ * the directory holding its hooks.json, so the agent's own directory is the payload's `cwd`.
  */
 export function isAgyPayload(input, argv = process.argv) {
     const i = argv.indexOf('--client');
@@ -164,11 +164,8 @@ function agyFilePath(input) {
 async function main() {
     const toolIntent = await getToolIntent();
     const agy = isAgyPayload(toolIntent);
-    // agy reads an answer on every call; Claude Code reads silence as no objection.
-    const pass = () => {
-        if (agy) process.stdout.write('{}');
-        process.exit(0);
-    };
+    // No objection is silence, for every client.
+    const pass = () => process.exit(0);
 
     // Extract file path from tool input (Edit/Write use file_path, NotebookEdit uses notebook_path)
     const filePath = agy
