@@ -160,6 +160,15 @@ export function effectivePolicyFor(
   return { ...org, hosts, rules, ...(machineImage ? { machineImage } : {}) };
 }
 
+/**
+ * The policy of a launch that requires enforce (GH-432): the one given - its hosts and
+ * rules, the project's overrides applied - enforced, and for every model, so a session
+ * that switches to a model the org does not select stays held to it.
+ */
+export function enforcedAirlockPolicy(policy: AirlockPolicy): AirlockPolicy {
+  return { ...policy, mode: 'enforce', models: [], appliesWhenModelUnknown: true };
+}
+
 export function normalizeAirlockPolicy(raw: unknown): AirlockPolicy {
   const r = isObject(raw) ? raw : {};
   const hosts = isObject(r.hosts) ? r.hosts : {};

@@ -6,6 +6,7 @@
  * keeps no state. The nonce names the launch, and the project the launch was
  * made for (PO-1, airlockLaunchNonce), signed with it, so the server judges
  * a sandbox's tool calls under that project and the agent cannot pick another.
+ * It also says when the launch requires enforce (GH-432, --require-enforce).
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
@@ -16,15 +17,26 @@ const macOf = (key: string, nonce: string): string =>
   createHmac('sha256', key).update(`airlock-session:${nonce}`).digest('hex');
 
 const PROJECT_ID = /^[A-Za-z0-9-]{1,128}$/;
-const LAUNCH_NONCE = /^[A-Za-z0-9-]+_(?:p([A-Za-z0-9-]{1,128})|n)$/;
+const LAUNCH_NONCE = /^[A-Za-z0-9-]+(_e)?_(?:p([A-Za-z0-9-]{1,128})|n)$/;
 
 /**
  * A launch's nonce, saying which project it was made for: `<random>_p<id>`, or
  * `<random>_n` for none (an id the marker cannot carry counts as none, and the
- * launcher asks for the org's policy then).
+ * launcher asks for the org's policy then). A launch that requires enforce has `_e`
+ * after `<random>`; a server from before it refuses that marker as one it cannot read.
  */
-export function airlockLaunchNonce(projectId: string | null, random: string = randomBytes(16).toString('hex')): string {
-  return projectId && PROJECT_ID.test(projectId) ? `${random}_p${projectId}` : `${random}_n`;
+export function airlockLaunchNonce(
+  projectId: string | null,
+  random: string = randomBytes(16).toString('hex'),
+  opts: { requireEnforce?: boolean } = {},
+): string {
+  const launch = opts.requireEnforce ? `${random}_e` : random;
+  return projectId && PROJECT_ID.test(projectId) ? `${launch}_p${projectId}` : `${launch}_n`;
+}
+
+/** Was this verified launch nonce made for a launch that requires enforce? */
+export function airlockMarkerRequiresEnforce(nonce: string): boolean {
+  return LAUNCH_NONCE.exec(nonce)?.[1] !== undefined;
 }
 
 /**
@@ -34,7 +46,7 @@ export function airlockLaunchNonce(projectId: string | null, random: string = ra
  */
 export function airlockMarkerProject(nonce: string): string | null | undefined {
   const m = LAUNCH_NONCE.exec(nonce);
-  return m ? (m[1] ?? null) : undefined;
+  return m ? (m[2] ?? null) : undefined;
 }
 
 export function mintAirlockSessionMarker(key: string, nonce: string = randomBytes(16).toString('hex')): string {

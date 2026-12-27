@@ -140,6 +140,23 @@ export const AIRLOCK_OFF_TTL_MS = 30_000;
 export const AIRLOCK_LAST_KNOWN_TTL_MS = 30_000;
 
 /**
+ * The policy copy in ~/.agenfk. In the machine of a launch that requires enforce (GH-432) root
+ * leaves airlock-require-enforce beside it: enforced then, on any model. Mirrors readState in
+ * bin/agenfk-airlock.mjs.
+ */
+export function readAirlockStateFile(homeDir: string = os.homedir()): AirlockState | null {
+  const dir = path.join(homeDir, '.agenfk');
+  let state: AirlockState | null = null;
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(dir, 'airlock-state.json'), 'utf8'));
+    if (s && typeof s === 'object' && !Array.isArray(s)) state = s;
+  } catch { /* none */ }
+  return fs.existsSync(path.join(dir, 'airlock-require-enforce'))
+    ? { ...state, mode: 'enforce', models: [], appliesWhenModelUnknown: true }
+    : state;
+}
+
+/**
  * True when the state file holds a policy the answer did not see: a higher
  * revision, or another source (hub and local revisions are counted apart).
  */
@@ -850,14 +867,7 @@ export function defaultDeps(): PiExtensionDeps {
     // Enforcing only when the policy says so: a missing runtime or script comes
     // back null, and the caller applies the unreachable rule to it.
     airlockVerdict: (request) => runHookScript('agenfk-airlock.mjs', [], request),
-    readAirlockState: () => {
-      try {
-        const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.agenfk', 'airlock-state.json'), 'utf8'));
-        return s && typeof s === 'object' && !Array.isArray(s) ? s : null;
-      } catch {
-        return null;
-      }
-    },
+    readAirlockState: () => readAirlockStateFile(),
     isSandboxed: () => airlockSandboxed(),
   };
 }

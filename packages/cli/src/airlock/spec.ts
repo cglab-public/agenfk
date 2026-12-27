@@ -156,6 +156,8 @@ export interface SandboxSpec {
   allowLocalBinding?: boolean;
   /** What the sandbox runs (SandboxSession.purpose): a runtime that keeps a machine runs a command beside a client. */
   purpose?: 'client' | 'command';
+  /** GH-432: the launch requires enforce. Its machine is shared with no session that does not. */
+  requireEnforce?: boolean;
 }
 
 type Entry = { kind: 'host' | 'cidr'; value: string; reason?: undefined } | { kind: 'bad'; reason: string; value?: undefined };

@@ -67,6 +67,14 @@ export interface EgressBroker {
   resolverToken?(machine: string): string | null;
 }
 
+/**
+ * What the machine's record says of its network. A session that requires enforce (GH-432) shares its
+ * machine with none that does not: theirs may turn to observe, and their relays carry calls judged
+ * as theirs. In the key, so that launchers from before the flag, which compare it too, stay out.
+ */
+const machineNetworkKey = (network: SandboxSpec['network'], requireEnforce?: boolean): string =>
+  (requireEnforce ? JSON.stringify({ ...JSON.parse(networkKey(network)), requireEnforce: true }) : networkKey(network));
+
 const hash16 = (s: string): string => crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
 
 /**
@@ -1607,10 +1615,13 @@ export class SmolvmRuntime implements AirlockRuntime {
 
 
   /** The live sessions' records: what each is (a record from before purposes were kept counts as a client). */
-  private liveSessionRecords(name: string): Array<{ purpose: string }> {
+  private liveSessionRecords(name: string): Array<{ purpose: string; requireEnforce?: boolean }> {
     const dir = path.join(this.machineDir(name), 'sessions');
     return this.liveSessions(name).flatMap((f) => {
-      try { return [{ purpose: String(JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')).purpose ?? 'client') }]; } catch { return []; }
+      try {
+        const r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+        return [{ purpose: String(r.purpose ?? 'client'), requireEnforce: r.requireEnforce }];
+      } catch { return []; }
     });
   }
 
@@ -1775,7 +1786,7 @@ export class SmolvmRuntime implements AirlockRuntime {
       const placeholders = this.placeholdersOf(name, [...spec.maskedEnv.map((m) => m.name), ...(spec.tokenEnv ?? []).map((t) => t.name),
         ...(spec.tokenLogin ? [CODEX_ACCESS_PLACEHOLDER, CODEX_REFRESH_PLACEHOLDER] : [])]);
       fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
-      fs.writeFileSync(sessionFile, JSON.stringify({ pid: process.pid, identity: this.d.processIdentity(process.pid), workspace, purpose: spec.purpose ?? 'client' }));
+      fs.writeFileSync(sessionFile, JSON.stringify({ pid: process.pid, identity: this.d.processIdentity(process.pid), workspace, purpose: spec.purpose ?? 'client', requireEnforce: spec.requireEnforce === true }));
       const shared = this.liveSessions(name).length > 1;
       if (!shared) {
         // No session but this one. A machine still running was left so by a session that is gone,
@@ -1803,9 +1814,17 @@ export class SmolvmRuntime implements AirlockRuntime {
       const applied = JSON.stringify({ pinned: plan.pinned, writable: plan.writable, readOnly: plan.readOnly, hidden: plan.hidden, ...(plan.homeReadOnly ? { homeReadOnly: plan.homeReadOnly } : {}), ...(plan.own?.length ? { own: plan.own } : {}) });
       const recorded = (file: string): string | null => { try { return fs.readFileSync(file, 'utf8'); } catch { return null; } };
       // The machine's policy, not the session's relay port (each launch has its own): story review.
-      if (shared && !joining && recorded(network) !== networkKey(spec.network)) {
+      if (shared && !joining && recorded(network) !== machineNetworkKey(spec.network, spec.requireEnforce)) {
         // One interceptor decides for the whole machine: a session under another network policy waits its turn.
-        throw new Error(`Another session is in the Airlock machine for ${workspace} under a different network policy, so nothing was launched. Launch it once that session has ended.`);
+        throw new Error(`Another session is in the Airlock machine for ${workspace} under a different network policy (or only one of the two has --require-enforce), so nothing was launched. Launch it once that session has ended.`);
+      }
+      // GH-432: a command joins on the session's terms, and these would let it out.
+      if (joining && spec.requireEnforce && (JSON.parse(recorded(network) ?? '{}') as SandboxSpec['network']).mode !== 'enforce') {
+        throw new Error(`The session in the Airlock machine for ${workspace} only observes, and this command must be enforced. Run it once that session has ended.`);
+      }
+      // One of an AgEnFK from before the flag records none, and would turn the machine to observe under it.
+      if (joining && spec.requireEnforce && this.liveSessionRecords(name).some((r) => r.requireEnforce === undefined)) {
+        throw new Error(`The session in the Airlock machine for ${workspace} is of an older AgEnFK, and this command must be enforced. Run it once that session has ended.`);
       }
       // Key injection: every session's injector must know the same placeholders for the same hosts,
       // whichever of them the decider sends a flow to.
@@ -1833,7 +1852,7 @@ export class SmolvmRuntime implements AirlockRuntime {
         throw new Error(`Another session is in the Airlock machine for ${workspace} with different file protections, so nothing was launched. Launch it once that session has ended.`);
       }
       if (machine.state !== 'running') {
-        fs.writeFileSync(network, networkKey(spec.network));
+        fs.writeFileSync(network, machineNetworkKey(spec.network, spec.requireEnforce));
         fs.writeFileSync(protections, applied);
         fs.writeFileSync(injection, injecting);
         // smolvm's own allow list (enforce: only allowed names resolve), set while it is stopped.
@@ -1955,6 +1974,10 @@ export class SmolvmRuntime implements AirlockRuntime {
     for (const f of HOOK_SCRIPTS) await give(path.join(this.d.hookScriptsDir, f), path.join(dir, 'bin', f), ['--mode', '444']);
     const state = path.join(dir, 'airlock-state.json');
     if (regular(state)) await give(state, state, ['--mode', '444']);
+    // GH-432: that state is the org's. The adapters read this beside it, and refuse while the server cannot answer.
+    if (spec.requireEnforce) {
+      await this.must(['machine', 'exec', '--name', name, '-u', 'root', '--', 'sh', '-c', `: > ${quote(path.join(dir, 'airlock-require-enforce'))}`], 'hold the session\'s hooks to enforce');
+    }
     // The session's group may read it; nobody in the machine may write it.
     const token = path.join(dir, 'verify-token');
     if (regular(token)) await give(token, token, ['--mode', '440', '--uid', '0', '--gid', String(this.d.gid)]);
@@ -2191,6 +2214,11 @@ export class SmolvmRuntime implements AirlockRuntime {
         // A command: root first, for its namespace, then the user (no terminal: the server runs it).
         ? [...exec('root'), 'sh', '-c', COMMAND_IN_NAMESPACE, commandSetup, String(this.d.uid), String(this.d.gid), pidFile, command.file, ...command.args]
         : [...exec(user, ...(tty ? ['-t'] : [])), 'sh', '-c', sessionStart(tty), pidFile, command.file, ...command.args];
+      // GH-432: a launch that requires enforce says so when its client never started; its exit alone could be the client's.
+      if (spec.requireEnforce && spec.purpose !== 'command') {
+        const found = await this.cli(['machine', 'exec', '--name', name, '--timeout', SIGNAL_TIMEOUT, '-u', user, '-w', command.cwd, ...env.flatMap((e) => ['-e', e]), '--', 'sh', '-c', 'command -v "$1" >/dev/null', 'sh', command.file]);
+        if (found.code !== 0) throw new Error(`The Airlock machine's image has no ${command.file} it can run (${said(found) || `exit ${found.code}`}). Nothing was launched.`);
+      }
       child = this.d.spawn(this.d.smolvmPath, args, {
         cwd: command.cwd, stdio: 'inherit',
         ...(plain.length ? { env: { ...process.env, ...Object.fromEntries(plain.map((n) => [n, this.d.hostEnv[n] as string])) } } : {}),
@@ -2360,19 +2388,23 @@ export class SmolvmRuntime implements AirlockRuntime {
     return this.withLock(name, async () => {
       // Asked for holding the lock (fourth pass): no clock or revision orders the server's answers,
       // so what is applied last is what was fetched last.
-      const spec = await next();
+      let spec = await next();
       if (!spec) return 'unchanged';
       // A client session in the machine owns its network (second pass): a command's, built without
       // the client's inference host, would take it away.
       if (spec.purpose === 'command' && this.liveSessionRecords(name).some((r) => r.purpose !== 'command')) return 'unchanged';
+      // GH-432: while anything in the machine requires enforce, another's policy sets its hosts, never observe.
+      if (spec.network.mode === 'observe' && this.liveSessionRecords(name).some((r) => r.requireEnforce)) {
+        spec = { ...spec, network: { ...spec.network, mode: 'enforce' } };
+      }
       const file = path.join(this.machineDir(name), 'network.json');
-      let before: SandboxSpec['network'] | null = null;
+      let before: (SandboxSpec['network'] & { requireEnforce?: boolean }) | null = null;
       try { before = JSON.parse(fs.readFileSync(file, 'utf8')) as SandboxSpec['network']; } catch { /* none */ }
-      if (before && networkKey(before) === networkKey(spec.network)) return 'unchanged';
+      if (before && JSON.stringify(before) === machineNetworkKey(spec.network, before.requireEnforce)) return 'unchanged';
       if ((await this.machine(name))?.state !== 'running') return 'unchanged';
       await this.d.egress.updateNetwork(name, spec.network);
       await this.startResolver(name, workspace, spec);
-      fs.writeFileSync(file, networkKey(spec.network));
+      fs.writeFileSync(file, machineNetworkKey(spec.network, before?.requireEnforce));
       const had = new Set(before ? resolverAllowOf(before) ?? [] : []);
       // Every host (`*`) newly allowed: smolvm keeps the list it started with until the machine restarts.
       const opened = before?.mode === 'enforce' && !before.allow.includes('*') && spec.network.allow.includes('*');
