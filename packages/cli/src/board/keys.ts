@@ -23,11 +23,14 @@ export interface BoardView {
   showAnchors: boolean;
   /** First line shown in the details view. */
   detailScroll: number;
+  /** The card the details show: the cursor may stand on another once the board changes under them. */
+  detailsId?: string;
 }
 
 export type BoardEffect =
   | { kind: 'details'; itemId: string }
   | { kind: 'open'; itemId: string }
+  | { kind: 'copy'; itemId: string }
   | { kind: 'project' }
   | { kind: 'refresh' }
   | { kind: 'quit' };
@@ -66,10 +69,11 @@ const PRINTABLE = /^[^\u0000-\u001f\u007f]$/u;
 
 export function reduceKey(board: Board, view: BoardView, key: string): KeyResult {
   if (view.mode === 'details') {
-    // The arrows scroll a long description; q and ctrl-c quit (raw mode sends no SIGINT); any other key goes back.
+    // The arrows scroll a long description; c copies the id; q and ctrl-c quit (raw mode sends no SIGINT); any other key goes back.
     if (key === 'ctrl-c' || key === 'q') return { view, effect: { kind: 'quit' } };
     if (key === 'up' || key === 'k') return { view: { ...view, detailScroll: Math.max(0, view.detailScroll - 1) } };
     if (key === 'down' || key === 'j') return { view: { ...view, detailScroll: view.detailScroll + 1 } };
+    if (key === 'c') return view.detailsId ? { view, effect: { kind: 'copy', itemId: view.detailsId } } : { view };
     return { view: { ...view, mode: 'board', detailScroll: 0 } };
   }
 
@@ -113,9 +117,11 @@ export function reduceKey(board: Board, view: BoardView, key: string): KeyResult
       return { view: clampView(board, { ...view, col: next }) };
     }
     case 'enter':
-      return id ? { view: { ...view, mode: 'details', detailScroll: 0 }, effect: { kind: 'details', itemId: id } } : { view };
+      return id ? { view: { ...view, mode: 'details', detailScroll: 0, detailsId: id }, effect: { kind: 'details', itemId: id } } : { view };
     case 'o':
       return id ? { view, effect: { kind: 'open', itemId: id } } : { view };
+    case 'c':
+      return id ? { view, effect: { kind: 'copy', itemId: id } } : { view };
     case '/':
       return { view: { ...view, mode: 'filter', filterInput: view.filter } };
     case 'escape':
@@ -149,6 +155,7 @@ export function reduceMouse(board: Board, view: BoardView, ev: MouseEvent): KeyR
   if (view.mode === 'details') {
     if (ev.kind === 'wheelup') return reduceKey(board, view, 'up');
     if (ev.kind === 'wheeldown') return reduceKey(board, view, 'down');
+    if (ev.target?.kind === 'key' && ev.target.key === 'c') return reduceKey(board, view, 'c');
     return { view: { ...view, mode: 'board', detailScroll: 0 } };
   }
   if (ev.kind === 'wheelup') return reduceKey(board, view, 'up');

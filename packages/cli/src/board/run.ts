@@ -12,6 +12,7 @@ import { initialView, type BoardView } from './keys';
 import { createBoardController } from './controller';
 import { createLiveTracker, seedLive } from './live';
 import { createBoardSource, type SocketLike } from './source';
+import { copyText } from './clipboard';
 
 interface Project { id: string; name?: string }
 
@@ -69,6 +70,7 @@ export async function runBoard(opts: RunBoardOptions): Promise<void> {
     onEffect: e => {
       if (e.kind === 'quit') quit();
       else if (e.kind === 'open') openOnWeb(e.itemId);
+      else if (e.kind === 'copy') void copyId(e.itemId);
       else if (e.kind === 'project') switchProject();
       else if (e.kind === 'refresh') source?.reload();
     },
@@ -117,6 +119,12 @@ export async function runBoard(opts: RunBoardOptions): Promise<void> {
     child.on('error', () => {});
     child.unref();
     ctl.setStatus(`opened ${itemId.slice(0, 8)} on the web board`);
+  }
+
+  async function copyId(itemId: string) {
+    const to = await copyText(itemId, { write: s => { if (!restored) out.write(s); } });
+    // A terminal does not say whether it took it: do not claim it did.
+    ctl.setStatus(to === 'system' ? `copied ${itemId.slice(0, 8)}` : `sent ${itemId.slice(0, 8)} to the terminal's clipboard`);
   }
 
   function switchProject() {

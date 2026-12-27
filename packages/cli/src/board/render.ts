@@ -175,7 +175,7 @@ export interface RenderOptions {
   liveFrame?: string;
 }
 
-const HELP = 'q quit · ↑↓←→ move · ⏎ details · o open · / filter · a all · p project';
+const HELP = 'q quit · ↑↓←→ move · ⏎ details · o open · c copy id · / filter · a all · p project';
 
 function topLine(opts: RenderOptions): string {
   const left = `agenfk ui${opts.title ? ` · ${clean(opts.title)}` : ''}`;
@@ -366,6 +366,7 @@ const FOOTER_KEYS: Array<[string, string, string]> = [
   ['q', 'q', 'quit'],
   ['enter', '⏎', 'details'],
   ['o', 'o', 'open'],
+  ['c', 'c', 'copy'],
   ['/', '/', 'filter'],
   ['a', 'a', 'all'],
   ['p', 'p', 'project'],
@@ -429,7 +430,11 @@ function layoutTiles(board: Board, view: BoardView, opts: RenderOptions): Layout
   const footY = head.length + bodyH;
   let foot: string;
   if (view.mode === 'filter') foot = chalk.cyan(cut(`/${clean(view.filterInput)}▏ ⏎ apply · esc clear`, width));
-  else if (view.mode === 'details') foot = chalk.gray(cut('↑↓ or wheel: scroll · q: quit · any other key or click: back', width));
+  else if (view.mode === 'details') {
+    const copy = 'c: copy id';
+    foot = chalk.gray(cut(`${copy} · ↑↓ or wheel: scroll · q: quit · any other key or click: back`, width));
+    hits.push({ x: 0, y: -1, w: Math.min(copy.length, width), h: 1, target: { kind: 'key', key: 'c' } });
+  }
   else {
     const filt = view.filter ? [{ text: ` filter: ${cut(clean(view.filter), 20)} ✕ `, target: { kind: 'key', key: 'escape' } as HitTarget, style: chalk.bgYellow.black }] : [];
     foot = pillsLine(
