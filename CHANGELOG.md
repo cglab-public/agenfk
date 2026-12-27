@@ -2,6 +2,25 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.12] — 2026-12-27
+
+Beta, cumulative over 2.2.0-beta.11: everything in 2.2.0-beta.1 to 2.2.0-beta.11, plus the changes below.
+
+**Airlock & Antigravity (agy)**
+
+- **agy can read files in the sandbox (#451, #468).** The agy version in the Airlock image reads a hook answer of `{}` as a refusal with no reason, so every tool call was blocked. The gatekeeper and enforcer hooks now print nothing when they have no objection. Their refusals, with reasons, are unchanged.
+
+**Airlock: enforce for one launch (#432, #469)**
+
+- **`agenfk airlock --require-enforce <client>`.** Holds this launch to `enforce` while the organization's policy observes, for every model, or refuses to start it. Its network, its tool calls and the commands the server runs for its cards are all enforced.
+- **A refusal a script can read.** Exit code 125, and a last line of JSON on stderr: `{"airlock":"refused","reason":"...","message":"..."}`. The reasons are `no-server`, `server-too-old`, `no-policy`, `policy-off`, `policy-too-old`, `sandbox-unavailable` and `launch-refused`. It needs the AgEnFK server running, on this version.
+- **Synced rules have an age limit.** With the flag, rules from `agenfk hub sync --readonly` last checked more than 24 hours ago are refused. `--max-policy-age <hours>` changes the limit. The sync now records each check, also when the hub answers that nothing changed.
+- **It does not share its sandbox.** A session with the flag and one without it cannot run in the same repository at once: the second launch is refused until the first ends.
+
+**CLI**
+
+- **Copy a card's id from the terminal board (#458, #467).** Press `c` on a card in `agenfk ui --terminal` to copy its id.
+
 ## [2.2.0-beta.11] — 2026-12-23
 
 Beta, cumulative over 2.2.0-beta.10: everything in 2.2.0-beta.1 to 2.2.0-beta.10, plus the changes below.
