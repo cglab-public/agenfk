@@ -17,7 +17,7 @@ import {
   type AirlockClient,
 } from '@agenfk/core';
 import { resolveDashboardUrl } from '../uiUrl.js';
-import { runAirlockLaunch, AirlockLaunchError, workspaceOf, type LaunchDeps, type LaunchOptions } from '../airlock/launch.js';
+import { runAirlockLaunch, AirlockLaunchError, MAX_POLICY_AGE_HOURS, workspaceOf, type LaunchDeps, type LaunchOptions } from '../airlock/launch.js';
 import { runAirlockExec, scopedCommandEnv, EXEC_CANNOT_SANDBOX, type ExecDeps } from '../airlock/exec.js';
 import { SmolvmRuntime, runAirlockReset } from '../airlock/smolvm.js';
 import { readJsonFile, readRegularFile } from '../airlock/safeRead.js';
@@ -279,7 +279,7 @@ export function defaultLaunchDeps(): LaunchDeps {
 declare const __AGENFK_VERSION__: string | undefined;
 
 type Launch = (client: AirlockClient, args: string[], opts: LaunchOptions) => Promise<number>;
-type Exec = (command: string, opts: { cwd: string; processGroup: boolean; projectId?: string }) => Promise<number>;
+type Exec = (command: string, opts: { cwd: string; processGroup: boolean; projectId?: string; requireEnforce?: boolean }) => Promise<number>;
 
 /**
  * The real exec's dependencies (SX-2): the launcher's, as a command needs them,
@@ -307,16 +307,20 @@ export function defaultExecDeps(apiUrl: string, get: (url: string, opts: object)
 }
 
 /** The launcher's own options that take a value: they come before the client's name. */
-const LAUNCHER_OPTIONS = ['--key-env', '--login'];
+const LAUNCHER_OPTIONS = ['--key-env', '--login', '--max-policy-age'];
+/** GH-432: its own option without a value. */
+const REQUIRE_ENFORCE = '--require-enforce';
 const launcherOption = (tok: string) => LAUNCHER_OPTIONS.find((o) => tok === o || tok.startsWith(`${o}=`));
 
 /**
  * Where the client's name is in `argv` (what follows `airlock`), when it is a launch: only the
- * launcher's own options (--key-env NAME, --login MODE, or their =VALUE forms) come before it. Else null.
+ * launcher's own options (--key-env NAME, --login MODE, --max-policy-age HOURS, or their =VALUE
+ * forms, and --require-enforce) come before it. Else null.
  */
 function clientIndexOf(argv: readonly string[]): number | null {
   for (let i = 0; i < argv.length; i++) {
     if ((AIRLOCK_CLIENTS as readonly string[]).includes(argv[i])) return i;
+    if (argv[i] === REQUIRE_ENFORCE) continue;
     const o = launcherOption(argv[i]);
     if (!o) return null;
     if (argv[i] === o && i + 1 < argv.length) i++;
@@ -328,18 +332,35 @@ function clientIndexOf(argv: readonly string[]): number | null {
  * `agenfk airlock [--key-env NAME].. <client> <args..>` as typed: the launcher's own options
  * before the client's name, and every argument after it the client's, verbatim (user decision).
  */
-export function clientArgsOf(raw: readonly string[], client: string): { keyEnv: string[]; login?: 'host-held' | 'mount'; args: string[] } {
+export function clientArgsOf(raw: readonly string[], client: string): LaunchOptions & { args: string[] } {
   const keyEnv: string[] = [];
   let login: string | undefined;
+  let requireEnforce = false;
+  let maxAge: string | undefined;
   for (let i = raw.indexOf('airlock') + 1; i > 0 && i < raw.length; i++) {
     const tok = raw[i];
-    if (tok === client) return { keyEnv, ...(login !== undefined ? { login: login as 'host-held' | 'mount' } : {}), args: raw.slice(i + 1) };
+    if (tok === client) {
+      const hours = Number(maxAge);
+      if (maxAge !== undefined && !(maxAge.trim() && Number.isFinite(hours) && hours > 0)) {
+        throw new AirlockLaunchError(`--max-policy-age ${maxAge}: not a number of hours above 0. Nothing was launched.`);
+      }
+      return {
+        keyEnv,
+        ...(login !== undefined ? { login: login as 'host-held' | 'mount' } : {}),
+        ...(requireEnforce ? { requireEnforce } : {}),
+        ...(maxAge !== undefined ? { maxPolicyAgeHours: hours } : {}),
+        args: raw.slice(i + 1),
+      };
+    }
     if (tok === '--key-env' && i + 1 < raw.length) keyEnv.push(raw[++i]);
     else if (tok.startsWith('--key-env=')) keyEnv.push(tok.slice('--key-env='.length));
     // GH-356: how a claude or codex session logs in; the launcher refuses a value it does not know.
     else if (tok === '--login' && i + 1 < raw.length) login = raw[++i];
     else if (tok.startsWith('--login=')) login = tok.slice('--login='.length);
-    else throw new AirlockLaunchError(`${tok}: not an option of agenfk airlock ${client}. Its own options (--key-env NAME, --login host-held|mount) go before "${client}"; ${client}'s go after it.`);
+    else if (tok === REQUIRE_ENFORCE) requireEnforce = true;
+    else if (tok === '--max-policy-age' && i + 1 < raw.length) maxAge = raw[++i];
+    else if (tok.startsWith('--max-policy-age=')) maxAge = tok.slice('--max-policy-age='.length);
+    else throw new AirlockLaunchError(`${tok}: not an option of agenfk airlock ${client}. Its own options (--key-env NAME, --login host-held|mount, --require-enforce, --max-policy-age HOURS) go before "${client}"; ${client}'s go after it.`);
   }
   throw new AirlockLaunchError(`Could not find "${client}" on the command line.`);
 }
@@ -541,17 +562,20 @@ export function registerAirlockCommands(
     .requiredOption('--cwd <dir>', 'the directory to run it in (writable inside the sandbox)')
     .option('--project-id <id>', 'the AgEnFK project the command is for: its per-project Airlock overrides apply (the AgEnFK server passes the card\'s)')
     .option('--no-process-group', 'keep the command in exec\'s own process group (for a caller that kills that group whole, as the AgEnFK server does). A machine this exec starts runs in that group too: kill the group only to end the command, never to reap after it returned, or the machine stops and the next command boots it again')
+    .option('--require-enforce', 'hold the command to enforce though the policy observes (the AgEnFK server passes it for a card a launch with --require-enforce touched)')
     .argument('[command...]', 'the command, after --, as ONE argument, run with /bin/sh -c')
     .allowExcessArguments()
-    .action(async (words: string[], options: { cwd: string; processGroup: boolean; projectId?: string }) => {
+    .action(async (words: string[], options: { cwd: string; processGroup: boolean; projectId?: string; requireEnforce?: boolean }) => {
       // One argument, verbatim: joining several would lose their quoting (and could make shell operators of them).
       if ((words ?? []).length !== 1 || !words[0].trim()) {
         console.error(chalk.red('❌ agenfk airlock exec takes the command as one argument after --, e.g. agenfk airlock exec --cwd . -- \'npm test\'.'));
         return exit(EXEC_CANNOT_SANDBOX);
       }
       const command = words[0];
+      // airlock declares the option too (for a launch), and commander gives it to the parent wherever it stands.
+      const requireEnforce = options.requireEnforce || airlock.opts().requireEnforce;
       try {
-        exit(await exec(command, { cwd: options.cwd, processGroup: options.processGroup !== false, projectId: options.projectId }));
+        exit(await exec(command, { cwd: options.cwd, processGroup: options.processGroup !== false, projectId: options.projectId, ...(requireEnforce ? { requireEnforce: true } : {}) }));
       } catch (e) {
         console.error(chalk.red(`❌ ${(e as Error)?.message ?? String(e)}`));
         exit(EXEC_CANNOT_SANDBOX);
@@ -598,6 +622,9 @@ export function registerAirlockCommands(
   airlock.option('--key-env <name>', 'Before the client\'s name: an env var holding the model key, to mask (repeatable; the provider\'s usual one is masked already)');
   airlock.option('--login <mode>', 'For claude/codex, before the client\'s name: host-held (default; the guest gets a stand-in for a login the host holds) or mount (the machine gets its own copy of the login file)');
 
+  airlock.option(REQUIRE_ENFORCE, 'Before the client\'s name: hold this session to enforce though the organization observes, or do not start it (exit 125, and a last line of JSON on stderr: {"airlock":"refused","reason":...,"message":...}). Needs the AgEnFK server running');
+  airlock.option('--max-policy-age <hours>', `With --require-enforce: refuse rules from agenfk hub sync --readonly last checked longer ago than this (default ${MAX_POLICY_AGE_HOURS})`);
+
   // Commander's ancestors take their options from anywhere on the line (agenfk's -V, --toon, the
   // launcher's --key-env), so a launch is passed through them unparsed; the action reads the line.
   const rootParse = program.parseOptions.bind(program);
@@ -625,16 +652,21 @@ export function registerAirlockCommands(
       .helpOption(false);
     cmd.parseOptions = (argv: string[]) => ({ operands: [...argv], unknown: [] });
     cmd.action(async () => {
+      // Read off the command line as typed, which nothing above has parsed.
+      let root: Command = cmd;
+      while (root.parent) root = root.parent;
+      const raw = (root as Command & { rawArgs: string[] }).rawArgs;
       try {
-        // Read off the command line as typed, which nothing above has parsed.
-        let root: Command = cmd;
-        while (root.parent) root = root.parent;
-        const { keyEnv, login, args } = clientArgsOf((root as Command & { rawArgs: string[] }).rawArgs, client);
-        exit(await launch(client, args, { keyEnv, ...(login !== undefined ? { login } : {}) }));
+        const { args, ...opts } = clientArgsOf(raw, client);
+        exit(await launch(client, args, opts));
       } catch (e) {
-        const message = e instanceof AirlockLaunchError ? e.message : (e as Error)?.message ?? String(e);
+        const message = (e as Error)?.message ?? String(e);
         console.error(chalk.red(`❌ ${message}`));
-        exit(1);
+        const own = raw.slice(raw.indexOf('airlock') + 1);
+        if (!own.slice(0, own.indexOf(client)).includes(REQUIRE_ENFORCE)) return exit(1);
+        // GH-432: for the script that asked for enforce or nothing.
+        console.error(JSON.stringify({ airlock: 'refused', reason: e instanceof AirlockLaunchError ? e.reason : 'launch-refused', message }));
+        exit(EXEC_CANNOT_SANDBOX);
       }
     });
   }

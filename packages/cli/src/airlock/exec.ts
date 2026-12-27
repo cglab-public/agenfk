@@ -25,7 +25,7 @@
  */
 import os from 'os';
 import path from 'path';
-import { normalizeAirlockPolicy, airlockPolicyErrors, type AirlockPolicy } from '@agenfk/core';
+import { normalizeAirlockPolicy, airlockPolicyErrors, enforcedAirlockPolicy, type AirlockPolicy } from '@agenfk/core';
 import { buildSandboxSpec, type SandboxSpec, sharedTempDir } from './spec';
 import type { AirlockRuntime } from './runtime';
 import { machineImageFor } from './image';
@@ -137,19 +137,22 @@ const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
  * starts (`smolvm machine start` and its supervisor) is in that group too (GH-371): the caller
  * kills it only to end the command. Killed after the command returned, to reap leftovers, it
  * stops the machine, and the next command boots it cold.
+ * `requireEnforce` (GH-432): the command is held to enforce whatever the policy's mode, for a card a
+ * launch that requires it touched.
  */
-export async function runAirlockExec(command: string, opts: { cwd: string; processGroup?: boolean; projectId?: string }, d: ExecDeps): Promise<number> {
+export async function runAirlockExec(command: string, opts: { cwd: string; processGroup?: boolean; projectId?: string; requireEnforce?: boolean }, d: ExecDeps): Promise<number> {
   const cannot = (why: string): number => {
     d.error(`[agenfk airlock] ${why} The command was not run.`);
     return EXEC_CANNOT_SANDBOX;
   };
   const cwd = path.resolve(opts.cwd);
+  const policyOf = (view: unknown) => (opts.requireEnforce ? enforcedAirlockPolicy(effectivePolicyOf(view)) : effectivePolicyOf(view));
   let spec: SandboxSpec;
   let commandSpecFor: ((p: AirlockPolicy) => SandboxSpec) | null = null;
   try {
     // The card's project (--project-id, the server passes it): its overrides apply (PO-1).
     const view = await d.fetchPolicy(opts.projectId ?? null);
-    const policy = effectivePolicyOf(view);
+    const policy = policyOf(view);
     // An older server's policy drops machineImage: the base image would run over the one the policy names.
     const caps = Array.isArray(view?.capabilities) ? (view.capabilities as unknown[]) : [];
     if (!caps.includes('machine-image')) {
@@ -181,6 +184,7 @@ export async function runAirlockExec(command: string, opts: { cwd: string; proce
       runtimePackageDir: d.runtimePackageDir,
       });
       built.machineImage = image;
+      if (opts.requireEnforce) built.requireEnforce = true;
       // What the spec sets wins: the sandbox marker, NO_PROXY.
       built.env = { ...guestCommandEnv(d.env), ...built.env };
       return built;
@@ -199,8 +203,8 @@ export async function runAirlockExec(command: string, opts: { cwd: string; proce
   }
   const offs = SIGNALS.map((sig) => d.onSignal(sig, () => { launched.kill(sig); }));
   // As a session does (story review 2): a long suite is held to a policy changed while it runs.
-  const toSpec = (v: PolicyView) => commandSpecFor!(effectivePolicyOf(v));
-  const following = followPolicy({ ...d, warn: d.error }, { project: opts.projectId ?? null, workspace: spec.workspace ?? cwd, specFor: toSpec, networkOnlyFor: toSpec, session: launched, homeMount: spec.filesystem.homeMount });
+  const toSpec = (v: PolicyView) => commandSpecFor!(policyOf(v));
+  const following = followPolicy({ ...d, warn: d.error }, { project: opts.projectId ?? null, workspace: spec.workspace ?? cwd, specFor: toSpec, networkOnlyFor: toSpec, session: launched, homeMount: spec.filesystem.homeMount, requireEnforce: opts.requireEnforce });
   try {
     const exit = await launched.exited;
     if (exit.code !== null) return exit.code;

@@ -226,13 +226,21 @@ export function blockMessage(verdict) {
 /** The fallback copy of the policy the server writes (0600). */
 export const defaultStateFile = (homeDir = os.homedir()) => path.join(homeDir, '.agenfk', 'airlock-state.json');
 
+/**
+ * GH-432: in the machine of a launch that requires enforce, root leaves this file beside the
+ * state. The state is the org's, which may observe; the launch is held to enforce, on any model.
+ */
+export const REQUIRE_ENFORCE_FILE = 'airlock-require-enforce';
+
 function readState(stateFile) {
+  let state = null;
   try {
     const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    return s && typeof s === 'object' && !Array.isArray(s) ? s : null;
-  } catch {
-    return null;
-  }
+    if (s && typeof s === 'object' && !Array.isArray(s)) state = s;
+  } catch { /* none */ }
+  return fs.existsSync(path.join(path.dirname(stateFile), REQUIRE_ENFORCE_FILE))
+    ? { ...state, mode: 'enforce', models: [], appliesWhenModelUnknown: true }
+    : state;
 }
 
 /**

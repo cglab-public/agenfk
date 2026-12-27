@@ -1303,6 +1303,92 @@ describePosix('a network policy changed while the session runs (story review 2)'
     expect(fs.readFileSync(path.join(stateDir, 'machines', machineNameOf(workspace), 'network.json'), 'utf8')).toContain('b.example');
   });
 
+  // GH-432: a launch may require enforce while the org observes; the machine is shared.
+  describe('a session in the machine requires enforce', () => {
+    const strict = (over: Partial<SandboxSpec> = {}): SandboxSpec => ({ ...policySpec({}), requireEnforce: true, ...over });
+
+    it('shares its machine with no session that does not, whichever came first, an older launcher\'s included', async () => {
+      for (const [first, second] of [[strict(), policySpec({})], [policySpec({}), strict()]]) {
+        const { rt, sp } = runtime();
+        const one = await rt.launch(first, cmd());
+        await expect(rt.launch(second, cmd())).rejects.toThrow(/Another session is in the Airlock machine/);
+        sp.children[0].finish(0);
+        await one.exited;
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+      const { rt } = runtime();
+      await rt.launch(strict(), cmd());
+      // What a launcher from before the flag compares, to join.
+      expect(fs.readFileSync(path.join(stateDir, 'machines', machineNameOf(workspace), 'network.json'), 'utf8')).not.toBe(networkKey(strict().network));
+      await expect(rt.launch(strict(), cmd())).resolves.toBeTruthy();
+    });
+
+    it('an unflagged command beside it does not loosen the network; its own updates apply, and it still shares with its like', async () => {
+      const { rt, egress } = runtime();
+      await rt.launch(strict(), cmd());
+      expect(await rt.updateNetwork(workspace, async () => policySpec({}, 'observe'))).toBe('unchanged');
+      expect(egress.updateNetwork).not.toHaveBeenCalled();
+      const tighter = strict({ network: policySpec({ deny: ['evil.example'] }).network });
+      expect(await rt.updateNetwork(workspace, async () => tighter)).toBe('applied');
+      expect(await rt.updateNetwork(workspace, async () => tighter)).toBe('unchanged');
+      await expect(rt.launch(policySpec({ deny: ['evil.example'] }), cmd())).rejects.toThrow(/Another session/);
+      await expect(rt.launch(tighter, cmd())).resolves.toBeTruthy();
+    });
+
+    it('a command of its beside an unflagged session: that session\'s updates still apply, enforced until the command ends', async () => {
+      const { rt, egress, sp } = runtime();
+      await rt.launch(policySpec({}), cmd());
+      const command = { ...buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', hosts: { allow: [] } }), session({ purpose: 'command', inferenceHosts: [] })), requireEnforce: true };
+      const run = await rt.launch(command, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace });
+      const observe = policySpec({ deny: ['evil.example'] }, 'observe');
+      expect(await rt.updateNetwork(workspace, async () => observe)).toBe('applied');
+      expect(egress.updateNetwork.mock.calls.at(-1)![1]).toMatchObject({ mode: 'enforce', deny: expect.arrayContaining(['evil.example']) });
+      sp.children[1].finish(0);
+      await run.exited;
+      expect(await rt.updateNetwork(workspace, async () => observe)).toBe('applied');
+      expect(egress.updateNetwork.mock.calls.at(-1)![1]).toMatchObject({ mode: 'observe' });
+    });
+
+    it('a command of its does not join a session of an older AgEnFK, which could loosen the machine under it', async () => {
+      const { rt } = runtime();
+      await rt.launch(policySpec({}), cmd());
+      const dir = path.join(stateDir, 'machines', machineNameOf(workspace), 'sessions');
+      for (const f of fs.readdirSync(dir)) {
+        const { requireEnforce: _new, ...old } = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+        fs.writeFileSync(path.join(dir, f), JSON.stringify(old));
+      }
+      const command = buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', hosts: { allow: [] } }), session({ purpose: 'command', inferenceHosts: [] }));
+      await expect(rt.launch({ ...command, requireEnforce: true }, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).rejects.toThrow(/older AgEnFK/);
+      await expect(rt.launch(command, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).resolves.toBeTruthy();
+    });
+
+    it('a client the image does not have refuses the launch, before it is started', async () => {
+      const smolvm = fakeSmolvm({ execFails: (args) => (args.some((x) => x.includes('command -v "$1"')) ? 'not found' : null) });
+      const { rt, sp } = runtime({ smolvm });
+      await expect(rt.launch(strict(), cmd())).rejects.toThrow(/has no /);
+      expect(sp.spawn).not.toHaveBeenCalled();
+    });
+
+    it('its machine tells the adapters to refuse while the server cannot answer', async () => {
+      const marker = (smolvm: ReturnType<typeof fakeSmolvm>) => rootScripts(smolvm).filter((x) => x.includes('airlock-require-enforce'));
+      const plain = runtime();
+      await plain.rt.launch(policySpec({}), cmd());
+      expect(marker(plain.smolvm)).toEqual([]);
+      fs.rmSync(stateDir, { recursive: true, force: true });
+      const held = runtime();
+      await held.rt.launch(strict(), cmd());
+      expect(marker(held.smolvm)).toHaveLength(1);
+    });
+
+    it('a command that requires enforce never joins a machine that only observes', async () => {
+      const { rt } = runtime();
+      await rt.launch(policySpec({}, 'observe'), cmd());
+      const command = { ...buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', hosts: { allow: [] } }), session({ purpose: 'command', inferenceHosts: [] })) };
+      await expect(rt.launch({ ...command, requireEnforce: true }, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).rejects.toThrow(/only observes/);
+      await expect(rt.launch(command, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).resolves.toBeTruthy();
+    });
+  });
+
   it('applies nothing when there is nothing to apply (the server not answering, the policy off)', async () => {
     const { rt, egress } = runtime();
     await rt.launch(policySpec({}), cmd());

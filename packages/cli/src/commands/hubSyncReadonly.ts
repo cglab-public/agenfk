@@ -119,6 +119,8 @@ export async function runReadonlyHubSync(opts: ReadonlyHubSyncOptions): Promise<
   }
 
   if (res.status === 304 && existing) {
+    // The rules are still the hub's: a launch with an age limit counts from now (GH-432).
+    writeReadonlySyncCache({ ...existing, checkedAt: new Date().toISOString() }, cacheDir);
     const etag = headerValue(res.headers, 'etag') ?? existing.etag;
     return {
       status: 'not-modified',
@@ -176,6 +178,7 @@ export async function runReadonlyHubSync(opts: ReadonlyHubSyncOptions): Promise<
     revision,
     iocRevision,
     syncedAt,
+    checkedAt: new Date().toISOString(),
     airlock: {
       policy: normalizedPolicy,
       revision,

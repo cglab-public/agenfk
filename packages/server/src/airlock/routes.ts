@@ -63,6 +63,8 @@ import {
   normalizeAirlockPolicy,
   readReadonlySyncCache,
   storedPolicyFromReadonlyCache,
+  airlockMarkerRequiresEnforce,
+  enforcedAirlockPolicy,
   writePrivateFileSync,
   type AgentRun,
   type AirlockApprovalCapability,
@@ -187,6 +189,8 @@ export interface AirlockPolicyView {
   hubManaged: boolean;
   local: StoredAirlockPolicy | null;
   hub: StoredAirlockPolicy | null;
+  /** The policy came from `agenfk hub sync --readonly`: when the hub last answered (GH-432). */
+  readonlySync?: { syncedAt: string; checkedAt?: string };
 }
 
 export const defaultAirlockStateFile = (): string => path.join(os.homedir(), '.agenfk', 'airlock-state.json');
@@ -195,9 +199,11 @@ export const defaultAirlockStateFile = (): string => path.join(os.homedir(), '.a
 export async function resolveAirlockPolicy(storage: StorageProvider, hubJoined: boolean): Promise<AirlockPolicyView> {
   const [local, dbHub] = await Promise.all([storage.getAirlockPolicy('local'), storage.getAirlockPolicy('hub')]);
   let hub = dbHub;
+  let readonlySync: AirlockPolicyView['readonlySync'];
   if (!hub) {
     const cached = readReadonlySyncCache();
     if (cached) hub = storedPolicyFromReadonlyCache(cached);
+    if (cached && hub) readonlySync = { syncedAt: cached.syncedAt, ...(cached.checkedAt ? { checkedAt: cached.checkedAt } : {}) };
   }
   const winner = hub ?? local;
   return {
@@ -207,6 +213,7 @@ export async function resolveAirlockPolicy(storage: StorageProvider, hubJoined: 
     hubManaged: hubJoined || !!hub,
     local,
     hub,
+    ...(readonlySync ? { readonlySync } : {}),
   };
 }
 
@@ -567,7 +574,7 @@ async function verdictWithGrants(
  * `machine-image` (CGLAB-696) - the policy it serves keeps machineImage: an older one drops it, and
  * the launcher would run the repository's image over the one the policy names.
  */
-export const AIRLOCK_SERVER_CAPABILITIES = Object.freeze(['sandboxed-commands', 'machine-image']);
+export const AIRLOCK_SERVER_CAPABILITIES = Object.freeze(['sandboxed-commands', 'machine-image', 'require-enforce']);
 
 /**
  * The file-body keys the adapter (bin/agenfk-airlock.mjs CONTENT_KEYS) keeps out of the judged
@@ -857,7 +864,9 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
       // (the coverage middleware read it from the marker), never a note the
       // agent could choose; any other call, under its active card's project.
       const projectId: string | null = req.airlockSession !== undefined ? (req.airlockProject ?? null) : (work?.projectId ?? null);
-      const effective = projectId ? (await projectPolicy(view.effective, projectId)).effective : view.effective;
+      const applied = projectId ? (await projectPolicy(view.effective, projectId)).effective : view.effective;
+      // GH-432: a launch that requires enforce is judged enforced, whatever the org's mode is now.
+      const effective = launch && airlockMarkerRequiresEnforce(launch) ? enforcedAirlockPolicy(applied) : applied;
       const at = now();
       const judge = (grants: string[]) => evaluateAirlock(effective, {
         client: body.client, model, toolName, capabilities,
@@ -929,7 +938,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
           target: target ? redactTarget(capabilityText(target)) : null,
           decision: logged.decision,
           rule: logged.rule,
-          mode: view.effective.mode,
+          mode: effective.mode,
           itemId: work?.itemId ?? null,
           sessionId: sessionId ?? null,
           source: 'tool' as const,
@@ -946,7 +955,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
         });
       }
 
-      res.json({ verdict: publicVerdict(verdict), mode: view.effective.mode, applies, revision: view.revision, source: view.source });
+      res.json({ verdict: publicVerdict(verdict), mode: effective.mode, applies, revision: view.revision, source: view.source });
     } catch (e) { if (!projectUnknown(e, res)) next(e); }
   });
 
@@ -993,6 +1002,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
       const launch = typeof body.launch === 'string' && body.launch && body.launch.length <= MAX_AIRLOCK_FIELD * 2 ? body.launch : undefined;
       const sessionId = typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : (launch ? launchSessions.get(launch) : undefined);
       const view = await resolveAirlockPolicy(deps.storage(), deps.hubJoined());
+      const mode = launch && airlockMarkerRequiresEnforce(launch) ? 'enforce' as const : view.effective.mode;
       const noteKey = activeWorkKeyFor(sessionId, launch);
       const work = noteKey ? deps.activeWork(noteKey.key) : null;
       const at = now();
@@ -1025,7 +1035,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
           target: redactTarget(port === null ? d.host : `${d.host}:${port}`),
           decision: d.decision,
           rule: d.rule,
-          mode: view.effective.mode,
+          mode,
           itemId: work?.itemId ?? null,
           sessionId: sessionId ?? null,
           source: 'proxy',
@@ -1033,7 +1043,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
         if (datasetOn()) {
           dataset.proxy({
             client: body.client as string, model: modelLabel(model), sessionId: sessionId ?? null, host: d.host, port,
-            decision: d.decision, rule: d.rule, mode: view.effective.mode, revision: view.revision, card: await cardOf(work?.itemId),
+            decision: d.decision, rule: d.rule, mode, revision: view.revision, card: await cardOf(work?.itemId),
           });
         }
         recorded++;
