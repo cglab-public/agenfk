@@ -1973,7 +1973,7 @@ export class SmolvmRuntime implements AirlockRuntime {
     }
     for (const f of HOOK_SCRIPTS) await give(path.join(this.d.hookScriptsDir, f), path.join(dir, 'bin', f), ['--mode', '444']);
     const state = path.join(dir, 'airlock-state.json');
-    if (regular(state)) await give(state, state, ['--mode', '444']);
+    if (regular(state)) await give(this.stateToGive(name, state).file, state, ['--mode', '444']);
     // GH-432: that state is the org's. The adapters read this beside it, and refuse while the server cannot answer.
     if (spec.requireEnforce) {
       await this.must(['machine', 'exec', '--name', name, '-u', 'root', '--', 'sh', '-c', `: > ${quote(path.join(dir, 'airlock-require-enforce'))}`], 'hold the session\'s hooks to enforce');
@@ -2019,6 +2019,28 @@ export class SmolvmRuntime implements AirlockRuntime {
    * tick and a copy that failed is tried again (said once per run of failures). The stop waits for
    * a copy under way: none lands after the session ended.
    */
+  /**
+   * The policy state to copy into the machine, and the file holding it. The host's file is the org's:
+   * where that observes and the machine is held to enforce (its project's override, GH-432), a copy
+   * that says enforce.
+   */
+  private stateToGive(name: string, file: string): { file: string; content: string } {
+    const content = fs.readFileSync(file, 'utf8');
+    try {
+      const state = JSON.parse(content);
+      const network = JSON.parse(fs.readFileSync(path.join(this.machineDir(name), 'network.json'), 'utf8')) as SandboxSpec['network'];
+      if (state?.mode === 'observe' && network.mode === 'enforce') {
+        const own = { file: path.join(this.machineDir(name), 'airlock-state.json'), content: JSON.stringify({ ...state, mode: 'enforce' }) };
+        // Swapped in whole: another launcher sharing the machine may be copying it.
+        const next = `${own.file}.${process.pid}`;
+        fs.writeFileSync(next, own.content, { mode: 0o600 });
+        fs.renameSync(next, own.file);
+        return own;
+      }
+    } catch { /* given as it is */ }
+    return { file, content };
+  }
+
   private followPolicyState(name: string, spec: SandboxSpec): () => Promise<void> {
     const file = path.join(this.homeOf(spec), '.agenfk', 'airlock-state.json');
     let delivered: string | null = null;
@@ -2026,17 +2048,17 @@ export class SmolvmRuntime implements AirlockRuntime {
     let failing = false;
     const tick = () => {
       if (copying) return;
-      let now: string;
+      let now: { file: string; content: string };
       try {
         if (!fs.lstatSync(file).isFile()) return;
-        now = fs.readFileSync(file, 'utf8');
+        now = this.stateToGive(name, file);
       } catch { return; }
-      if (now === delivered) return;
+      if (now.content === delivered) return;
       copying = (async () => {
-        const r = await this.cli(['machine', 'cp', '--mode', '444', file, `${name}:${file}`]).catch((e) => ({ code: 1, stdout: '', stderr: String(e?.message ?? e) }));
+        const r = await this.cli(['machine', 'cp', '--mode', '444', now.file, `${name}:${file}`]).catch((e) => ({ code: 1, stdout: '', stderr: String(e?.message ?? e) }));
         if (r.code === 0) {
           // What was read before the copy: one that changed meanwhile is copied again next tick.
-          delivered = now;
+          delivered = now.content;
           failing = false;
         } else if (!failing) {
           failing = true;

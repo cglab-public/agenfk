@@ -635,6 +635,32 @@ describe('Admin → Airlock: per-project overrides (PO-2)', () => {
     });
   });
 
+  it('holds one project to enforce, and names the installations too old to apply it (GH-432)', async () => {
+    const inst = (installationId: string, ignoresProjectMode: boolean, agenfkVersion: string | null) => ({ installationId, osUser: null, gitName: null, gitEmail: `${installationId}@acme.example`, lastSeen: null,
+      appliedRevision: 4, appliedIocRevision: 0, appliedAt: null, reportedAt: null, refusedRevision: null, refusedIocRevision: null, refusedError: null, refusedAt: null, behind: false, agenfkVersion, ignoresProjectMode });
+    hubAnswers({ ...STORED, policy: { ...STORED.policy, projects: { 'acme/api': { mode: 'enforce' }, 'acme/web': { rules: { cloudMutation: 'deny' } } } } },
+      { currentRevision: 4, currentIocRevision: 0, installations: [inst('old', true, '2.2.0-beta.12'), inst('new', false, '2.2.0-beta.13'), inst('silent', true, null)] });
+    put.mockResolvedValue({ data: { ...STORED, revision: 5 } });
+    renderPage('projects');
+    const card = await screen.findByRole('form', { name: 'Per-project overrides' });
+    const mode = (n: number) => within(card).getByLabelText(`Mode, override ${n}`) as HTMLSelectElement;
+    expect([mode(1).value, mode(2).value]).toEqual(['enforce', '']);
+    const notice = await within(card).findByTestId('airlock-project-mode-too-old');
+    expect(notice).toHaveTextContent('old@acme.example (2.2.0-beta.12)');
+    expect(notice).toHaveTextContent('silent@acme.example (version unknown)');
+    expect(notice).not.toHaveTextContent('new@acme.example');
+    fireEvent.change(mode(1), { target: { value: '' } });
+    expect(within(card).queryByTestId('airlock-project-mode-too-old')).toBeNull();
+    setHosts('Denied hosts, override 1', 'x.example', card);
+    fireEvent.change(mode(2), { target: { value: 'enforce' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save overrides' }));
+    await waitFor(() => expect(put).toHaveBeenCalled());
+    expect(put.mock.calls[0][1].policy.projects).toEqual({
+      'acme/api': { hosts: { allow: [], deny: ['x.example'] } },
+      'acme/web': { mode: 'enforce', rules: { cloudMutation: 'deny' } },
+    });
+  });
+
   it('an override takes a direction after a host, like the policy (2026-11-02)', async () => {
     hubAnswers({ ...STORED, policy: { ...STORED.policy, projects: { 'acme/api': { hosts: { allow: [], deny: [], allowDownload: ['pypi.org'] } } } } });
     put.mockResolvedValue({ data: { ...STORED, revision: 5 } });

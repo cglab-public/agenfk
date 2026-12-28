@@ -63,6 +63,7 @@ import {
   normalizeAirlockPolicy,
   readReadonlySyncCache,
   storedPolicyFromReadonlyCache,
+  airlockMarkerProject,
   airlockMarkerRequiresEnforce,
   enforcedAirlockPolicy,
   writePrivateFileSync,
@@ -80,6 +81,7 @@ import {
   type Capability,
   type HubEventType,
   type SessionModel,
+  type AirlockMode,
   type StorageProvider,
   type StoredAirlockPolicy,
 } from '@agenfk/core';
@@ -215,6 +217,41 @@ export async function resolveAirlockPolicy(storage: StorageProvider, hubJoined: 
     hub,
     ...(readonlySync ? { readonlySync } : {}),
   };
+}
+
+type ProjectRepoOf = (projectId: string) => Promise<string | null | undefined>;
+
+/**
+ * A project's effective policy (PO-1). Its repository (pinned, repoPins.ts) is
+ * needed only when the policy has repository overrides; a lookup that fails or times out
+ * throws AIRLOCK_PROJECT_UNKNOWN rather than reading as "no repository", which
+ * would drop the overrides that tighten.
+ */
+async function airlockProjectPolicy(policy: AirlockPolicy, projectId: string, repoOf?: ProjectRepoOf, opts: { pin?: boolean } = {}): Promise<{ effective: AirlockPolicy; repo: string | null }> {
+  const needsRepo = Object.keys(policy.projects ?? {}).some(k => !k.startsWith('project:'));
+  let repo: string | null = null;
+  // `pin`: the launcher's and exec's fetch, made before a sandbox runs, looks the
+  // repository up (and so pins it) even when no override needs it yet.
+  if ((needsRepo || opts.pin) && repoOf) {
+    try {
+      repo = airlockRepoKey(await repoOf(projectId));
+    } catch (e) {
+      if (!needsRepo) return { effective: effectivePolicyFor(policy, { repo: null, projectId }), repo: null };
+      throw Object.assign(new Error(`The repository of project ${projectId} could not be read (${(e as Error)?.message ?? e}), so its Airlock overrides cannot be told; retry shortly.`), { code: AIRLOCK_PROJECT_UNKNOWN });
+    }
+  }
+  return { effective: effectivePolicyFor(policy, { repo, projectId }), repo };
+}
+
+/**
+ * The mode a project's commands run under (GH-432): the org's, or enforce where the project's
+ * override says so. The repository is asked for only when an override could change the answer;
+ * one that cannot be read then throws, and the caller refuses.
+ */
+export async function airlockModeOfProject(storage: StorageProvider, hubJoined: boolean, projectId: string | null, repoOf?: ProjectRepoOf): Promise<AirlockMode> {
+  const { effective: org } = await resolveAirlockPolicy(storage, hubJoined);
+  if (org.mode !== 'observe' || !projectId || !Object.values(org.projects ?? {}).some(o => o.mode)) return org.mode;
+  return (await airlockProjectPolicy(org, projectId, repoOf)).effective.mode;
 }
 
 /**
@@ -704,27 +741,8 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
     return true;
   };
 
-  /**
-   * A project's effective policy (PO-1). Its repository (pinned, repoPins.ts) is
-   * needed only when the policy has repository overrides; a lookup that fails or times out
-   * throws AIRLOCK_PROJECT_UNKNOWN rather than reading as "no repository", which
-   * would drop the overrides that tighten.
-   */
-  const projectPolicy = async (policy: AirlockPolicy, projectId: string, opts: { pin?: boolean } = {}): Promise<{ effective: AirlockPolicy; repo: string | null }> => {
-    const needsRepo = Object.keys(policy.projects ?? {}).some(k => !k.startsWith('project:'));
-    let repo: string | null = null;
-    // `pin`: the launcher's and exec's fetch, made before a sandbox runs, looks the
-    // repository up (and so pins it) even when no override needs it yet.
-    if ((needsRepo || opts.pin) && deps.projectRepoOf) {
-      try {
-        repo = airlockRepoKey(await deps.projectRepoOf(projectId));
-      } catch (e) {
-        if (!needsRepo) return { effective: effectivePolicyFor(policy, { repo: null, projectId }), repo: null };
-        throw Object.assign(new Error(`The repository of project ${projectId} could not be read (${(e as Error)?.message ?? e}), so its Airlock overrides cannot be told; retry shortly.`), { code: AIRLOCK_PROJECT_UNKNOWN });
-      }
-    }
-    return { effective: effectivePolicyFor(policy, { repo, projectId }), repo };
-  };
+  const projectPolicy = (policy: AirlockPolicy, projectId: string, opts?: { pin?: boolean }) =>
+    airlockProjectPolicy(policy, projectId, deps.projectRepoOf, opts);
   const projectUnknown = (e: unknown, res: any): boolean => {
     if ((e as any)?.code !== AIRLOCK_PROJECT_UNKNOWN) return false;
     res.status(503).json({ error: AIRLOCK_PROJECT_UNKNOWN, message: (e as Error).message });
@@ -1002,7 +1020,10 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
       const launch = typeof body.launch === 'string' && body.launch && body.launch.length <= MAX_AIRLOCK_FIELD * 2 ? body.launch : undefined;
       const sessionId = typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : (launch ? launchSessions.get(launch) : undefined);
       const view = await resolveAirlockPolicy(deps.storage(), deps.hubJoined());
-      const mode = launch && airlockMarkerRequiresEnforce(launch) ? 'enforce' as const : view.effective.mode;
+      const project = launch ? airlockMarkerProject(launch) : null;
+      // For the log only: a project whose repository cannot be read is logged under the org's mode.
+      const mode = launch && airlockMarkerRequiresEnforce(launch) ? 'enforce' as const
+        : await airlockModeOfProject(deps.storage(), deps.hubJoined(), project ?? null, deps.projectRepoOf).catch(() => view.effective.mode);
       const noteKey = activeWorkKeyFor(sessionId, launch);
       const work = noteKey ? deps.activeWork(noteKey.key) : null;
       const at = now();

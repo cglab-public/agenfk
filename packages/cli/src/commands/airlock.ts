@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { getApiUrl } from '@agenfk/telemetry';
-import {
+import { type AirlockPolicy, effectivePolicyFor,
   resolveProjectIdentity,
   linkedWorktreeOf,
   AIRLOCK_CLIENTS,
@@ -180,6 +180,21 @@ const policyUrl = (apiUrl: string, projectId?: string | null): string =>
   `${apiUrl}/airlock/policy${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`;
 
 /**
+ * The cached org policy for a project, where one of its overrides could enforce while the org
+ * observes (GH-432). The repository is the one the server pinned (repoPins.ts), which no sandbox can
+ * write; the checkout's own remote it could change. Not knowing it, nothing says the project may observe.
+ */
+function offlinePolicyFor(policy: AirlockPolicy, projectId: string | null, pinsFile: string): AirlockPolicy {
+  if (policy.mode !== 'observe' || !projectId || !Object.values(policy.projects ?? {}).some((o) => o.mode)) return policy;
+  let url: unknown;
+  try { url = JSON.parse(fs.readFileSync(pinsFile, 'utf8'))?.[projectId]?.url; } catch { /* none */ }
+  if (typeof url !== 'string') {
+    throw new Error(`no AgEnFK server answers, and the repository of project ${projectId} is not known without it, so whether the policy enforces for it cannot be told: start it (agenfk up)`);
+  }
+  return effectivePolicyFor(policy, { repo: url, projectId });
+}
+
+/**
  * Fetch Airlock policy from the local AgEnFK server, falling back to the local
  * read-only Hub sync cache (`agenfk hub sync --readonly`) when the local server
  * is not running (e.g. ephemeral workers without `agenfk hub join`).
@@ -189,6 +204,7 @@ export async function fetchAirlockPolicyWithFallback(
   get: (url: string, opts?: any) => Promise<{ data: any }> = axios.get,
   opts?: object,
   cacheDir?: string,
+  pinsFile: string = path.join(os.homedir(), '.agenfk', 'airlock', 'repo-pins.json'),
 ): Promise<any> {
   try {
     const res = opts !== undefined ? await get(url, opts) : await get(url);
@@ -197,7 +213,10 @@ export async function fetchAirlockPolicyWithFallback(
     // Only fall back on transport/connection failure (no HTTP response from a running server).
     if (!e?.response) {
       const cached = readReadonlySyncCache(cacheDir);
-      if (cached) return readonlyCacheToPolicyView(cached);
+      if (cached) {
+        const view = readonlyCacheToPolicyView(cached);
+        return { ...view, effective: offlinePolicyFor(view.effective, new URL(url).searchParams.get('projectId'), pinsFile) };
+      }
     }
     throw e;
   }
