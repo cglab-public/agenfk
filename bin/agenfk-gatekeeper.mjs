@@ -181,7 +181,7 @@ function notLinkedReason(project, filePath, toolName) {
     const head = `AgenFK WORKFLOW VIOLATION: No task can authorize ${toolName} here: `;
     if (wt) {
         const inMain = path.join(wt.main, path.relative(wt.top, project.root));
-        return `${head}this is a git worktree of ${wt.main}, which is not linked to an AgEnFK project on this machine.\n\nLink the main checkout:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      cd ${inMain} && agenfk init --project <id>\n\nThen create and start a task, and retry your change.`;
+        return `${head}this is a git worktree of ${wt.main}, which is not linked to an AgEnFK project on this machine.\n\nLink the main checkout:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      cd "${inMain}" && agenfk init --project <id>\n\nThen create and start a task, and retry your change.`;
     }
     return `${head}${project.root} is an AgEnFK project not linked on this machine: its .agenfk/local.json is missing or names no projectId.\n\nFrom inside the project's directory:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      agenfk init --project <id>   (or create a project with agenfk init <name>)\n\nThen create and start a task, and retry your change.`;
 }
@@ -294,7 +294,7 @@ async function main() {
     const toolName = (agy ? toolIntent?.toolCall?.name : (toolIntent?.tool_name || toolIntent?.tool)) || 'unknown tool';
 
     if (!project.projectId) {
-        process.stdout.write(JSON.stringify({ decision: 'block', reason: notLinkedReason(project, filePath, toolName) }));
+        process.stdout.write(JSON.stringify({ decision: agy ? 'deny' : 'block', reason: notLinkedReason(project, filePath, toolName) }));
         process.exit(0);
     }
 
