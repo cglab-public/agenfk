@@ -3,7 +3,7 @@ import { requestOrigin } from '../util/publicUrl.js';
 import axios from 'axios';
 import { HubServerContext } from '../server.js';
 import { decryptSecret } from '../crypto.js';
-import { checkEmailAllowlist, completeSsoLogin, findInvitedSsoUser, issueOAuthState, verifyOAuthState } from './oauth.js';
+import { checkEmailAllowlist, checkHostedDomain, classifyProviderError, completeSsoLogin, consumeOAuthNext, createSsoMember, findInvitedSsoUser, issueOAuthState, parseStoredList, refuseSso, setOAuthNext, ssoRefusal, verifyOAuthState } from './oauth.js';
 import { rateLimit } from '../util/rateLimit.js';
 import { asyncRoute } from '../util/asyncRoute.js';
 
@@ -11,11 +11,14 @@ const GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO = 'https://openidconnect.googleapis.com/v1/userinfo';
 
-interface GoogleCfg { google_enabled: number; google_client_id: string | null; google_client_secret_enc: string | null; email_allowlist: string | null }
+interface GoogleCfg {
+  google_enabled: number; google_client_id: string | null; google_client_secret_enc: string | null;
+  email_allowlist: string | null; google_hosted_domains: string | null; join_mode: string;
+}
 
 async function readGoogleConfig(ctx: HubServerContext): Promise<GoogleCfg | undefined> {
   return ctx.db.get<GoogleCfg>(
-    'SELECT google_enabled, google_client_id, google_client_secret_enc, email_allowlist FROM auth_config WHERE org_id = ?',
+    'SELECT google_enabled, google_client_id, google_client_secret_enc, email_allowlist, google_hosted_domains, join_mode FROM auth_config WHERE org_id = ?',
     [ctx.config.defaultOrgId],
   );
 }
@@ -37,9 +40,10 @@ export function googleRouter(ctx: HubServerContext): Router {
   router.get('/start', asyncRoute(async (req: Request, res: Response) => {
     const cfg = await readGoogleConfig(ctx);
     if (!cfg?.google_enabled || !cfg.google_client_id) {
-      return res.status(404).json({ error: 'Google sign-in is not enabled' });
+      return refuseSso(req, res, 404, 'provider_disabled', 'Google sign-in is not enabled');
     }
     const state = issueOAuthState(res);
+    setOAuthNext(res, req.query.next);
     const url = new URL(GOOGLE_AUTH);
     url.searchParams.set('client_id', cfg.google_client_id);
     url.searchParams.set('redirect_uri', callbackUrl(req));
@@ -52,17 +56,21 @@ export function googleRouter(ctx: HubServerContext): Router {
   router.get('/callback', asyncRoute(async (req: Request, res: Response) => {
     const cfg = await readGoogleConfig(ctx);
     if (!cfg?.google_enabled || !cfg.google_client_id || !cfg.google_client_secret_enc) {
-      return res.status(404).json({ error: 'Google sign-in is not enabled' });
+      return refuseSso(req, res, 404, 'provider_disabled', 'Google sign-in is not enabled');
     }
     if (!verifyOAuthState(req, req.query.state as string | undefined)) {
-      return res.status(400).json({ error: 'Invalid OAuth state' });
+      return refuseSso(req, res, 400, 'invalid_state', 'Invalid OAuth state');
+    }
+    const providerErr = classifyProviderError('google', req.query.error, req.query.error_description);
+    if (providerErr) {
+      return refuseSso(req, res, providerErr.status, providerErr.code, providerErr.message);
     }
     const code = req.query.code as string | undefined;
-    if (!code) return res.status(400).json({ error: 'Missing authorization code' });
+    if (!code) return refuseSso(req, res, 400, 'sign_in_failed', 'Missing authorization code');
 
     // `name` comes free with the `profile` scope we already request, and is
     // optional — sign-in must still succeed without it.
-    let userinfo: { sub: string; email: string; email_verified?: boolean; name?: string };
+    let userinfo: { sub: string; email: string; email_verified?: boolean; name?: string; hd?: string };
     try {
       const clientSecret = decryptSecret(cfg.google_client_secret_enc, ctx.config.secretKey);
       const tokenResp = await axios.post(GOOGLE_TOKEN, new URLSearchParams({
@@ -78,20 +86,37 @@ export function googleRouter(ctx: HubServerContext): Router {
       });
       userinfo = userResp.data;
     } catch (e: any) {
-      return res.status(502).json({ error: 'Google OAuth exchange failed', detail: e?.message });
+      console.warn(`[HUB] Google OAuth exchange failed: ${e?.message ?? e}`);
+      return refuseSso(req, res, 502, 'sign_in_failed', 'Google OAuth exchange failed');
     }
     if (!userinfo.email || userinfo.email_verified === false) {
-      return res.status(403).json({ error: 'Google account email is not verified' });
+      return refuseSso(req, res, 403, 'unverified_email', 'Google account email is not verified');
     }
 
-    const allow = checkEmailAllowlist(userinfo.email, cfg.email_allowlist);
-    if (!allow.allowed) return res.status(403).json({ error: allow.reason });
+    // The email's domain does not prove Workspace membership; hd does, and a
+    // consumer account carries none (Google, "Authenticate with a backend server").
+    const workspace = checkHostedDomain(userinfo.hd, cfg.google_hosted_domains);
+    if (!workspace.allowed) return refuseSso(req, res, 403, 'workspace_domain', workspace.reason ?? 'Google Workspace domain not allowed');
 
-    const user = await findInvitedSsoUser(ctx.db, ctx.config.defaultOrgId, { provider: 'google', subject: userinfo.sub, email: userinfo.email, name: userinfo.name });
-    if (!user) return res.status(403).json({ error: 'Account not invited — ask your admin to invite you first' });
-    if (!user.active) return res.status(403).json({ error: 'Account is deactivated' });
+    const allow = checkEmailAllowlist(userinfo.email, cfg.email_allowlist);
+    if (!allow.allowed) return refuseSso(req, res, 403, 'email_not_allowed', allow.reason ?? 'Email not allowed');
+
+    const identity = { provider: 'google' as const, subject: userinfo.sub, email: userinfo.email, name: userinfo.name };
+    let found = await findInvitedSsoUser(ctx.db, ctx.config.defaultOrgId, identity, req.ip ?? null);
+    // Without Workspace domains every Google account passes the hd gate, so
+    // creating members then would open the hub to anyone with one.
+    if (!('user' in found) && found.refused === 'not-invited' && cfg.join_mode === 'auto'
+      && (parseStoredList(cfg.google_hosted_domains) ?? []).length > 0) {
+      found = await createSsoMember(ctx.db, ctx.config.defaultOrgId, identity, req.ip ?? null);
+    }
+    if (!('user' in found)) {
+      const codeKey = found.refused === 'bound-elsewhere' ? 'bound_elsewhere' : 'not_invited';
+      return refuseSso(req, res, 403, codeKey, ssoRefusal(found));
+    }
+    const { user } = found;
+    if (!user.active) return refuseSso(req, res, 403, 'account_deactivated', 'Account is deactivated');
     await completeSsoLogin(ctx.db, res, user, ctx.config.sessionSecret);
-    res.redirect('/');
+    res.redirect(consumeOAuthNext(req, res));
   }));
 
   return router;

@@ -3,7 +3,8 @@ import { HubServerContext, HUB_VERSION } from '../server.js';
 import { requireAdmin } from '../auth/session.js';
 import { issueApiKey } from '../auth/apiKey.js';
 import { revokeAdminCliToken } from '../auth/adminCliToken.js';
-import { checkEmailAllowlist } from '../auth/oauth.js';
+import { checkEmailAllowlist, checkHostedDomain, parseStoredList } from '../auth/oauth.js';
+import { ENTRA_ALIAS_REFUSAL, ENTRA_TENANT_GUID, isEntraTenantAlias } from '../auth/entra.js';
 import { encryptSecret } from '../crypto.js';
 import { createPasswordUser, hashPassword } from '../auth/password.js';
 import { randomUUID } from 'crypto';
@@ -51,6 +52,7 @@ import {
 } from '../services/flowRegistry.js';
 import { listRegistryPulls } from '../services/registryPulls.js';
 import { purgeRevokedJiraConnections } from '../services/jira.js';
+import { entraAssertionEnabled, entraExchangeStatus } from '../auth/entraAssertion.js';
 
 /**
  * Hosts a repoint campaign may never target. Every installation in the org
@@ -88,20 +90,45 @@ interface AuthConfigRow {
   entra_client_id: string | null;
   entra_client_secret_enc: string | null;
   email_allowlist: string | null;
+  google_hosted_domains: string | null;
+  join_mode: string;
+  entra_required_role: string | null;
+  self_enroll_ttl_days?: number | null;
 }
+
+export const JOIN_MODES = ['off', 'auto'] as const;
+const MIN_SELF_ENROLL_TTL_DAYS = 1;
+const MAX_SELF_ENROLL_TTL_DAYS = 365;
+const DEFAULT_SELF_ENROLL_TTL_DAYS = 30;
+/** An Entra app role value as the manifest allows it: no whitespace. */
+const APP_ROLE_VALUE = /^[^\s]{1,120}$/;
 
 function publicAuthConfig(row: AuthConfigRow) {
   return {
     passwordEnabled: !!row.password_enabled,
     googleEnabled: !!row.google_enabled,
-    google: { clientId: row.google_client_id ?? '', clientSecretSet: !!row.google_client_secret_enc },
+    google: {
+      clientId: row.google_client_id ?? '',
+      clientSecretSet: !!row.google_client_secret_enc,
+      hostedDomains: parseStoredList(row.google_hosted_domains) ?? [],
+      // Sign-in denies everyone while a list is unreadable; the page must say
+      // so rather than show an empty list an admin could save as "anyone".
+      hostedDomainsUnreadable: parseStoredList(row.google_hosted_domains) === null,
+    },
     entraEnabled: !!row.entra_enabled,
     entra: {
       tenantId: row.entra_tenant_id ?? '',
       clientId: row.entra_client_id ?? '',
       clientSecretSet: !!row.entra_client_secret_enc,
+      requiredRole: row.entra_required_role ?? null,
+      // Set by the operator (AGENFK_HUB_ENTRA_ASSERTION), not by this form.
+      assertionEnabled: entraAssertionEnabled(),
+      lastExchange: entraExchangeStatus(),
     },
-    emailAllowlist: row.email_allowlist ? JSON.parse(row.email_allowlist) : [],
+    joinMode: row.join_mode,
+    selfEnrollTtlDays: Number(row.self_enroll_ttl_days ?? DEFAULT_SELF_ENROLL_TTL_DAYS),
+    emailAllowlist: parseStoredList(row.email_allowlist) ?? [],
+    emailAllowlistUnreadable: parseStoredList(row.email_allowlist) === null,
   };
 }
 
@@ -115,17 +142,50 @@ interface SignInAdmin { id?: string; email: string; password_hash: string | null
  * an email the allowlist lets through (auth/google.ts, auth/entra.ts). A
  * method being "on" is not enough; somebody has to be able to use it.
  *
- * An approximation in one respect: the callbacks check the allowlist against
- * the email the identity provider returns, and this checks the stored
- * users.email. They differ only for an admin who signs in under another
- * address than the one they were invited with.
+ * A provider counts only for an admin it can still sign in: one whose row is
+ * not yet bound (provider 'password') or is bound to that provider, since a
+ * bound row is never rebound to another identity (auth/oauth.ts).
+ *
+ * Approximations, because the callbacks judge what the identity provider
+ * returns and this judges the stored row: the allowlist is checked against
+ * users.email, and the Workspace domains against that email's domain, which
+ * is the account's hd claim for its primary domain. They differ only for an
+ * admin who signs in under another address, or a Workspace secondary domain.
  */
 export function adminCanStillSignIn(cfg: AuthConfigRow, admins: SignInAdmin[]): boolean {
   const byPassword = !!cfg.password_enabled && admins.some(a => a.provider === 'password' && !!a.password_hash);
   if (byPassword) return true;
   const google = !!cfg.google_enabled && !!cfg.google_client_id?.trim() && !!cfg.google_client_secret_enc;
-  const entra = !!cfg.entra_enabled && !!cfg.entra_tenant_id?.trim() && !!cfg.entra_client_id?.trim() && !!cfg.entra_client_secret_enc;
-  return (google || entra) && admins.some(a => checkEmailAllowlist(a.email, cfg.email_allowlist).allowed);
+  const entra = !!cfg.entra_enabled && !!cfg.entra_tenant_id?.trim() && !isEntraTenantAlias(cfg.entra_tenant_id ?? '')
+    && !!cfg.entra_client_id?.trim() && (!!cfg.entra_client_secret_enc || entraAssertionEnabled());
+  const unbound = (a: SignInAdmin) => a.provider === 'password';
+  const allowed = (a: SignInAdmin) => checkEmailAllowlist(a.email, cfg.email_allowlist).allowed;
+  const inWorkspace = (a: SignInAdmin) => checkHostedDomain(a.email.split('@').pop(), cfg.google_hosted_domains ?? null).allowed;
+  return admins.some(a => allowed(a) && (
+    (google && (unbound(a) || a.provider === 'google') && inWorkspace(a))
+    || (entra && (unbound(a) || a.provider === 'entra'))
+  ));
+}
+
+/** A bare domain as a Workspace or allowlist entry names it: acme.com, eu.acme.com. */
+const BARE_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const bareDomain = (v: string): string | null => (BARE_DOMAIN.test(v.toLowerCase()) ? v.toLowerCase() : null);
+
+/**
+ * A list field of PUT /auth-config, trimmed, or the reason it is refused.
+ * Stored lists are trusted at sign-in only as arrays of strings, so anything
+ * else is refused here rather than saved and then denied for everyone.
+ */
+function cleanList(value: unknown, field: string, each?: (v: string) => string | null): { list: string[] } | { error: string } {
+  if (!Array.isArray(value)) return { error: `${field} must be a list` };
+  const list: string[] = [];
+  for (const v of value) {
+    if (typeof v !== 'string' || !v.trim()) return { error: `${field} entries must be non-empty text` };
+    const cleaned = each ? each(v.trim()) : v.trim();
+    if (cleaned === null) return { error: `${field}: "${v.trim()}" is not a bare domain such as acme.com` };
+    list.push(cleaned);
+  }
+  return { list };
 }
 
 /** The org's active admins, as the sign-in checks need them. Exported for tests that hold this read. */
@@ -137,11 +197,11 @@ export function signInLockoutReason(cfg: AuthConfigRow, admins: SignInAdmin[]): 
   if (cfg.password_enabled && !admins.some(a => a.provider === 'password' && !!a.password_hash)) {
     return 'This would leave no admin able to sign in: no admin has an email + password account any more '
       + '(signing in with Google or Entra once moves an account to it), and no single sign-on provider is set up '
-      + 'with an allowlist that lets an admin in.';
+      + 'with an allowlist and Workspace domains that let an admin in.';
   }
   return 'This would leave no admin able to sign in: keep email + password on, or finish setting up '
     + 'Google or Microsoft Entra (client ID, secret and, for Entra, the tenant) with an allowlist '
-    + 'that still lets an admin in.';
+    + 'and Workspace domains that still let an admin in.';
 }
 
 /**
@@ -172,12 +232,17 @@ export function adminRouter(ctx: HubServerContext): Router {
    * never sign in again once their session ends. Judged as "makes it worse",
    * like the sign-in config guard: an org already in that state is not blocked.
    */
-  const removalStrandsSignIn = async (orgId: string, userId: string): Promise<boolean> => {
+  const removalStrandsSignIn = (orgId: string, userId: string): Promise<boolean> => changeStrandsSignIn(orgId, userId, null);
+  /** The same judgement for a change to `userId`'s row: `next` is what it becomes, null when it stops being an admin. */
+  const changeStrandsSignIn = async (
+    orgId: string, userId: string, next: Pick<SignInAdmin, 'provider' | 'password_hash'> | null,
+  ): Promise<boolean> => {
     const cfg = await ctx.db.get<AuthConfigRow>('SELECT * FROM auth_config WHERE org_id = ?', [orgId]);
     if (!cfg) return false;
     const admins = await activeAdmins(orgId);
     if (!admins.some(a => a.id === userId)) return false;
-    return adminCanStillSignIn(cfg, admins) && !adminCanStillSignIn(cfg, admins.filter(a => a.id !== userId));
+    const after = admins.flatMap(a => (a.id !== userId ? [a] : next ? [{ ...a, ...next }] : []));
+    return adminCanStillSignIn(cfg, admins) && !adminCanStillSignIn(cfg, after);
   };
   const STRANDS_SIGN_IN = 'This would leave no admin able to sign in: the admins left are outside the allowlist or '
     + 'have no way to sign in that is switched on. Fix the sign-in settings first.';
@@ -206,14 +271,60 @@ export function adminRouter(ctx: HubServerContext): Router {
       setField('google_client_secret_enc', encryptSecret(b.google.clientSecret, ctx.config.secretKey));
     }
     if (b.entraEnabled !== undefined) setField('entra_enabled', b.entraEnabled ? 1 : 0);
-    if (b.entra?.tenantId !== undefined) setField('entra_tenant_id', b.entra.tenantId || null);
+    if (b.google?.hostedDomains !== undefined) {
+      const domains = cleanList(b.google.hostedDomains, 'Workspace domains', bareDomain);
+      if ('error' in domains) return res.status(400).json({ error: domains.error });
+      setField('google_hosted_domains', JSON.stringify(domains.list));
+    }
+    if (b.entra?.tenantId === null) setField('entra_tenant_id', null);
+    else if (b.entra?.tenantId !== undefined) {
+      if (typeof b.entra.tenantId !== 'string') return res.status(400).json({ error: 'The Entra tenant must be text' });
+      const tenant = b.entra.tenantId.trim();
+      if (tenant && isEntraTenantAlias(tenant)) return res.status(400).json({ error: ENTRA_ALIAS_REFUSAL });
+      // Entra discovery takes the tenant by id or by one of its verified
+      // domains (contoso.onmicrosoft.com); both name a single tenant.
+      const stored = !tenant ? null : ENTRA_TENANT_GUID.test(tenant) ? tenant : bareDomain(tenant);
+      if (tenant && !stored) {
+        return res.status(400).json({ error: 'The Entra tenant must be the Directory (tenant) ID, a GUID such as 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0, or a verified domain of the tenant' });
+      }
+      setField('entra_tenant_id', stored);
+    }
     if (b.entra?.clientId !== undefined) setField('entra_client_id', b.entra.clientId || null);
     if (typeof b.entra?.clientSecret === 'string' && b.entra.clientSecret) {
       setField('entra_client_secret_enc', encryptSecret(b.entra.clientSecret, ctx.config.secretKey));
     }
-    if (Array.isArray(b.emailAllowlist)) setField('email_allowlist', JSON.stringify(b.emailAllowlist));
+    if (b.emailAllowlist !== undefined) {
+      const allowlist = cleanList(b.emailAllowlist, 'Email allowlist');
+      if ('error' in allowlist) return res.status(400).json({ error: allowlist.error });
+      setField('email_allowlist', JSON.stringify(allowlist.list));
+    }
+    if (b.joinMode !== undefined) {
+      if (!(JOIN_MODES as readonly unknown[]).includes(b.joinMode)) {
+        return res.status(400).json({ error: `The join mode must be one of: ${JOIN_MODES.join(', ')}` });
+      }
+      setField('join_mode', b.joinMode);
+    }
+    if (b.entra?.requiredRole !== undefined) {
+      const role = typeof b.entra.requiredRole === 'string' ? b.entra.requiredRole.trim() : b.entra.requiredRole;
+      if (role !== null && role !== '' && (typeof role !== 'string' || !APP_ROLE_VALUE.test(role))) {
+        return res.status(400).json({ error: 'The required app role must be the role\'s value as the Entra app defines it, with no spaces' });
+      }
+      setField('entra_required_role', role || null);
+    }
+    if (b.selfEnrollTtlDays !== undefined) {
+      const days = Number(b.selfEnrollTtlDays);
+      if (!Number.isInteger(days) || days < MIN_SELF_ENROLL_TTL_DAYS || days > MAX_SELF_ENROLL_TTL_DAYS) {
+        return res.status(400).json({ error: `Re-sign-in window must be a whole number of days between ${MIN_SELF_ENROLL_TTL_DAYS} and ${MAX_SELF_ENROLL_TTL_DAYS}` });
+      }
+      setField('self_enroll_ttl_days', days);
+    }
 
     if (updates.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    // The app role is what keeps automatic join closed when the enterprise
+    // app's assignment requirement is switched off by mistake.
+    if (next.join_mode === 'auto' && next.entra_enabled && !next.entra_required_role) {
+      return res.status(400).json({ error: 'Automatic join with Microsoft Entra needs the app role a token must carry; set it under Microsoft Entra' });
+    }
     // Saving a config nobody can sign in with locks the whole org out, the
     // admin making the change included.
     const admins = await activeAdmins(orgId);
@@ -265,9 +376,16 @@ export function adminRouter(ctx: HubServerContext): Router {
   // ── API keys (installation tokens) ───────────────────────────────────────
   router.get('/api-keys', guard, asyncRoute(async (req: Request, res: Response) => {
     const rows = await ctx.db.all<any>(
-      'SELECT token_hash, label, created_at, revoked_at, installation_id, os_user, git_name, git_email FROM api_keys WHERE org_id = ? ORDER BY created_at DESC',
+      `SELECT k.token_hash, k.label, k.created_at, k.revoked_at, k.installation_id,
+              k.os_user, k.git_name, k.git_email, k.user_id, k.expires_at,
+              u.email AS member_email
+         FROM api_keys k
+         LEFT JOIN users u ON u.id = k.user_id
+        WHERE k.org_id = ?
+        ORDER BY k.created_at DESC`,
       [req.session!.orgId],
     );
+    const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
     res.json(rows.map(r => ({
       tokenHashPreview: r.token_hash.slice(0, 8),
       label: r.label,
@@ -277,6 +395,9 @@ export function adminRouter(ctx: HubServerContext): Router {
       osUser: r.os_user ?? null,
       gitName: r.git_name ?? null,
       gitEmail: r.git_email ?? null,
+      userId: r.user_id ?? null,
+      memberEmail: r.member_email ?? null,
+      expiresAt: iso(r.expires_at),
     })));
   }));
 
@@ -396,11 +517,17 @@ export function adminRouter(ctx: HubServerContext): Router {
       const r = await ctx.db.run(
         `UPDATE api_keys SET revoked_at = datetime('now')
           WHERE org_id = ? AND revoked_at IS NULL
-            AND installation_id IN (
-              SELECT id FROM installations
-               WHERE org_id = ? AND lower(git_email) = ?
+            AND (
+              installation_id IN (
+                SELECT id FROM installations
+                 WHERE org_id = ? AND lower(git_email) = ?
+              )
+              OR user_id IN (
+                SELECT id FROM users
+                 WHERE org_id = ? AND lower(email) = ?
+              )
             )`,
-        [orgId, orgId, userKey],
+        [orgId, orgId, userKey, orgId, userKey],
       );
       revokedApiKeys = r.changes;
       await purgeRevokedJiraConnections(ctx.db, orgId);
@@ -1459,14 +1586,44 @@ export function adminRouter(ctx: HubServerContext): Router {
   }));
 
   router.put('/users/:id', guard, asyncRoute(async (req: Request, res: Response) => {
-    const { role, active, password } = req.body ?? {};
+    const { role, active, password, resetSignIn } = req.body ?? {};
     const sets: string[] = [];
     const params: any[] = [];
+    const orgId = req.session!.orgId;
+    const newHash = typeof password === 'string' && password.length >= 8 ? hashPassword(password) : null;
+    // A row bound to one sign-in identity is never rebound by email
+    // (auth/oauth.ts); unlinking it here is how it moves. Not your own: the
+    // session would outlive the only way back in.
+    if (resetSignIn === true) {
+      if (req.session!.userId === req.params.id) {
+        return res.status(400).json({ error: 'You cannot reset your own sign-in; ask another admin.' });
+      }
+      const target = await ctx.db.get<{ provider: string; provider_subject: string | null }>(
+        'SELECT provider, provider_subject FROM users WHERE id = ? AND org_id = ?', [req.params.id, orgId],
+      );
+      if (!target) return res.status(404).json({ error: 'User not found' });
+      // Defence in depth: an unbound row still counts under every SSO provider,
+      // so today only the rows refused below can strand sign-in. Judged on the
+      // row as the reset leaves it, and first, so the admin hears that reason.
+      if (await changeStrandsSignIn(orgId, String(req.params.id), { provider: 'password', password_hash: newHash })) {
+        return res.status(409).json({ error: STRANDS_SIGN_IN });
+      }
+      // Clearing the password of a row with no identity bound would be a
+      // password removal under another name.
+      if (target.provider === 'password' && !target.provider_subject) {
+        return res.status(409).json({ error: 'This account signs in with email and password; there is nothing to unlink.' });
+      }
+      sets.push("provider = 'password'", 'provider_subject = NULL');
+      // The password goes too, unless this request sets a new one: an SSO
+      // account can still hold the hash of the password it was invited with,
+      // which provider = 'password' would make valid again for whoever knew it
+      // (an address reused after its owner left).
+      if (!newHash) sets.push('password_hash = NULL');
+    }
     if (role === 'admin' || role === 'viewer') { sets.push('role = ?'); params.push(role); }
     if (active === true || active === false) { sets.push('active = ?'); params.push(active ? 1 : 0); }
-    if (typeof password === 'string' && password.length >= 8) { sets.push('password_hash = ?'); params.push(hashPassword(password)); }
+    if (newHash) { sets.push('password_hash = ?'); params.push(newHash); }
     if (sets.length === 0) return res.status(400).json({ error: 'No fields to update' });
-    const orgId = req.session!.orgId;
     const removesAdminAccess = role === 'viewer' || active === false;
     if (removesAdminAccess && req.session!.userId === req.params.id) {
       return res.status(400).json({ error: 'You cannot demote or deactivate your own account; ask another admin.' });
@@ -1486,8 +1643,19 @@ export function adminRouter(ctx: HubServerContext): Router {
       where += ` AND ${NOT_LAST_ACTIVE_ADMIN}`;
       params.push(orgId, req.params.id);
     }
-    const result = await ctx.db.run(`UPDATE users SET ${sets.join(', ')} WHERE ${where}`, params);
-    if (result.changes === 0) {
+    let updated = 0;
+    await ctx.db.transaction(async () => {
+      const result = await ctx.db.run(`UPDATE users SET ${sets.join(', ')} WHERE ${where}`, params);
+      updated = result.changes;
+      if (updated > 0 && (active === false || resetSignIn === true)) {
+        await ctx.db.run(
+          "UPDATE api_keys SET revoked_at = datetime('now') WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL",
+          [orgId, req.params.id],
+        );
+        await purgeRevokedJiraConnections(ctx.db, orgId);
+      }
+    });
+    if (updated === 0) {
       const exists = await ctx.db.get('SELECT id FROM users WHERE id = ? AND org_id = ?', [req.params.id, orgId]);
       if (!exists) return res.status(404).json({ error: 'User not found' });
       return res.status(409).json({ error: LAST_ADMIN_ERROR });
@@ -1499,11 +1667,22 @@ export function adminRouter(ctx: HubServerContext): Router {
     if (req.session!.userId === req.params.id) return res.status(400).json({ error: 'Cannot delete the signed-in user' });
     const orgId = req.session!.orgId;
     if (await removalStrandsSignIn(orgId, String(req.params.id))) return res.status(409).json({ error: STRANDS_SIGN_IN });
-    const result = await ctx.db.run(
-      `DELETE FROM users WHERE id = ? AND org_id = ? AND ${NOT_LAST_ACTIVE_ADMIN}`,
-      [req.params.id, orgId, orgId, req.params.id],
-    );
-    if (result.changes === 0) {
+    let deleted = 0;
+    await ctx.db.transaction(async () => {
+      const result = await ctx.db.run(
+        `DELETE FROM users WHERE id = ? AND org_id = ? AND ${NOT_LAST_ACTIVE_ADMIN}`,
+        [req.params.id, orgId, orgId, req.params.id],
+      );
+      deleted = result.changes;
+      if (deleted > 0) {
+        await ctx.db.run(
+          "UPDATE api_keys SET revoked_at = datetime('now') WHERE org_id = ? AND user_id = ? AND revoked_at IS NULL",
+          [orgId, req.params.id],
+        );
+        await purgeRevokedJiraConnections(ctx.db, orgId);
+      }
+    });
+    if (deleted === 0) {
       const exists = await ctx.db.get('SELECT id FROM users WHERE id = ? AND org_id = ?', [req.params.id, orgId]);
       if (!exists) return res.status(404).json({ error: 'User not found' });
       return res.status(409).json({ error: LAST_ADMIN_ERROR });

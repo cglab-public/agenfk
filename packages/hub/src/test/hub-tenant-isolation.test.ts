@@ -124,6 +124,9 @@ describe('hub privilege and tenant boundaries (CGLAB-75)', () => {
         .set('Cookie', adminCookie).send({ userCode: started.body.userCode });
 
       expect(approved.status).toBe(200);
+      // The terminal that asked collects it: the key exists from then on.
+      const polled = await supertest(__server).post('/hub/device/poll').send({ deviceCode: started.body.deviceCode });
+      expect(polled.body.status).toBe('approved');
       const keys = await ctx.db.all('SELECT token_hash FROM api_keys WHERE org_id = ?', ['org-a']);
       expect(keys).toHaveLength(1);
     });

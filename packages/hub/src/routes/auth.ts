@@ -29,6 +29,7 @@ interface AuthConfigRow {
   password_enabled: number;
   google_enabled: number;
   entra_enabled: number;
+  join_mode?: string;
 }
 
 export function authRouter(ctx: HubServerContext): Router {
@@ -53,7 +54,7 @@ export function authRouter(ctx: HubServerContext): Router {
 
   router.get('/providers', asyncRoute(async (_req: Request, res: Response) => {
     const cfg = await ctx.db.get<AuthConfigRow>(
-      'SELECT password_enabled, google_enabled, entra_enabled FROM auth_config WHERE org_id = ?',
+      'SELECT password_enabled, google_enabled, entra_enabled, join_mode FROM auth_config WHERE org_id = ?',
       [ctx.config.defaultOrgId],
     );
     res.json({
@@ -61,6 +62,9 @@ export function authRouter(ctx: HubServerContext): Router {
       google: !!cfg?.google_enabled,
       entra: !!cfg?.entra_enabled,
       requiresSetup: (await countUsers(ctx.db)) === 0,
+      // Only while members may approve their own machine. Otherwise the CLI uses a
+      // device code, whose link an admin can approve from any browser.
+      loopbackEnroll: cfg?.join_mode === 'auto',
     });
   }));
 

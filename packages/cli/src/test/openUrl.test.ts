@@ -7,7 +7,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 const { execFile, exec } = vi.hoisted(() => ({ execFile: vi.fn(), exec: vi.fn() }));
 vi.mock('child_process', async (orig) => ({ ...(await orig<any>()), execFile, exec }));
 
-import { openUrlInBrowser } from '../openUrl';
+import { openUrlInBrowser, openUrlInBrowserChecked } from '../openUrl';
+import { canUseLoopbackBrowser } from '../hub/loopbackLogin';
 
 beforeEach(() => { execFile.mockReset(); exec.mockReset(); });
 
@@ -36,5 +37,37 @@ describe('openUrlInBrowser', () => {
       expect(openUrlInBrowser(bad, 'darwin')).toBe(false);
     }
     expect(execFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('openUrlInBrowserChecked', () => {
+  const url = 'https://hub.example/connect';
+  const finish = (err: Error | null) => execFile.mockImplementation((_c: any, _a: any, _o: any, cb: any) => { setImmediate(() => cb(err)); });
+
+  it('says no when the opener is missing or fails, so the login can fall back to a code', async () => {
+    finish(new Error('spawn xdg-open ENOENT'));
+    expect(await openUrlInBrowserChecked(url, 'linux')).toBe(false);
+  });
+
+  it('says yes when the opener succeeds', async () => {
+    finish(null);
+    expect(await openUrlInBrowserChecked(url, 'darwin')).toBe(true);
+  });
+
+  it('does not wait for an opener that stays running, as xdg-open can with the browser', async () => {
+    execFile.mockImplementation(() => {});
+    expect(await openUrlInBrowserChecked(url, 'linux', 20)).toBe(true);
+  });
+
+  it('opens nothing that is not http(s)', async () => {
+    expect(await openUrlInBrowserChecked('file:///etc/passwd', 'darwin')).toBe(false);
+    expect(execFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('canUseLoopbackBrowser', () => {
+  it('an SSH session into WSL has no browser to come back to', () => {
+    expect(canUseLoopbackBrowser('linux', { WSL_DISTRO_NAME: 'Ubuntu', SSH_CONNECTION: '1' })).toBe(false);
+    expect(canUseLoopbackBrowser('linux', { WSL_DISTRO_NAME: 'Ubuntu' })).toBe(true);
   });
 });

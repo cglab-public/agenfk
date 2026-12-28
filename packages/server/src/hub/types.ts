@@ -6,12 +6,21 @@ export interface HubConfig {
   orgId: string;
 }
 
+/** The `code` of the hub's 401s (packages/hub/src/auth/apiKey.ts). */
+export type HubAuthRejection = 'token_expired' | 'token_invalid' | 'member_inactive';
+
 export interface FlusherStatus {
   enabled: boolean;
   lastFlushAt: string | null;
   lastError: string | null;
   outboxDepth: number;
   halted: boolean;
+  /**
+   * Why the hub itself last refused this installation's key, until it takes one
+   * again. The CLI answers "Unauthenticated" while set. Never set by a proxy or an
+   * unreachable hub: that is no reason to stop anyone's work.
+   */
+  authRejected: HubAuthRejection | null;
   /** Consecutive failed delivery attempts; reset by any successful flush. */
   consecutiveFailures: number;
   /** When the next attempt becomes eligible, if currently backing off. */

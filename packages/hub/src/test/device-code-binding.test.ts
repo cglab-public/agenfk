@@ -104,8 +104,9 @@ describe('device-code onboarding binds the installation', () => {
     await supertest(__server).post('/hub/device/approve').set('Cookie', cookie).send({ userCode: start.body.userCode });
 
     const realRun = ctx.db.run.bind(ctx.db);
-    const spy = vi.spyOn(ctx.db, 'run').mockImplementationOnce(async (sql: string, params?: unknown[]) => {
-      if (sql.includes('INSERT INTO installations')) throw new Error('connection reset');
+    let fail = true;
+    const spy = vi.spyOn(ctx.db, 'run').mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (fail && sql.includes('INSERT INTO installations')) { fail = false; throw new Error('connection reset'); }
       return realRun(sql, params);
     });
     const failed = await supertest(__server).post('/hub/device/poll').send({ deviceCode: start.body.deviceCode });
@@ -212,12 +213,9 @@ describe('device-code onboarding binds the installation', () => {
   });
 });
 
-describe('the in-memory bearer does not outlive the code that owns it (CGLAB-75)', () => {
-  // /device/approve mints a live token and parks the PLAINTEXT in a process
-  // Map until /device/poll collects it exactly once. It was deleted only on a
-  // successful collection — so an approved code nobody polled (the admin
-  // approved, the developer walked away) left a usable bearer in memory for the
-  // lifetime of the server, long after its device_codes row had been pruned.
+describe('an approved code nobody collects leaves no key behind (CGLAB-75)', () => {
+  // Approving used to mint the key and hold its plaintext in memory until a poll
+  // came. Now the poll mints it, so an uncollected approval is only a dated row.
   let app: any; let ctx: any; let cookie: string;
 
   beforeEach(async () => {
@@ -232,24 +230,22 @@ describe('the in-memory bearer does not outlive the code that owns it (CGLAB-75)
   });
   afterEach(async () => { ctx.stopWorkers?.(); await ctx.db.close(); cleanup(); });
 
-  it('drops the held token when its code expires', async () => {
+  it('issues nothing until the code is collected, and nothing once it expired', async () => {
     const start = await supertest(app).post('/hub/device/start').send({});
     expect(start.status).toBe(200);
     const approved = await supertest(app).post('/hub/device/approve')
       .set('Cookie', cookie).send({ userCode: start.body.userCode });
     expect(approved.status).toBe(200);
-    // Approved and never polled: the bearer is sitting in the Map.
-    expect((ctx as any)._deviceTokens.has(start.body.deviceCode)).toBe(true);
+    expect(await ctx.db.all('SELECT token_hash FROM api_keys', [])).toHaveLength(0);
 
     // Age the code past its TTL, then let the next /device/start prune.
     await ctx.db.run('UPDATE device_codes SET expires_at = ? WHERE device_code = ?',
       ['2000-01-01T00:00:00.000Z', start.body.deviceCode]);
     await supertest(app).post('/hub/device/start').send({});
 
-    expect((ctx as any)._deviceTokens.has(start.body.deviceCode)).toBe(false);
-    // And the token really is unreachable now.
     const poll = await supertest(app).post('/hub/device/poll').send({ deviceCode: start.body.deviceCode });
     expect(poll.body.token).toBeUndefined();
+    expect(await ctx.db.all('SELECT token_hash FROM api_keys', [])).toHaveLength(0);
   });
 
   it('still hands a live code its token exactly once', async () => {

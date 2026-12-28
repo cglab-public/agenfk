@@ -67,6 +67,58 @@ function makeHttp(opts: { postImpl?: (body: any) => Promise<any>; pingOk?: boole
   return { http, posted, gets };
 }
 
+/** What the CLI reads to say "Unauthenticated": set by the hub's own refusal of the key, by nothing else. */
+describe('Flusher reports that the hub refused its key', () => {
+  let dbPath: string;
+  let storage: SQLiteStorageProvider;
+  beforeEach(async () => {
+    dbPath = path.join(os.tmpdir(), `flusher-auth-${process.pid}-${Math.random().toString(36).slice(2)}.sqlite`);
+    storage = new SQLiteStorageProvider();
+    await storage.init({ path: dbPath });
+    storage.hubOutboxAppend('e1', new Date().toISOString(), JSON.stringify({ eventId: 'e1', orgId: 'acme', type: 'item.created' }));
+  });
+  afterEach(async () => { await removeTestDb(dbPath, () => storage.shutdown()); });
+
+  const refusedBy = async (error: any) => {
+    const { http } = makeHttp({ postImpl: async () => { throw error; } });
+    const f = new Flusher(storage, HUB_CONFIG, 'inst', 30_000, 100, http);
+    await f.flush();
+    return f.getStatus();
+  };
+
+  it.each([
+    ['an expired key', { error: 'Token expired; run `agenfk hub login` to sign in again', code: 'token_expired' }, 'token_expired'],
+    ['an unknown or revoked key', { error: 'Invalid or revoked token', code: 'token_invalid' }, 'token_invalid'],
+    ['a deactivated member', { error: 'Member account is inactive or removed; token rejected', code: 'member_inactive' }, 'member_inactive'],
+    ['a revoked key on a hub that sends no code', { error: 'Invalid or revoked token' }, 'token_invalid'],
+  ])('%s: on the first refusal, and the event stays queued', async (_n, body, code) => {
+    const s = await refusedBy(httpError(401, body));
+    expect(s.authRejected).toBe(code);
+    expect(s.outboxDepth).toBe(1);
+  });
+
+  it.each([
+    ['a proxy answering 401 with HTML', httpError(401, '<html>sign in</html>')],
+    ['a proxy answering 401 with JSON of its own', httpError(401, { error: 'Authentication required' })],
+    ['a 403', httpError(403, { error: 'Forbidden', code: 'token_invalid' })],
+    ['an unreachable hub', httpError(undefined, null)],
+  ])('not for %s', async (_n, error) => {
+    expect((await refusedBy(error)).authRejected).toBeNull();
+  });
+
+  it('clears once the hub takes the key again', async () => {
+    let refuse = true;
+    const { http } = makeHttp({ postImpl: async (b) => { if (refuse) throw httpError(401, { error: 'x', code: 'token_invalid' }); return ack(b.events.length); } });
+    const f = new Flusher(storage, HUB_CONFIG, 'inst', 30_000, 100, http);
+    await f.flush();
+    expect(f.getStatus().authRejected).toBe('token_invalid');
+    refuse = false;
+    (f as any).nextEligibleAt = 0;
+    await f.flush();
+    expect(f.getStatus().authRejected).toBeNull();
+  });
+});
+
 describe('Flusher failure classification and recovery', () => {
   let dbPath: string;
   let storage: SQLiteStorageProvider;

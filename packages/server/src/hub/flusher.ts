@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { SQLiteStorageProvider } from '@agenfk/storage-sqlite';
-import { HubConfig, FlusherStatus } from './types.js';
+import { HubConfig, FlusherStatus, type HubAuthRejection } from './types.js';
 import { PENDING_ORG } from './hubClient.js';
 import { readDeadletterIndicator } from './deadletter.js';
 import { airlockDatasetDecidedOff } from './airlockSync.js';
@@ -128,6 +128,17 @@ function isAuthoritativeRejection(data: unknown): boolean {
   return false;
 }
 
+const AUTH_REJECTIONS: readonly string[] = ['token_expired', 'token_invalid', 'member_inactive'] satisfies HubAuthRejection[];
+
+/** The hub's own refusal of the key, or null for anything else, a proxy's 401 included. */
+function hubAuthRejection(status: number | undefined, data: unknown): HubAuthRejection | null {
+  if (status !== 401 || !data || typeof data !== 'object') return null;
+  const { code, error } = data as { code?: unknown; error?: unknown };
+  if (typeof code === 'string' && AUTH_REJECTIONS.includes(code)) return code as HubAuthRejection;
+  // A hub older than the code says it only in words.
+  return error === 'Invalid or revoked token' ? 'token_invalid' : null;
+}
+
 export class Flusher {
   private inflight: Promise<void> | null = null;
   private status: FlusherStatus;
@@ -162,6 +173,7 @@ export class Flusher {
       lastError: null,
       outboxDepth: storage.hubOutboxCount(),
       halted: false,
+      authRejected: null,
       consecutiveFailures: 0,
       rejectedByHub: 0,
       staleOrgDepth: 0,
@@ -259,6 +271,7 @@ export class Flusher {
       // our hub, and un-halting on it would resume deleting events into it.
       if (data?.ok !== true || data?.orgId !== this.config.orgId) return;
       this.status.halted = false;
+      this.status.authRejected = null;
       this.status.lastError = null;
       this.status.consecutiveFailures = 0;
       this.nextEligibleAt = 0;
@@ -392,6 +405,7 @@ export class Flusher {
         return;
       }
       this.storage.hubOutboxDelete(ids);
+      this.status.authRejected = null;
       this.status.lastFlushAt = new Date().toISOString();
       // Transport is healthy, but refusals this cycle keep lastError set —
       // clearing it here is what made permanent loss look like success.
@@ -403,6 +417,7 @@ export class Flusher {
       const msg = e?.response?.data?.error || e?.message || 'unknown';
       this.storage.hubOutboxIncrementAttempt(ids, msg);
       this.status.lastError = `HTTP ${status ?? 'ERR'}: ${msg}`;
+      this.status.authRejected = hubAuthRejection(status, e?.response?.data) ?? this.status.authRejected;
       this.status.consecutiveFailures++;
       const maxAttempts = Math.max(...rows.map(r => r.attempts + 1));
       const authoritative4xx = !!status && status >= 400 && status < 500
