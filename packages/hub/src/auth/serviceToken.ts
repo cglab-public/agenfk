@@ -15,6 +15,9 @@ export const SERVICE_TOKEN_PREFIX = 'svc_';
 export const SERVICE_TOKEN_SCOPES = ['readonly:sync', 'events:ingest'] as const;
 export type ServiceTokenScope = (typeof SERVICE_TOKEN_SCOPES)[number];
 
+/** A token's last use is written at most this often. */
+const LAST_USED_EVERY_MS = 60_000;
+
 export interface ServiceTokenConfig {
   token: string;
   /** Defaults to HubServerConfig.defaultOrgId when omitted. */
@@ -203,11 +206,14 @@ export function requireServiceToken(
         scopes_json: string;
         label: string | null;
         revoked_at: string | null;
+        expires_at: string | null;
+        last_used_at: string | null;
       }>(
-        'SELECT org_id, scopes_json, label, revoked_at FROM service_tokens WHERE token_hash = ?',
+        'SELECT org_id, scopes_json, label, revoked_at, expires_at, last_used_at FROM service_tokens WHERE token_hash = ?',
         [tokenHash],
       );
-      if (!row || row.revoked_at) {
+      const now = Date.now();
+      if (!row || row.revoked_at || (row.expires_at && Date.parse(row.expires_at) <= now)) {
         res.status(401).json({ error: 'Invalid or revoked service token' });
         return;
       }
@@ -235,6 +241,11 @@ export function requireServiceToken(
         source: 'db',
         label: row.label ?? null,
       };
+      if (!row.last_used_at || now - Date.parse(row.last_used_at) >= LAST_USED_EVERY_MS) {
+        // For the admin's list only: the request does not depend on it.
+        await ctx.db.run('UPDATE service_tokens SET last_used_at = ? WHERE token_hash = ?', [new Date(now).toISOString(), tokenHash])
+          .catch((e) => console.warn(`[HUB] could not record a service token's last use: ${(e as Error).message}`));
+      }
       next();
     } catch (err) {
       next(err);
@@ -246,6 +257,8 @@ export interface IssueServiceTokenOptions {
   scopes: readonly ServiceTokenScope[];
   label?: string | null;
   createdByEmail?: string | null;
+  /** Days until it stops working; none when omitted. */
+  expiresInDays?: number | null;
 }
 
 export interface IssuedServiceToken {
@@ -254,6 +267,7 @@ export interface IssuedServiceToken {
   scopes: ServiceTokenScope[];
   label: string | null;
   createdAt: string;
+  expiresAt: string | null;
 }
 
 /** Mint and store a scoped service token in `service_tokens`. Caller receives raw token once. */
@@ -268,13 +282,15 @@ export async function issueServiceToken(
   }
   const token = generateServiceToken();
   const tokenHash = hashToken(token);
-  const createdAt = new Date().toISOString();
+  const now = Date.now();
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = opts.expiresInDays ? new Date(now + opts.expiresInDays * 86_400_000).toISOString() : null;
   const label = opts.label?.trim() || null;
 
   await db.run(
-    `INSERT INTO service_tokens (token_hash, org_id, scopes_json, label, created_at, created_by_email)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [tokenHash, orgId, JSON.stringify(uniqueScopes), label, createdAt, opts.createdByEmail ?? null],
+    `INSERT INTO service_tokens (token_hash, org_id, scopes_json, label, created_at, created_by_email, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [tokenHash, orgId, JSON.stringify(uniqueScopes), label, createdAt, opts.createdByEmail ?? null, expiresAt],
   );
 
   return {
@@ -283,6 +299,7 @@ export async function issueServiceToken(
     scopes: uniqueScopes,
     label,
     createdAt,
+    expiresAt,
   };
 }
 
@@ -313,6 +330,8 @@ export async function listServiceTokens(db: DB, orgId: string): Promise<Array<{
   createdAt: string;
   createdByEmail: string | null;
   revokedAt: string | null;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
 }>> {
   const rows = await db.all<{
     token_hash: string;
@@ -321,8 +340,10 @@ export async function listServiceTokens(db: DB, orgId: string): Promise<Array<{
     created_at: string;
     created_by_email: string | null;
     revoked_at: string | null;
+    expires_at: string | null;
+    last_used_at: string | null;
   }>(
-    `SELECT token_hash, scopes_json, label, created_at, created_by_email, revoked_at
+    `SELECT token_hash, scopes_json, label, created_at, created_by_email, revoked_at, expires_at, last_used_at
      FROM service_tokens WHERE org_id = ? ORDER BY created_at DESC`,
     [orgId],
   );
@@ -339,6 +360,8 @@ export async function listServiceTokens(db: DB, orgId: string): Promise<Array<{
       createdAt: r.created_at,
       createdByEmail: r.created_by_email ?? null,
       revokedAt: r.revoked_at ?? null,
+      expiresAt: r.expires_at ?? null,
+      lastUsedAt: r.last_used_at ?? null,
     };
   });
 }

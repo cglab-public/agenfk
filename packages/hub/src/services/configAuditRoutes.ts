@@ -93,6 +93,17 @@ const ciTokenSnap: Snapshot = async (db, orgId, p, req) => {
   const { token_hash: _hash, ...rest } = row;
   return rest;
 };
+const serviceTokenSnap: Snapshot = async (db, orgId, p, req) => {
+  const known = (req as any)._auditServiceTokenHash as string | undefined;
+  const cols = 'token_hash, label, scopes_json, created_at, expires_at, revoked_at';
+  const row = known
+    ? await db.get<any>(`SELECT ${cols} FROM service_tokens WHERE org_id = ? AND token_hash = ?`, [orgId, known])
+    : await db.get<any>(`SELECT ${cols} FROM service_tokens WHERE org_id = ? AND lower(token_hash) LIKE ? AND revoked_at IS NULL`, [orgId, `${String(p.tokenHashPreview ?? '').toLowerCase()}%`]);
+  if (!row) return null;
+  (req as any)._auditServiceTokenHash = row.token_hash;
+  const { token_hash: _hash, ...rest } = row;
+  return rest;
+};
 const apiKeySnap: Snapshot = async (db, orgId, p, req) => {
   const known = (req as any)._auditApiKeyHash as string | undefined;
   const row = known
@@ -164,6 +175,9 @@ export const AUDITED_ROUTES: AuditedRoute[] = [
   // CI read tokens (RFC-002). The issue keeps the request (label, scope, repo) as `after`: it never holds the token, which only the reply carries.
   { method: 'POST', path: '/v1/admin/ci-tokens', area: 'api-keys', action: 'ci-token.issue', target: (_p, req) => `CI token ${typeof req.body?.label === 'string' ? req.body.label : ''}`.trim() },
   { method: 'DELETE', path: '/v1/admin/ci-tokens/:tokenHashPreview', area: 'api-keys', action: 'ci-token.revoke', target: param('tokenHashPreview', 'CI token'), snapshot: ciTokenSnap },
+  // Service tokens (GH-432), as CI tokens: the request is kept, never the reply that carries the token.
+  { method: 'POST', path: '/v1/admin/service-tokens', area: 'api-keys', action: 'service-token.issue', target: (_p, req) => `service token ${typeof req.body?.label === 'string' ? req.body.label : ''}`.trim() },
+  { method: 'DELETE', path: '/v1/admin/service-tokens/:tokenHashPreview', area: 'api-keys', action: 'service-token.revoke', target: param('tokenHashPreview', 'service token'), snapshot: serviceTokenSnap },
   { method: 'POST', path: '/hub/device/approve', area: 'api-keys', action: 'device.approve', target: bodyField('userCode', 'device'), noBody: true },
   { method: 'POST', path: '/hub/admin-device/approve', area: 'api-keys', action: 'admin-cli.approve', target: bodyField('userCode', 'admin CLI sign-in'), noBody: true },
   { method: 'DELETE', path: '/v1/admin/cli-sessions/:id', area: 'api-keys', action: 'admin-cli.revoke', target: param('id', 'admin CLI session'), noBody: true },
