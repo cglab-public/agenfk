@@ -506,7 +506,7 @@ describe('Admin → Airlock', () => {
       const s = await section();
       const client = within(s).getByLabelText(/^client$/i) as HTMLSelectElement;
       expect(Array.from(client.options).map(o => [o.value, o.textContent])).toEqual(
-        [['', 'Any'], ['pi', 'pi'], ['opencode', 'opencode'], ['claude', 'Claude Code'], ['codex', 'Codex']],
+        [['', 'Any'], ['pi', 'pi'], ['omp', 'omp'], ['opencode', 'opencode'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['agy', 'Antigravity CLI']],
       );
       fireEvent.change(client, { target: { value: 'claude' } });
       await waitFor(() => expect(get).toHaveBeenCalledWith('/v1/admin/airlock/decisions', { params: { client: 'claude' } }));

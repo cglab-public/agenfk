@@ -115,7 +115,7 @@ export interface SettingsRuntimeDto { cpus: number; automaticSuiteRuns: number; 
 export type AirlockModeDto = 'off' | 'observe' | 'enforce';
 export type AirlockRuleActionDto = 'deny' | 'needs-human-approval' | 'off';
 /** The clients Airlock launches and judges (core's AIRLOCK_CLIENTS). */
-export type AirlockClientDto = 'pi' | 'opencode' | 'claude' | 'codex';
+export type AirlockClientDto = 'pi' | 'omp' | 'opencode' | 'claude' | 'codex' | 'agy';
 export interface AirlockModelSelectorDto { client?: AirlockClientDto | '*'; provider?: string; model?: string }
 export interface AirlockPolicyDto {
   schemaVersion: 1;

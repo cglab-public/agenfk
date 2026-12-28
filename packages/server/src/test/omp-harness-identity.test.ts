@@ -78,6 +78,29 @@ describe('the extension names the harness that loaded it', () => {
     expect(run('pi', cmd, null, settings).command).toBe(`${cmd} --model pi-default --harness pi`);
   });
 
+  it('is judged by Airlock as omp: its own policy rules, its own launch command', () => {
+    for (const kind of ['omp', 'pi'] as const) {
+      const other = kind === 'omp' ? 'pi' : 'omp';
+      const requests: any[] = [];
+      const state = (client: string) => ({ mode: 'enforce', revision: 1, models: [{ client }] });
+      const blocked = (client: string, input: Record<string, unknown>) => {
+        const h = host(kind);
+        activate(h.api as any, {
+          ...deps, readAirlockState: () => state(client), isSandboxed: () => false,
+          airlockVerdict: (r: any) => { requests.push(r); return { status: 'unreachable' }; },
+        } as any);
+        const ctx = { cwd: '/w', model: { provider: 'bridge', id: 'haiku' } };
+        return h.fire('tool_call', { toolName: 'bash', input }, ctx).find((x: any) => x?.block) as any;
+      };
+      // The call the server could not judge, and the launch gate, which refuses any call outside the sandbox.
+      const curl = { command: 'curl https://example.com' };
+      expect(blocked(kind, curl)?.reason).toContain('could not be reached');
+      expect(blocked(kind, {})?.reason).toContain(`agenfk airlock ${kind}`);
+      for (const input of [curl, {}]) expect(blocked(other, input)).toBeUndefined();
+      expect(new Set(requests.map((r) => r.client))).toEqual(new Set([kind]));
+    }
+  });
+
   it('still reports pi for a pi session', () => {
     const r = run('pi');
     expect(r.command).toBe('agenfk pr create abc --title "T" --model bridge/haiku --harness pi');

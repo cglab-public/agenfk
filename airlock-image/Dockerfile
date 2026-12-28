@@ -47,6 +47,11 @@ ARG MONGOSH_VERSION=2.5.8
 ARG AGY_RELEASE=1.5.23-4790387785728000
 ARG AGY_SHA512_AMD64=cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397
 ARG AGY_SHA512_ARM64=88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3
+# omp, Oh My Pi (GH-455: agenfk airlock omp): one self-contained program per architecture from its
+# GitHub release, pinned with the SHA-256 of each.
+ARG OMP_VERSION=19.8.6
+ARG OMP_SHA256_AMD64=db61442cb892ff15771242432255121a56adc16f8204dbe0f4fd8dc042e36d14
+ARG OMP_SHA256_ARM64=f10129bb10f23627e532d045ea83163c5e6d02ed6d9c2579377f43488cc2f1db
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -97,6 +102,19 @@ RUN --mount=type=secret,id=extra-ca \
  && mkdir -p /tmp/agy && tar -xzf /tmp/agy.tar.gz -C /tmp/agy antigravity \
  && install -m 755 /tmp/agy/antigravity /usr/local/bin/agy \
  && rm -rf /tmp/agy* /tmp/build-ca.pem
+
+# omp (Oh My Pi) from its GitHub release, verified by SHA-256.
+RUN --mount=type=secret,id=extra-ca \
+    if [ -s /run/secrets/extra-ca ]; then cat /etc/ssl/certs/ca-certificates.crt /run/secrets/extra-ca > /tmp/build-ca.pem; export CURL_CA_BUNDLE=/tmp/build-ca.pem NODE_EXTRA_CA_CERTS=/run/secrets/extra-ca; fi \
+ && case "$TARGETARCH" in \
+      amd64) file=omp-linux-x64; sha="$OMP_SHA256_AMD64" ;; \
+      arm64) file=omp-linux-arm64; sha="$OMP_SHA256_ARM64" ;; \
+      *) echo "no omp for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://github.com/can1357/oh-my-pi/releases/download/v${OMP_VERSION}/${file}" -o /tmp/omp-bin \
+ && printf '%s  /tmp/omp-bin\n' "$sha" | sha256sum -c - \
+ && install -m 755 /tmp/omp-bin /usr/local/bin/omp \
+ && rm -f /tmp/omp-bin /tmp/build-ca.pem
 
 # The CLI and its workspace siblings, from their packs: @agenfk/* are not on npm.
 COPY --from=cli /packs /tmp/packs

@@ -117,7 +117,7 @@ export interface PiExtensionDeps {
   /** The policy copy the server writes to ~/.agenfk/airlock-state.json, or null. */
   readAirlockState?: () => AirlockState | null;
   /**
-   * Is this pi inside the Airlock sandbox (agenfk airlock pi)? Wired, it turns
+   * Is this session inside the Airlock sandbox (agenfk airlock pi|omp)? Wired, it turns
    * on the launch gate; optional so a caller that never wires it is unaffected.
    */
   isSandboxed?: () => boolean | AirlockSandboxStatus;
@@ -127,7 +127,7 @@ export interface PiExtensionDeps {
 
 export interface AirlockSessionModel { provider: string | null; id: string | null }
 export interface AirlockRequest {
-  client: 'pi';
+  client: HostHarness;
   model: AirlockSessionModel | null;
   toolName: string;
   args: Record<string, unknown>;
@@ -224,6 +224,7 @@ export function airlockWhenUnreachable(
   state: AirlockState | null,
   model: AirlockSessionModel | null,
   now: number = Date.now(),
+  client: HostHarness = 'pi',
 ): { block: boolean; reason?: string } {
   const blocked = {
     block: true,
@@ -246,16 +247,16 @@ export function airlockWhenUnreachable(
     }
   }
   if (!state || state.mode !== 'enforce') return { block: false };
-  return airlockStateCovers(state, model) ? blocked : { block: false };
+  return airlockStateCovers(state, model, client) ? blocked : { block: false };
 }
 
-/** Does the policy in the state file cover a pi session on this model? Mirrors core's modelSelected. */
-function airlockStateCovers(state: AirlockState, model: AirlockSessionModel | null): boolean {
+/** Does the policy in the state file cover a session of this client on this model? Mirrors core's modelSelected. */
+function airlockStateCovers(state: AirlockState, model: AirlockSessionModel | null, client: HostHarness): boolean {
   if (!model?.id) return state.appliesWhenModelUnknown !== false;
   const models = Array.isArray(state.models) ? state.models : [];
   return models.length === 0 || models.some((s) =>
     !!s && typeof s === 'object' &&
-    (s.client === undefined || s.client === '*' || s.client === 'pi') &&
+    (s.client === undefined || s.client === '*' || s.client === client) &&
     airlockGlob(s.provider, model.provider) && airlockGlob(s.model, model.id));
 }
 
@@ -302,10 +303,10 @@ function processConfinement(): AirlockConfinement | null {
   return confinementResult;
 }
 
-export const airlockLaunchGateReason = (reason?: string): string =>
-  '[agenfk airlock] this pi session is covered by the Airlock policy in enforce mode but is not running ' +
+export const airlockLaunchGateReason = (reason?: string, client: HostHarness = 'pi'): string =>
+  `[agenfk airlock] this ${client} session is covered by the Airlock policy in enforce mode but is not running ` +
   `inside the Airlock sandbox, so every tool call is refused.${reason ? ` The sandbox could not be confirmed: ${reason}.` : ''} ` +
-  'Exit and relaunch it with: agenfk airlock pi';
+  `Exit and relaunch it with: agenfk airlock ${client}`;
 
 
 /** The block a verdict asks for, or null to let the call through. */
@@ -1012,7 +1013,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try {
       const sessionId = sessionIdFor(ctx);
       result = ask({
-        client: 'pi',
+        client: harness,
         model,
         toolName: String(event?.toolName ?? ''),
         args: input as Record<string, unknown>,
@@ -1031,7 +1032,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     // for the model it was given for, while fresh, and while the state file
     // holds nothing newer; otherwise the state file decides.
     const known = airlockLastKnown && airlockLastKnown.modelKey === modelKey ? airlockLastKnown : null;
-    const fallback = airlockWhenUnreachable(known, readState(), model);
+    const fallback = airlockWhenUnreachable(known, readState(), model, Date.now(), harness);
     return fallback.block ? { block: true, reason: fallback.reason as string } : null;
   };
 
@@ -1052,7 +1053,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     const known = airlockLastKnown && airlockLastKnown.modelKey === modelKey ? airlockLastKnown : null;
     const enforcing = known && !airlockStateIsNewer(state, known)
       ? known.mode === 'enforce' && known.applies
-      : !!state && state.mode === 'enforce' && airlockStateCovers(state, model);
+      : !!state && state.mode === 'enforce' && airlockStateCovers(state, model, harness);
     if (!enforcing) return null;
     // Probed only when the gate applies: the proof is a socket, once per process.
     let status: AirlockSandboxStatus;
@@ -1060,7 +1061,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
       const s = sandboxed();
       status = typeof s === 'boolean' ? { sandboxed: s } : s;
     } catch { status = { sandboxed: false }; }
-    return status.sandboxed ? null : { block: true, reason: airlockLaunchGateReason(status.reason) };
+    return status.sandboxed ? null : { block: true, reason: airlockLaunchGateReason(status.reason, harness) };
   };
 
   // #4 — load confirmation. On session_start, prove the extension loaded and that

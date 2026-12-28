@@ -203,9 +203,11 @@ function Problem({ children }: { children: React.ReactNode }): React.ReactElemen
 const CLIENT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: '', label: 'Any client' },
   { value: 'pi', label: 'pi' },
+  { value: 'omp', label: 'omp' },
   { value: 'opencode', label: 'opencode' },
   { value: 'claude', label: 'Claude Code' },
   { value: 'codex', label: 'Codex' },
+  { value: 'agy', label: 'Antigravity CLI' },
   { value: '*', label: '* (any)' },
 ];
 
@@ -691,8 +693,8 @@ const DECISION_TONE: Record<string, string> = {
 
 /** TEL-2: the server filters, so the list is the newest matching decisions. '' is every one. */
 const DECISION_CLIENTS = [
-  { value: '', label: 'All clients' }, { value: 'pi', label: 'pi' }, { value: 'opencode', label: 'opencode' },
-  { value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' },
+  { value: '', label: 'All clients' }, { value: 'pi', label: 'pi' }, { value: 'omp', label: 'omp' }, { value: 'opencode', label: 'opencode' },
+  { value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' }, { value: 'agy', label: 'Antigravity CLI' },
 ] as const;
 const DECISION_SOURCES = [{ value: '', label: 'All sources' }, { value: 'tool', label: 'Tool calls' }, { value: 'proxy', label: 'Sandbox proxy' }] as const;
 

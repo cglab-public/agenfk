@@ -267,7 +267,7 @@ rather than a variable in the environment.
 
 ## Airlock runtime (smolvm)
 
-Airlock (GH-294) sandboxes pi, OpenCode, Claude Code and Codex sessions (GH-356 added the last two, with no launch gate: running them in Airlock is optional). Since CGLAB-696 its only runtime is smolvm (`packages/cli/src/airlock/smolvm.ts`): the Sandbox Runtime (ASRT) it replaced could not mediate non-HTTP egress.
+Airlock (GH-294) sandboxes pi, omp (GH-455), OpenCode, Claude Code and Codex sessions (GH-356 added the last two, with no launch gate: running them in Airlock is optional). Since CGLAB-696 its only runtime is smolvm (`packages/cli/src/airlock/smolvm.ts`): the Sandbox Runtime (ASRT) it replaced could not mediate non-HTTP egress.
 
 - **One machine per workspace.** `machineNameOf(workspace)`; created on first launch from the policy's image (`image.ts`), started for a session, stopped by the last session out. Concurrent sessions share it only on identical terms (network, model keys, protections, mounts); a command the server runs (`exec.ts`) joins a live session on that session's terms, in a mount namespace of its own.
 - **Egress.** smolvm's mediated egress hands each guest flow to a per-machine decider (`egress.ts`, run detached from `egressMain.js` so it outlives the session that started the machine). It names the flow by SNI / HTTP Host / the DNS audit, applies the policy (`enforce` allow+deny, `observe` deny only and report), and redirects the session's relay and inference flows to host-side services (`serverRelay.ts`, `keyInjector.ts`). Decisions reach the server through the launcher's reporter (`proxyReport.ts`).

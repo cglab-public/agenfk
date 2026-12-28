@@ -30,7 +30,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { spawn as nodeSpawn, spawnSync, type ChildProcess, type SpawnOptions } from 'child_process';
-import { AIRLOCK_SANDBOX_MARKER, type SandboxSpec } from './spec';
+import { AIRLOCK_SANDBOX_MARKER, OMP_GIVEN, type SandboxSpec } from './spec';
 import { allowListArgs, GATEWAY, networkKey, RESOLVER_REPORT_PORT, type Route } from './egress';
 import { processIdentity, sameProcess } from './processIdentity';
 import { breakStaleLock, withOwnerLock, type OwnerLockDeps } from './ownerLock';
@@ -119,6 +119,40 @@ function walkPointer(dir: string, pointer: string, fixed: (p: string) => boolean
     queue.unshift(...split(path.isAbsolute(to) ? to.slice(path.parse(to).root.length) : to));
   }
   return { path: at };
+}
+
+/**
+ * Copies `names` of `from` into `to`, links followed (a skill or extension kept in dotfiles goes in
+ * as what it names) - but none that is in, or leads into, a folder a session may write: a session
+ * could have left it pointing at any file here, for this copy to carry into its machine. Those are
+ * left out and told. Returns the names copied.
+ */
+function copyUnsteered(from: string, names: readonly string[], to: string, writable: string[], left: (p: string) => void): string[] {
+  // The names as the disk has them: macOS takes a name in any case, so one folder has many spellings.
+  const onDisk = (p: string) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const roots = writable.map(onDisk);
+  // A link is judged by the folder it is in, never by where it leads.
+  const sessions = (p: string) => {
+    const real = fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() ? path.join(onDisk(path.dirname(p)), path.basename(p)) : onDisk(p);
+    return roots.some((r) => inside(real, r));
+  };
+  const copy = (dir: string, name: string, dest: string, above: string[], shown: string): boolean => {
+    const at = walkPointer(dir, name, (l) => !sessions(l));
+    if (!('path' in at) || sessions(at.path)) { left(shown); return false; }
+    const st = fs.lstatSync(at.path, { throwIfNoEntry: false });
+    if (st?.isFile()) {
+      fs.copyFileSync(at.path, dest);
+      return true;
+    }
+    // A folder that holds itself through a link ends here; a socket or a FIFO is no setting.
+    if (!st?.isDirectory() || above.includes(at.path)) return false;
+    fs.mkdirSync(dest);
+    for (const child of fs.readdirSync(at.path)) copy(at.path, child, path.join(dest, child), [...above, at.path], path.join(shown, child));
+    return true;
+  };
+  const base = walkPointer(from, from, (l) => !sessions(l));
+  if (!('path' in base)) { left(from); return []; }
+  return names.filter((n) => copy(base.path, n, path.join(to, n), [], path.join(from, n)));
 }
 
 /** The git dir a `.git` file names, read as git reads one (setup.c): `gitdir: ` then the path, CR/LF ends dropped. */
@@ -212,16 +246,17 @@ const NESTED_GIT_PROTECTED = ['hooks', 'config', 'commondir', 'config.worktree',
 // GH-429: Antigravity CLI's workspace config/skills/hooks directories (.gemini, .agents, .agent).
 const WORKSPACE_PROTECTED = ['.gitmodules', '.vscode', '.idea', '.claude/commands', '.claude/agents', '.mcp.json',
   '.claude/settings.json', '.claude/settings.local.json', '.claude/hooks', '.claude/skills', '.codex',
-  '.gemini', '.agents', '.agent',
+  '.gemini', '.agents', '.agent', '.omp',
   'opencode.json', 'opencode.jsonc', '.opencode', '.pi/settings.json', '.pi/extensions'];
 /**
  * GH-356 review: held even when missing, or the session could create them for the host's Claude Code
  * or Codex to run next (a hook in settings.local.json, an MCP command in .codex/config.toml or .mcp.json,
  * 02334f6f). A missing .claude, .codex or .mcp.json is held as an empty read-only directory, which git
  * does not show - nothing for the agent to commit - and no client reads a server from.
+ * GH-455: .omp too: omp loads the project's extensions, hooks and settings from it.
  * GH-429: .gemini, .agents and .agent are held likewise so untrusted repos cannot plant agy hooks or settings.
  */
-const WORKSPACE_HELD = ['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks', '.claude/skills', '.codex', '.mcp.json', '.gemini', '.agents', '.agent'];
+const WORKSPACE_HELD = ['.claude/settings.json', '.claude/settings.local.json', '.claude/hooks', '.claude/skills', '.codex', '.mcp.json', '.gemini', '.agents', '.agent', '.omp'];
 
 /** Where the guest keeps its own platform dirs, on the machine's disk. */
 export const GUEST_PLATFORM_ROOT = '/var/lib/agenfk/platform';
@@ -1895,6 +1930,11 @@ export class SmolvmRuntime implements AirlockRuntime {
           await this.must(['machine', 'exec', '--name', name, '-u', 'root', '--', 'sh', '-c', loopbackRouteScript(spec.loopbackInference)], 'route the session\'s model server on the host loopback');
         }
         if (spec.purpose !== 'command') await this.provisionAgenfk(name, spec);
+        for (const dir of spec.inMemoryDirs ?? []) {
+          await this.must(['machine', 'exec', '--name', name, '-u', 'root', '--', 'sh', '-c',
+            'mountpoint -q "$0" || mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs "$0"', dir], `give the machine its own ${dir}`);
+        }
+        if (spec.ompConfig) await this.provisionOmp(name, spec, spec.ompConfig);
         if (spec.env[AIRLOCK_SANDBOX_MARKER] === 'opencode') await this.provisionMcp(name, spec);
         if (spec.env[AIRLOCK_SANDBOX_MARKER] === 'claude' || spec.env[AIRLOCK_SANDBOX_MARKER] === 'codex') await this.provisionLocalBin(name, spec);
       }
@@ -2126,6 +2166,69 @@ export class SmolvmRuntime implements AirlockRuntime {
     const copied = made.code === 0 ? await this.cli(['machine', 'cp', '--mode', '444', this.d.mcpBundle, `${name}:${target}`]).catch((e) => ({ code: 1, stdout: '', stderr: String(e?.message ?? e) })) : made;
     // Optional: the session runs without it (the agenfk CLI is there), said so.
     if (copied.code !== 0) this.d.warn(`Airlock: OpenCode's AgEnFK MCP was not put in the machine at ${target} (${said(copied)}); the agenfk CLI is there.`);
+  }
+
+  /**
+   * GH-455: omp's folder in the machine. The host's is never mounted, as its agent.db holds omp's
+   * logins (and gains files while omp runs on the host): the machine has its own, on its disk, with
+   * the host's sessions mounted in it and OMP_GIVEN copied in at each launch. Every folder on the way
+   * is root's and sticky: the session keeps its own files there, and cannot move or replace root's
+   * (the extension that gates it), nor steer root's next copy through a link.
+   */
+  private async provisionOmp(name: string, spec: SandboxSpec, omp: { root: string; agentDir: string }): Promise<void> {
+    const { root, agentDir } = omp;
+    const home = this.homeOf(spec);
+    const chain = (from: string, to: string) => path.relative(from, to).split(path.sep).filter(Boolean)
+      .map((_, i, parts) => path.join(from, ...parts.slice(0, i + 1)));
+    const own = [root, ...(inside(agentDir, root) ? chain(root, agentDir) : [agentDir])];
+    const parents = [...new Set([path.dirname(root), ...(inside(agentDir, root) ? [] : [path.dirname(agentDir)])])];
+    const asRoot = async (lines: string[], what: string) => {
+      const r = await this.cli(['machine', 'exec', '--name', name, '-u', 'root', '--', 'sh', '-c', ['set -e', 'umask 022', ...lines].join('\n')]);
+      if (r.code !== 0) throw new Error(`Airlock could not ${what} (${said(r) || `exit ${r.code}`}), without which nothing would gate omp there. Nothing was launched.`);
+    };
+    await asRoot([
+      ROOTDIR_FN,
+      `mkdir -p ${GUEST_OWN_ROOT}; chmod 700 ${GUEST_OWN_ROOT}`,
+      ...parents.map((p) => `rootdir ${quote(p)}`),
+      `for d in ${own.map(quote).join(' ')}; do`,
+      '  if [ -L "$d" ]; then echo "$d is a link" >&2; exit 1; fi',
+      '  [ -d "$d" ] || mkdir "$d"',
+      '  [ "$(stat -c %u "$d")" = 0 ] || { echo "$d is not root\'s" >&2; exit 1; }',
+      '  chmod 1777 "$d"',
+      'done',
+    ], `make omp's folder ${agentDir} in the machine`);
+    const staged = path.join(this.machineDir(name), `omp-${crypto.randomBytes(8).toString('hex')}`);
+    const archive = path.join(this.machineDir(name), `omp-${crypto.randomBytes(8).toString('hex')}.tar`);
+    const inGuest = `${GUEST_OWN_ROOT}/omp.tar`;
+    let given: string[] = [];
+    try {
+      fs.mkdirSync(staged, { recursive: true, mode: 0o700 });
+      const { privateTemp = [], allowWrite } = spec.filesystem;
+      given = copyUnsteered(agentDir, OMP_GIVEN, staged, allowWrite.filter((p) => !privateTemp.includes(p)),
+        (p) => this.d.warn(`Airlock: ${p} was not put in the machine: it is a link into a folder this session may write, which could have been repointed at your files.`));
+      const made = spawnSync('tar', ['-cf', archive, '-C', staged, '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' }, encoding: 'utf8', windowsHide: true });
+      if (made.status !== 0) throw new Error(`Airlock could not read omp's settings in ${agentDir} (${(made.stderr || made.error?.message || '').trim()}). Nothing was launched.`);
+      fs.chmodSync(archive, 0o600);
+      await this.must(['machine', 'cp', '--mode', '600', '--uid', '0', '--gid', '0', archive, `${name}:${inGuest}`], 'copy omp\'s settings into the machine');
+    } finally {
+      fs.rmSync(archive, { force: true });
+      fs.rmSync(staged, { recursive: true, force: true });
+    }
+    // Made ready where only root can go, then moved into place: a session already in the machine can write
+    // in the agent dir, and a folder it made there first would have stayed its own under the copy.
+    await asRoot([
+      `cd ${quote(agentDir)}`,
+      'ready=$(mktemp -d ./.agenfk-omp.XXXXXX)',
+      'trap \'rm -rf "$ready"\' EXIT',
+      `tar -x --no-same-owner -C "$ready" -f ${inGuest}; rm -f ${inGuest}`,
+      'cd "$ready"',
+      ...(given.length ? [`chmod -R go-w,a+rX -- ${given.join(' ')}`] : []),
+      // The session's to change, in the machine only; the rest is root's.
+      `for f in config.yml models.yml; do if [ -f "$f" ] && [ ! -L "$f" ]; then chown -h ${this.d.uid}:${this.d.gid} "$f"; chmod 600 "$f"; fi; done`,
+      'cd ..',
+      // Last launch's go too, given again or not: what the host no longer has is not left behind.
+      `for f in ${OMP_GIVEN.join(' ')}; do rm -rf -- "$f"; if [ -e "$ready/$f" ]; then mv -T -- "$ready/$f" "$f"; fi; done`,
+    ], `put omp's settings and extensions in ${agentDir} in the machine`);
   }
 
   /** The session's HOME in the guest: the host user's path. */

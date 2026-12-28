@@ -12,6 +12,7 @@ import { type AirlockPolicy, effectivePolicyFor,
   resolveProjectIdentity,
   linkedWorktreeOf,
   AIRLOCK_CLIENTS,
+  ompSessionRoots,
   readReadonlySyncCache,
   readonlyCacheToPolicyView,
   type AirlockClient,
@@ -414,7 +415,7 @@ export function registerAirlockCommands(
   });
   const airlock = program
     .command('airlock')
-    .description('Airlock: the per-tool-call policy for pi, OpenCode, Claude Code and Codex sessions (read-only here; change it on the board)');
+    .description('Airlock: the per-tool-call policy for pi, omp, OpenCode, Claude Code and Codex sessions (read-only here; change it on the board)');
 
   airlock
     .command('status')
@@ -493,15 +494,18 @@ export function registerAirlockCommands(
 
   airlock
     .command('learn')
-    .description('Learning mode: add to the proposed allowlist. --import-pi-sessions reads the pi session logs on this machine and sends host names, counts, the projects that reached each host and an address\'s reverse DNS name - never a command. With --hints, a model you pick writes one sentence per host from a few of its commands (secrets removed); the commands go to that model only. A person accepts the proposal on the board, or on the hub for a hub-joined installation. Writes no policy.')
+    .description('Learning mode: add to the proposed allowlist. --import-pi-sessions (or --import-omp-sessions) reads the pi (or omp) session logs on this machine and sends host names, counts, the projects that reached each host and an address\'s reverse DNS name - never a command. With --hints, a model you pick writes one sentence per host from a few of its commands (secrets removed); the commands go to that model only. A person accepts the proposal on the board, or on the hub for a hub-joined installation. Writes no policy.')
     .option('--import-pi-sessions', 'Import the hosts existing pi sessions reached')
-    .option('--dir <dir>', 'Where the pi session logs are (default ~/.pi/agent/sessions)')
+    .option('--import-omp-sessions', 'Import the hosts existing omp sessions reached')
+    .option('--dir <dir>', 'Where the session logs are (default ~/.pi/agent/sessions, or ~/.omp/agent/sessions for omp)')
     .option('--hints <provider>', 'Who writes a hint per host: claude, codex or pi (your own CLI and login), or the http(s) URL of an OpenAI-compatible server (key in AGENFK_HINTS_API_KEY)')
     .option('--hints-model <id>', 'The model --hints asks (default: the provider\'s own)')
     .option('--json', 'Print the result as JSON')
     .action(async (options) => {
-      if (!options.importPiSessions) {
-        console.error(chalk.red('Nothing to do: pass --import-pi-sessions.'));
+      if (!options.importPiSessions === !options.importOmpSessions) {
+        console.error(chalk.red(options.importPiSessions
+          ? 'Import one client at a time: --import-pi-sessions or --import-omp-sessions.'
+          : 'Nothing to do: pass --import-pi-sessions or --import-omp-sessions.'));
         exit(1);
         return;
       }
@@ -514,7 +518,7 @@ export function registerAirlockCommands(
         return;
       }
       try {
-        const result = await runLearnImport({ dir: options.dir, hints, hintsModel: options.hintsModel }, {
+        const result = await runLearnImport({ client: options.importOmpSessions ? 'omp' : 'pi', dir: options.dir, hints, hintsModel: options.hintsModel }, {
           post: (url, body) => axios.post(url, body, { timeout: 30_000 }),
           apiUrl: getApiUrl(),
           log: (m) => { if (!options.json) console.log(chalk.gray(m)); },
@@ -540,7 +544,7 @@ export function registerAirlockCommands(
         if (!data?.joined) {
           console.log('Airlock dataset: off - this installation is not joined to a hub, so there is no dataset.');
         } else if (data.enabled) {
-          console.log(`Airlock dataset: ${chalk.bold('on')} - your organization's hub keeps this installation's Airlock-judged tool calls (pi, OpenCode, and Claude Code and Codex in Airlock), secrets removed.`);
+          console.log(`Airlock dataset: ${chalk.bold('on')} - your organization's hub keeps this installation's Airlock-judged tool calls (pi, omp, OpenCode, and Claude Code and Codex in Airlock), secrets removed.`);
         } else {
           console.log(`Airlock dataset: ${chalk.bold('off')} - an org admin switches it on (Admin -> Airlock -> Dataset).`);
         }
@@ -549,10 +553,12 @@ export function registerAirlockCommands(
 
   dataset
     .command('import')
-    .description('Send past pi and OpenCode sessions to the hub\'s Airlock dataset: every tool call, judged under the current policy and joined to its card, secrets removed here first. Only while this installation is joined to a hub whose dataset switch is on. Importing again adds nothing.')
+    .description('Send past pi, omp and OpenCode sessions to the hub\'s Airlock dataset: every tool call, judged under the current policy and joined to its card, secrets removed here first. Only while this installation is joined to a hub whose dataset switch is on. Importing again adds nothing.')
     .option('--pi-dir <dir>', 'Where pi\'s session logs are (default ~/.pi/agent/sessions)')
+    .option('--omp-dir <dir>', 'Where omp\'s session logs are (default: every omp profile\'s sessions folder)')
     .option('--opencode-db <path>', 'OpenCode\'s database, read-only (default ~/.local/share/opencode/opencode.db)')
     .option('--no-pi', 'Skip pi\'s sessions')
+    .option('--no-omp', 'Skip omp\'s sessions')
     .option('--no-opencode', 'Skip OpenCode\'s sessions')
     .option('--json', 'Print the result as JSON')
     .action(async (options) => {
@@ -560,6 +566,7 @@ export function registerAirlockCommands(
         const api = getApiUrl();
         const result = await runDatasetImport({
           piDir: options.pi === false ? null : (options.piDir ?? defaultPiSessionsDir()),
+          ompDirs: options.omp === false ? [] : (options.ompDir ? [options.ompDir] : ompSessionRoots(os.homedir())),
           openCodeDb: options.opencode === false ? null : (options.opencodeDb ?? defaultOpenCodeDb()),
         }, {
           status: async () => (await axios.get(`${api}/airlock/dataset`, { timeout: 10_000 })).data,

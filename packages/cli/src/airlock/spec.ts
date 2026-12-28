@@ -18,6 +18,16 @@ import { BUILTIN_DENY_HOSTS, HOME_CREDENTIAL_STORES, matchHost, networkAllow, ne
 /** Set inside the sandbox to the client's name; the launch gate (L2-3) looks for it. */
 export const AIRLOCK_SANDBOX_MARKER = 'AGENFK_AIRLOCK_SANDBOX';
 
+/**
+ * What the machine gets of omp's agent dir (GH-455): its settings and what it loads, by name. A list
+ * of what to give, never of what to hold back: a file omp starts keeping a login in is not on it.
+ */
+export const OMP_GIVEN = ['config.yml', 'config.yaml', 'models.yml', 'models.yaml', 'models.json', 'settings.json', 'mcp.json', '.mcp.json', 'keybindings.yml', 'AGENTS.md', 'SYSTEM.md', 'APPEND_SYSTEM.md',
+  'extensions', 'hooks', 'tools', 'skills', 'commands', 'rules', 'prompts', 'instructions', 'agents', 'themes'] as const;
+
+/** Where omp keeps its logins. By name: a pattern would guard the whole agent dir, its sessions included. */
+export const OMP_LOGINS = ['agent.db', 'agent.db-wal', 'agent.db-shm', 'agent.db-journal', 'auth.json'] as const;
+
 export interface SandboxSession {
   client: AirlockClient;
   home: string;
@@ -60,6 +70,11 @@ export interface SandboxSession {
    * auth.json is denied and its extensions are unwritable, as ~/.pi/agent's are.
    */
   piAgentDir?: string;
+  /**
+   * omp (GH-455): its config root (~/.omp) and the agent dir in use (a profile's, or one the user
+   * moved). Never mounted: its logins are in agent.db there. Only its sessions folder is.
+   */
+  ompDirs?: { root: string; agentDir: string };
   /** Claude Code's config dir (CLAUDE_CONFIG_DIR) when the user set one; else ~/.claude (GH-356). */
   claudeConfigDir?: string;
   /** Codex's home (CODEX_HOME) when the user set one; else ~/.codex (GH-356). */
@@ -87,6 +102,13 @@ export interface SandboxSession {
 }
 
 export interface SandboxSpec {
+  /**
+   * Folders of a read-only home the client must write: the machine has its own, empty and in memory.
+   * omp's natives (GH-455): it unpacks the library it loads there, which the host's omp also loads from.
+   */
+  inMemoryDirs?: string[];
+  /** omp: where its settings and extensions are, for the runtime to copy into the machine (OMP_GIVEN). */
+  ompConfig?: { root: string; agentDir: string };
   network: {
     /** Host patterns (optionally `:port`) the proxy lets through. */
     allow: string[];
@@ -346,6 +368,8 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
 
   // The policy's homeAccess: an open home folder protects no credential store (user decision 2026-10-31).
   const homeMount = policy.homeAccess === 'home-read-only' ? 'ro' as const : policy.homeAccess === 'home-read-write' ? 'rw' as const : undefined;
+  const omp = session.ompDirs ?? { root: j(home, '.omp'), agentDir: j(home, '.omp', 'agent') };
+  const ompAgents = uniq([j(home, '.omp', 'agent'), omp.agentDir]);
   const denyRead = [
     // The credential stores layer 1 also recognises (core's HOME_CREDENTIAL_STORES).
     ...(homeMount ? [] : [
@@ -353,6 +377,7 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
       j(home, '.pi', 'agent', 'auth.json'),
       ...(session.piAgentDir ? [j(session.piAgentDir, 'auth.json')] : []),
       j(home, '.local', 'share', 'opencode', 'auth.json'),
+      ...ompAgents.flatMap((dir) => OMP_LOGINS.map((f) => j(dir, f))),
     ]),
     // Where the token the launcher's proxy reports carry lives (TEL-1), its
     // temp files included: an agent holding it could forge them. verify-token
@@ -368,6 +393,9 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
   const codexDir = session.codexHome ?? j(home, '.codex');
   const STATE: Record<AirlockClient, () => string[]> = {
     pi: () => [session.piAgentDir ?? j(home, '.pi', 'agent')],
+    // An open home folder brings omp's own, logins included (as it does pi's): it runs on it as it is, and
+    // writes its state there. Never the whole root: the other profiles, plugins and natives are host code.
+    omp: () => (homeMount ? [omp.agentDir, j(omp.root, 'logs'), j(omp.root, 'run')] : [j(omp.agentDir, 'sessions')]),
     opencode: () => [j(home, '.local', 'share', 'opencode'), j(home, '.local', 'state', 'opencode'), j(home, '.cache', 'opencode'), j(home, '.config', 'opencode')],
     claude: () => [claudeDir],
     codex: () => [codexDir],
@@ -384,6 +412,8 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
   // commands, plugins), the LSP binaries and the plugin packages it installs. The rest of that
   // state (sessions, models.json) stays writable.
   const piHostCode = (dir: string) => ['extensions', 'bin', 'install', 'npm', 'git', 'settings.json'].map((p) => j(dir, p));
+  // GH-455: omp's settings name commands and packages to load, and its extensions, hooks and tools are code.
+  const ompHostCode = uniq([...OMP_GIVEN.flatMap((p) => ompAgents.map((dir) => j(dir, p))), j(home, '.omp', 'plugins'), j(omp.root, 'plugins')]);
   // GH-356: Claude Code's hooks, statusline and apiKeyHelper live in settings.json, and its plugins, skills
   // and instructions load from here; Codex's MCP commands, notify and hooks from config.toml and hooks.json.
   const claudeHostCode = (dir: string) => ['settings.json', 'CLAUDE.md', 'hooks', 'plugins', 'commands', 'agents', 'skills'].map((p) => j(dir, p));
@@ -401,6 +431,7 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
     ...session.installDirs,
     ...piHostCode(j(home, '.pi', 'agent')),
     ...(session.piAgentDir ? piHostCode(session.piAgentDir) : []),
+    ...ompHostCode,
     j(home, '.config', 'opencode', 'plugins'),
     j(home, '.config', 'opencode', 'plugin'),
     // (OpenCode installs plugin packages into its config dir too.)
@@ -443,6 +474,8 @@ export function buildSandboxSpec(policy: AirlockPolicy, session: SandboxSession)
     filesystem: { denyRead, allowWrite, denyWrite, ...(machineOwn.length ? { machineOwn } : {}), privateTemp: uniq(session.tempDirs), ...(homeMount ? { homeMount } : {}) },
     workspace: session.workspace,
     home,
+    ...(!command && session.client === 'omp' && !homeMount ? { ompConfig: omp } : {}),
+    ...(!command && session.client === 'omp' && homeMount === 'ro' ? { inMemoryDirs: [j(omp.root, 'natives')] } : {}),
     ...(command ? {} : { relayPort: session.serverPort }),
     loopbackInference,
     maskedEnv,
