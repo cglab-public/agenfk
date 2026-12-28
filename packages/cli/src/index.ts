@@ -2,7 +2,7 @@ import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import { harnessActor, resolveFromOptions } from './harnessModel.js';
 import axios from 'axios';
-import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS } from '@agenfk/core';
+import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS, ompSessionRoots } from '@agenfk/core';
 import { findUpdateNotice } from './updateNotice.js';
 import { recordActiveWork, gatekeeperSessionId, reportSessionCard } from './activeWork.js';
 import { resolveItemIdPrefix } from './resolveItemId.js';
@@ -20,7 +20,7 @@ import path from 'path';
 import os from 'os';
 import { stageJsonMigration } from './db-migration.js';
 import { followValidateRun } from './verifyRun.js';
-import { subagentTranscripts } from './reviewTranscripts.js';
+import { ompSubagentTranscripts, subagentTranscripts } from './reviewTranscripts.js';
 import { buildPrBody, prRegisterComment, readDisabledChecks, type GateEvent, type CustomCheckRow, type TreeWarningRow } from './humanGates.js';
 import { registryFlowToLocal } from './registryFlowFile.js';
 import { ghPrCreateArgs } from './prArgs.js';
@@ -4595,8 +4595,11 @@ reviewCmd
       console.error(chalk.red(`❌ ${error}`));
       // CGLAB-457: refused over the transcript - list this session's sub-agent logs to choose from. Never pick one.
       const session = process.env.CLAUDE_CODE_SESSION_ID;
-      if (session && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
-        const candidates = subagentTranscripts(os.homedir(), session);
+      // omp first: it sets this in every shell, also when Claude Code started omp.
+      const own = process.env.PI_SESSION_FILE;
+      const ompFile = own && ompSessionRoots(os.homedir()).some(root => own.startsWith(root + path.sep)) ? own : null;
+      if ((ompFile || session) && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
+        const candidates = ompFile ? ompSubagentTranscripts(ompFile) : subagentTranscripts(os.homedir(), session!);
         if (candidates.length) {
           console.error(chalk.yellow("This session's sub-agent transcripts, newest first - pass the reviewer's as --transcript:"));
           for (const c of candidates) console.error(`  ${c.path}${c.prompt ? `\n      "${c.prompt}"` : ''}`);
