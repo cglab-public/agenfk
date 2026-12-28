@@ -96,6 +96,8 @@ const lockedMarker = path.join(home, 'repo-d', 'unreadable', '.agenfk', 'local.j
 
 let items: unknown[] = [];
 let requested: string[] = [];
+/** Projects this server has: any other id answers 404, as the real route does. null: the route fails. */
+let projects: string[] | null = [];
 let server: http.Server;
 
 beforeAll(async () => {
@@ -106,8 +108,15 @@ beforeAll(async () => {
       res.end(JSON.stringify(items));
       return;
     }
-    res.writeHead(404);
-    res.end();
+    const id = /^\/projects\/([^/?]+)$/.exec(req.url ?? '')?.[1];
+    if (id && projects === null) { res.writeHead(500); res.end(); return; }
+    if (id && projects!.includes(decodeURIComponent(id))) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id }));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(id ? JSON.stringify({ error: 'Project not found' }) : '');
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   const port = (server.address() as import('net').AddressInfo).port;
@@ -120,7 +129,7 @@ afterAll(async () => {
   try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
-beforeEach(() => { requested = []; });
+beforeEach(() => { requested = []; projects = ['proj-a', 'proj-b', 'proj-d', 'proj-legacy']; });
 
 // Async spawn (NOT spawnSync): the stub runs in this process's event loop.
 // The payload is what Claude Code sends before an Edit. Resolves with the block
@@ -166,13 +175,13 @@ describe('gatekeeper hook — project scope', () => {
   it("asks the server for the edited file's project only", async () => {
     items = activeInA;
     await edit(fileInB);
-    expect(requested).toEqual(['/items?projectId=proj-b']);
+    expect(requested.filter((u) => u.startsWith('/items'))).toEqual(['/items?projectId=proj-b']);
   });
 
   it("lets a linked worktree work under its main checkout's task, and only that one", async () => {
     items = activeInA;
     expect(await edit(fileInWorktree)).toBe('allowed');
-    expect(requested).toEqual(['/items?projectId=proj-a']);
+    expect(requested.filter((u) => u.startsWith('/items'))).toEqual(['/items?projectId=proj-a']);
     items = [{ id: 't4', projectId: 'proj-b', status: 'IN_PROGRESS' }];
     expect(await edit(fileInWorktree)).toBe('blocked');
   });
@@ -182,6 +191,52 @@ describe('gatekeeper hook — project scope', () => {
     expect(await edit(fileInLegacy)).toBe('blocked');
     items = [{ id: 't5', projectId: 'proj-legacy', status: 'IN_PROGRESS' }];
     expect(await edit(fileInLegacy)).toBe('allowed');
+  });
+
+  it('says so when the server has no project with the id the repository names, and how to link it', async () => {
+    // A clone with a teammate's id committed: `agenfk create` there answers "Project not found".
+    projects = ['proj-a'];
+    items = activeInA;
+    const reason = await hookReason(fileInLegacy);
+    expect(reason).toMatch(/^AgenFK WORKFLOW VIOLATION: /);
+    expect(reason).toContain(`${path.join(home, 'repo-legacy')} names project proj-legacy, which this machine's AgEnFK server does not have`);
+    expect(reason).toContain('agenfk list-projects');
+    expect(reason).toContain('agenfk init --project <id>');
+    expect(reason).not.toContain('agenfk create');
+  });
+
+  it('points a worktree with an unknown id at the main checkout', async () => {
+    projects = [];
+    items = [];
+    expect(await hookReason(fileInWorktree)).toContain(`cd "${path.join(home, 'repo-a')}" && agenfk init --project <id>`);
+  });
+
+  it('tells a worktree that carries the unknown id itself to take the commit that removes it', async () => {
+    const shared = path.join(worktreeTop, '.agenfk', 'project.json');
+    const before = fs.readFileSync(shared, 'utf8');
+    projects = ['proj-a'];
+    items = activeInA;
+    try {
+      fs.writeFileSync(shared, JSON.stringify({ projectId: 'proj-gone' }));
+      const reason = await hookReason(fileInWorktree);
+      expect(reason).toContain('names project proj-gone');
+      expect(reason).toContain("merge it into this worktree's branch");
+      // What those steps leave behind: no id here, the main checkout linked. The edit goes through.
+      fs.writeFileSync(shared, '{}');
+      expect(await edit(fileInWorktree)).toBe('allowed');
+      projects = [];
+      items = [];
+      expect(await hookReason(fileInWorktree)).not.toContain("merge it into this worktree's branch");
+    } finally {
+      fs.writeFileSync(shared, before);
+    }
+  });
+
+  it('keeps the usual message when the project is known, or the server cannot say', async () => {
+    items = [];
+    expect(await hookReason(fileInB)).toContain('agenfk create task');
+    projects = null;
+    expect(await hookReason(fileInB)).toContain('agenfk create task');
   });
 
   it('blocks a project this machine has not linked, without asking the server, and says how to link it', async () => {
@@ -209,7 +264,7 @@ describe('gatekeeper hook — project scope', () => {
       items = activeInA;
       requested = [];
       expect(await edit(file), file).toBe('blocked');
-      expect(requested).toEqual(['/items?projectId=proj-d']);
+      expect(requested.filter((u) => u.startsWith('/items'))).toEqual(['/items?projectId=proj-d']);
       items = [{ id: 't6', projectId: 'proj-d', status: 'IN_PROGRESS' }];
       expect(await edit(file), file).toBe('allowed');
     }
@@ -220,7 +275,7 @@ describe('gatekeeper hook — project scope', () => {
     try {
       items = [{ id: 't7', projectId: 'proj-d', status: 'IN_PROGRESS' }];
       expect(await edit(fileUnderLockedMarker)).toBe('allowed');
-      expect(requested).toEqual(['/items?projectId=proj-d']);
+      expect(requested.filter((u) => u.startsWith('/items'))).toEqual(['/items?projectId=proj-d']);
     } finally {
       restore();
     }

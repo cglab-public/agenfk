@@ -179,11 +179,20 @@ export function findAgenFKProject(filePath) {
 function notLinkedReason(project, filePath, toolName) {
     const wt = linkedWorktreeOf(path.dirname(path.resolve(normalizePath(filePath))));
     const head = `AgenFK WORKFLOW VIOLATION: No task can authorize ${toolName} here: `;
+    const tail = '\n\nThen create and start a task, and retry your change.';
+    // An id the server does not have: a teammate's, committed before CGLAB-625, or a deleted project's.
+    const unknown = project.projectId && `${project.root} names project ${project.projectId}, which this machine's AgEnFK server does not have.`;
     if (wt) {
         const inMain = path.join(wt.main, path.relative(wt.top, project.root));
-        return `${head}this is a git worktree of ${wt.main}, which is not linked to an AgEnFK project on this machine.\n\nLink the main checkout:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      cd "${inMain}" && agenfk init --project <id>\n\nThen create and start a task, and retry your change.`;
+        const why = unknown || `this is a git worktree of ${wt.main}, which is not linked to an AgEnFK project on this machine.`;
+        // An id in this worktree's own project.json wins over the main checkout's, until init's removal of it gets here.
+        const own = unknown && nearestProject(project.root)?.projectId
+            ? "\n  3. Commit the .agenfk/project.json change init makes there, and merge it into this worktree's branch: its copy still names the old id."
+            : '';
+        return `${head}${why}\n\nLink the main checkout:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      cd "${inMain}" && agenfk init --project <id>${own}${tail}`;
     }
-    return `${head}${project.root} is an AgEnFK project not linked on this machine: its .agenfk/local.json is missing or names no projectId.\n\nFrom inside the project's directory:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      agenfk init --project <id>   (or create a project with agenfk init <name>)\n\nThen create and start a task, and retry your change.`;
+    const why = unknown || `${project.root} is an AgEnFK project not linked on this machine: its .agenfk/local.json is missing or names no projectId.`;
+    return `${head}${why}\n\nFrom inside the project's directory:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      agenfk init --project <id>   (or create a project with agenfk init <name>)${tail}`;
 }
 
 // Statuses that are never considered "active coding" regardless of flow name.
@@ -264,6 +273,26 @@ function agyFilePath(input) {
     return path.isAbsolute(normalizePath(raw)) ? raw : path.resolve(cwd, raw);
 }
 
+/**
+ * Whether the server says it has no such project. Only its own answer counts: any
+ * other failure leaves the usual message. Asked only once an edit is refused, so
+ * it changes the wording and never the decision.
+ */
+async function isUnknownProject(projectId) {
+    return new Promise((resolve) => {
+        const req = http.get(`${API_URL}/projects/${encodeURIComponent(projectId)}`, { timeout: 2000 }, (res) => {
+            let data = '';
+            res.on('data', (chunk) => data += chunk);
+            res.on('end', () => {
+                try { resolve(res.statusCode === 404 && JSON.parse(data).error === 'Project not found'); } catch { resolve(false); }
+            });
+            res.on('error', () => resolve(false));
+        });
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => { req.destroy(); resolve(false); });
+    });
+}
+
 async function main() {
     const toolIntent = await getToolIntent();
     const agy = isAgyPayload(toolIntent);
@@ -301,7 +330,7 @@ async function main() {
     const hasInProgress = await checkInProgress(project.projectId);
 
     if (!hasInProgress) {
-        const reason = `AgenFK WORKFLOW VIOLATION: No task is actively being worked on in this file's project while attempting to use ${toolName}.\n\nBefore modifying files you must have a task OF THIS PROJECT in an active coding step (e.g. IN_PROGRESS, create_unit_tests, or your flow's first working step) — an active task in another project does not count.\n\nFrom inside the project's directory (so the task is filed in this project):\n  1. Create a task:  agenfk create task "<title>"\n  2. Start it:       agenfk verify <id> --evidence "<your plan>"  (advances from TODO to the coding step)\n\nThen retry your change.`;
+        const reason = await isUnknownProject(project.projectId) ? notLinkedReason(project, filePath, toolName) : `AgenFK WORKFLOW VIOLATION: No task is actively being worked on in this file's project while attempting to use ${toolName}.\n\nBefore modifying files you must have a task OF THIS PROJECT in an active coding step (e.g. IN_PROGRESS, create_unit_tests, or your flow's first working step) — an active task in another project does not count.\n\nFrom inside the project's directory (so the task is filed in this project):\n  1. Create a task:  agenfk create task "<title>"\n  2. Start it:       agenfk verify <id> --evidence "<your plan>"  (advances from TODO to the coding step)\n\nThen retry your change.`;
 
         process.stdout.write(JSON.stringify({
             decision: agy ? 'deny' : 'block',
