@@ -5,7 +5,7 @@ import axios from 'axios';
 import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS, ompSessionRoots } from '@agenfk/core';
 import { findUpdateNotice } from './updateNotice.js';
 import { recordActiveWork, gatekeeperSessionId, reportSessionCard } from './activeWork.js';
-import { resolveItemIdPrefix } from './resolveItemId.js';
+import { resolveItemIdPrefix, isItemIdPrefix } from './resolveItemId.js';
 import { TelemetryClient, getApiUrl, readServerPort, DEFAULT_API_PORT, setTelemetryEnabled } from '@agenfk/telemetry';
 import { checkClaudeCodeEnforcement, checkOmpEnforcement, checkPiEnforcement } from './enforcement.js';
 import { execSync, execFileSync, spawn, spawnSync } from 'child_process';
@@ -53,10 +53,13 @@ function structuredOutput(data: unknown): string {
  * is taken as-is, a unique prefix becomes the full id. An unknown or ambiguous
  * prefix prints why - the ambiguous one with its candidates - and exits 1, so
  * the command sends nothing that names an item. Returns null in that case.
+ * A value that cannot be a UUID prefix goes straight through without the list
+ * lookup (isItemIdPrefix): the per-item routes match it exactly.
  */
 async function resolveItemIdOrExit(id: string): Promise<string | null> {
-  if (id.length >= 36) return id;
-  const { data: allItems } = await axios.get(`${API_URL}/items`);
+  if (!isItemIdPrefix(id)) return id;
+  // Archived cards too: their full ids work, and one can make a prefix ambiguous.
+  const { data: allItems } = await axios.get(`${API_URL}/items`, { params: { includeArchived: 'true' } });
   const resolved = resolveItemIdPrefix(allItems, id);
   if (!resolved.ok) { console.error(chalk.red(resolved.error)); process.exit(1); return null; }
   return resolved.id;
@@ -2255,6 +2258,10 @@ program
   .option('--git-diff <diff>', 'Captured git diff to restore context')
   .action(async (id, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(id);
+      if (!resolvedId) return;
+      id = resolvedId;
       const payload: Record<string, unknown> = {
         summary: options.summary,
         resumeInstructions: options.resumeInstructions,
@@ -4240,7 +4247,12 @@ program
   .action(async (options) => {
     try {
       const params: Record<string, string | number> = {};
-      if (options.item) params.itemId = options.item;
+      if (options.item) {
+        // The token-events store filters by the EXACT item id: resolve a short one like `get`.
+        const itemId = await resolveItemIdOrExit(options.item);
+        if (!itemId) return;
+        params.itemId = itemId;
+      }
       if (options.project) params.projectId = options.project;
       if (options.client) params.client = options.client;
       if (options.since) params.since = options.since;
@@ -4609,6 +4621,10 @@ reviewCmd
     }
     const verifyToken = fs.readFileSync(tokenPath, 'utf8').trim();
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(id);
+      if (!resolvedId) return;
+      id = resolvedId;
       const { data } = await axios.post(`${API_URL}/items/${id}/review-records`,
         { transcript: options.transcript, range: options.range ?? 'auto', findings, ...(options.lens ? { lenses: options.lens } : {}) },
         { headers: { 'x-agenfk-internal': verifyToken } });
@@ -4640,6 +4656,10 @@ reviewCmd
   .option('--json', 'Print the whole brief as JSON')
   .action(async (id, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(id);
+      if (!resolvedId) return;
+      id = resolvedId;
       const { data } = await axios.get(`${API_URL}/items/${id}/review-brief`);
       console.log(options.json ? JSON.stringify(data, null, 2) : data.text);
     } catch (e: any) {
@@ -4929,6 +4949,10 @@ branchCmd
   .option('--name <name>', 'Branch name to use verbatim (no prefix is added or stripped; surrounding whitespace is trimmed)')
   .action(async (itemId, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (item.parentId) {
         console.error(chalk.red(`❌ Branches are tracked on top-level items only. Item [${itemId.substring(0, 8)}] is a child of [${item.parentId.substring(0, 8)}]. Run this command on the parent item instead.`));
@@ -5049,6 +5073,10 @@ worktreeCmd
   .option('--root <path>', 'Directory that holds all worktrees (default: ~/.agenfk/worktrees)')
   .action(async (itemId, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data } = await axios.post(`${API_URL}/items/${itemId}/worktree`, {
         root: options.root,
       });
@@ -5066,6 +5094,10 @@ worktreeCmd
   .description("Show the item's worktree and whether its directory is still there")
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data } = await axios.get(`${API_URL}/items/${itemId}/worktree`);
       // 686fdbf6: a tree the card chose is where it runs, whatever it carries.
       if (data.chosen) {
@@ -5091,6 +5123,10 @@ worktreeCmd
   .description("Remove the item's worktree directory (the branch and its commits are kept)")
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data } = await axios.delete(`${API_URL}/items/${itemId}/worktree`);
       console.log(data.removed
         ? chalk.green(`✅ Worktree removed for [${itemId.substring(0, 8)}]. The branch and its commits are untouched.`)
@@ -5106,6 +5142,10 @@ branchCmd
   .description('Push the item\'s tracked branch to remote (no-op if no remote configured)')
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.branchName) {
         console.error(chalk.yellow(`⚠ No branch linked to item [${itemId.substring(0, 8)}]. Run 'agenfk branch create' first.`));
@@ -5137,6 +5177,10 @@ branchCmd
   .description('Show the branch linked to an item and whether it has been pushed to remote')
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.branchName) {
         console.log(chalk.yellow(`No branch linked to item [${itemId.substring(0, 8)}].`));
@@ -5163,6 +5207,10 @@ branchCmd
   .description('Link an existing local git branch to an item')
   .action(async (itemId, branchName) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (item.parentId) {
         console.error(chalk.red(`❌ Branches are tracked on top-level items only. Item [${itemId.substring(0, 8)}] is a child of [${item.parentId.substring(0, 8)}]. Run this command on the parent item instead.`));
@@ -5262,6 +5310,10 @@ prCmd
       process.exit(1);
     }
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (item.parentId) {
         console.error(chalk.red(`❌ PRs are tracked on top-level items only. Item [${itemId.substring(0, 8)}] is a child of [${item.parentId.substring(0, 8)}]. Run this command on the parent item instead.`));
@@ -5361,6 +5413,10 @@ prCmd
       process.exit(1);
     }
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.prNumber && !item.prUrl) {
         console.log(chalk.yellow(`No PR linked to item [${itemId.substring(0, 8)}]. Run 'agenfk pr create' first.`));
@@ -5399,6 +5455,10 @@ prCmd
       process.exit(1);
     }
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.prNumber && !item.prUrl) {
         console.log(chalk.yellow(`No PR linked to item [${itemId.substring(0, 8)}]. Run 'agenfk pr create' first.`));
