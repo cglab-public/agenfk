@@ -20,6 +20,9 @@
 /** The pi session JSONL: `~/.pi/agent/sessions/<project>/<ts>_<session-id>.jsonl`. */
 const PI_PATTERN = (sessionId: string): string => `~/.pi/agent/sessions/*/*_${sessionId}.jsonl`;
 
+/** omp's, the same shape in its default folder: `~/.omp/agent/sessions/<project>/<ts>_<session-id>.jsonl`. */
+const OMP_PATTERN = (sessionId: string): string => `~/.omp/agent/sessions/*/*_${sessionId}.jsonl`;
+
 /** Claude Code's transcript: `~/.claude/projects/<slug>/<session-id>.jsonl`. */
 const CLAUDE_PATTERN = (sessionId: string): string => `~/.claude/projects/*/${sessionId}.jsonl`;
 
@@ -30,6 +33,8 @@ export function agentRunSourcePath(agentId: string, sessionId: string | undefine
   switch (agentId) {
     case 'pi':
       return PI_PATTERN(sessionId);
+    case 'omp':
+      return OMP_PATTERN(sessionId);
     case 'claude-code':
       return CLAUDE_PATTERN(sessionId);
     default:

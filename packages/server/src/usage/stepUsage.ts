@@ -181,10 +181,7 @@ export async function computeCardUsage(
   const item = await storage.getItem(itemId);
   if (!item) return null;
   const all = await storage.listItems({ projectId: item.projectId });
-  const ids = [item.id];
-  for (let i = 0; i < ids.length; i++) {
-    for (const child of all) if (child.parentId === ids[i] && !ids.includes(child.id)) ids.push(child.id);
-  }
+  const ids = withDescendants(all, item.id);
   const events: TokenEvent[] = [];
   let ownCount = 0;
   const asOf = new Date().toISOString();
@@ -206,6 +203,60 @@ export async function computeCardUsage(
     own: { ...aggregateUsage(events.slice(0, ownCount)), asOf },
     complete: complete && descendantsComplete,
     ...(atStatus ? { atStatus } : {}),
+  };
+}
+
+/** The card and everything under it, itself first. */
+function withDescendants(all: Array<{ id: string; parentId?: string | null }>, itemId: string): string[] {
+  const ids = [itemId];
+  for (let i = 0; i < ids.length; i++) {
+    for (const child of all) if (child.parentId === ids[i] && !ids.includes(child.id)) ids.push(child.id);
+  }
+  return ids;
+}
+
+/** GH-411: a card's usage so far with everything under it, split by direct sub-card. */
+export interface ItemUsage extends UsageSummary {
+  /** The card plus its descendants. */
+  cards: number;
+  /** False when a card under it closed with turns missing. */
+  complete: boolean;
+  /** Each direct sub-card with everything under it. */
+  subCards: Array<{ id: string; title: string; total: UsageTotals }>;
+}
+
+/**
+ * GH-411: what a card and its descendants have used up to now, read from the
+ * stored turns. A close total (computeCardUsage) exists only once the card
+ * closes; until then an open parent's own steps say nothing of the agents
+ * working on its sub-cards.
+ */
+export async function computeItemUsage(
+  storage: {
+    getItem(id: string): Promise<any>;
+    listItems(q: { projectId: string; hydrate?: boolean }): Promise<any[]>;
+    queryTokenEvents(q: { itemId: string }): Promise<TokenEvent[]>;
+  },
+  itemId: string,
+): Promise<ItemUsage | null> {
+  const item = await storage.getItem(itemId);
+  if (!item) return null;
+  const all = await storage.listItems({ projectId: item.projectId, hydrate: false });
+  const events = await storage.queryTokenEvents({ itemId: item.id });
+  const subCards: ItemUsage['subCards'] = [];
+  const under = new Set<string>();
+  for (const child of all.filter((c) => c.parentId === item.id)) {
+    const ids = withDescendants(all, child.id);
+    const theirs: TokenEvent[] = [];
+    for (const id of ids) { under.add(id); for (const ev of await storage.queryTokenEvents({ itemId: id })) theirs.push(ev); }
+    for (const ev of theirs) events.push(ev);
+    subCards.push({ id: child.id, title: child.title, total: aggregateUsage(theirs).total });
+  }
+  return {
+    ...aggregateUsage(events),
+    cards: under.size + 1,
+    complete: all.every((c) => !under.has(c.id) || c.cardUsage?.complete !== false),
+    subCards,
   };
 }
 

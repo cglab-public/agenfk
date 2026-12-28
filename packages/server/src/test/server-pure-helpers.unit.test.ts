@@ -16,6 +16,7 @@
 import { removeTestDb, testDbPath } from './helpers/testDb';
 import { describe, it, expect, afterAll } from 'vitest';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 const TEST_DB = testDbPath('server-pure-helpers-test-db.sqlite');
@@ -26,6 +27,7 @@ import { echoRepo } from './helpers/echoRepo';
 import { gitSync } from './helpers/gitFixture';
 
 const dirs: string[] = [];
+const tmp = (prefix: string) => { const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); dirs.push(d); return d; };
 afterAll(async () => {
   await removeTestDb(TEST_DB, server.closeStorage);
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -37,6 +39,8 @@ const receiptsModeOf = (project: unknown): 'shadow' | 'enforce' | null => (serve
 const freshRootClose = (item: unknown, project: unknown): boolean => (server as any).freshRootClose(item, project);
 const WHOLE_SUITE_FILE = (): RegExp => (server as any).WHOLE_SUITE_FILE;
 const GRAPH_FILE = (): RegExp => (server as any).GRAPH_FILE;
+const isGraphFile = (file: string, exts?: readonly string[]): boolean => (server as any).isGraphFile(file, exts);
+const relatedPlan = (root: string, setting: any, entry: any, changed: string[]): any => (server as any).relatedPlan(root, setting, entry, changed);
 
 /** A repository whose project is `top/sub`, with shared.js beside it; `head` is its one commit. */
 function subProject() {
@@ -132,15 +136,87 @@ describe('outsideState: the content beside a subdirectory project', () => {
 
 describe('the changed files a related-tests run cannot stand for', () => {
   it('a runner config, manifest, lockfile or setup file means the whole suite', () => {
-    for (const f of ['package.json', 'pkg/a/package-lock.json', 'yarn.lock', 'vitest.config.js', 'vite.config.mts', 'tsconfig.base.json', 'test/setup.ts', 'conftest.py', 'pyproject.toml']) {
+    for (const f of [
+      'package.json', 'pkg/a/package-lock.json', 'yarn.lock', 'vitest.config.js', 'vite.config.mts',
+      'tsconfig.base.json', 'test/setup.ts', 'conftest.py', 'tests/conftest.py', 'pyproject.toml',
+      'uv.lock', 'setup.cfg', 'setup.py', 'pytest.ini', 'tox.ini', 'requirements.txt',
+      'requirements-dev.txt', 'poetry.lock', 'Pipfile', 'Pipfile.lock',
+    ]) {
       expect(WHOLE_SUITE_FILE().test(f), f).toBe(true);
     }
-    for (const f of ['lib.js', 'src/config.ts', 'packages.md']) expect(WHOLE_SUITE_FILE().test(f), f).toBe(false);
+    for (const f of ['lib.js', 'src/config.ts', 'src/service.py', 'pkg/config.py', 'packages.md']) expect(WHOLE_SUITE_FILE().test(f), f).toBe(false);
   });
 
-  it('only JS and TS sources are followed through imports: a snapshot, a fixture or data file is not', () => {
-    for (const f of ['lib.js', 'my lib.js', 'src/a.ts', 'ui/b.tsx', 'c.mjs', 'd.cts']) expect(GRAPH_FILE().test(f), f).toBe(true);
-    for (const f of ['__snapshots__/a.test.js.snap', 'fixture.json', 'data.yml', 'README.md']) expect(GRAPH_FILE().test(f), f).toBe(false);
+  it('JS, TS and Python sources are followed through imports by default; snapshots, fixtures and data files are not', () => {
+    for (const f of ['lib.js', 'my lib.js', 'src/a.ts', 'ui/b.tsx', 'c.mjs', 'd.cts', 'src/app.py', 'pkg/my mod.py', 'PKG/MAIN.PY']) expect(GRAPH_FILE().test(f), f).toBe(true);
+    for (const f of ['__snapshots__/a.test.js.snap', 'fixture.json', 'data.yml', 'README.md', 'template.html']) expect(GRAPH_FILE().test(f), f).toBe(false);
+  });
+
+  it('isGraphFile honors custom relatedExtensions when configured, and falls back to GRAPH_FILE otherwise', () => {
+    expect(isGraphFile('src/app.py')).toBe(true);
+    expect(isGraphFile('lib.js')).toBe(true);
+    expect(isGraphFile('fixture.json')).toBe(false);
+    expect(isGraphFile('cmd/main.go', ['.go'])).toBe(true);
+    expect(isGraphFile('cmd/main.GO', ['go'])).toBe(true);
+    expect(isGraphFile('src/app.py', ['.go'])).toBe(false);
+    expect(isGraphFile('lib.js', ['.go'])).toBe(false);
+    expect(isGraphFile('.go', ['.go'])).toBe(false);
+    expect(isGraphFile('dir/.go', ['.go'])).toBe(false);
+  });
+
+  it('relatedPlan plans affected-tests for Python sources and falls back to null on all safety guards', () => {
+    const dir = tmp('agenfk-rp-');
+    const touch = (rel: string) => {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, '# file\n');
+    };
+    touch('src/service.py');
+    touch('tests/test_service.py');
+    touch('tests/conftest.py');
+    touch('conftest.py');
+    touch('pyproject.toml');
+    touch('uv.lock');
+    touch('setup.cfg');
+    touch('setup.py');
+    touch('tests/helpers/factory.py');
+    touch('fixtures/sample.json');
+    touch('pkg/calc.go');
+    touch('-flag.py');
+
+    const base = { format: 'junit-xml', command: 'pytest --junitxml=report.xml', reportPath: 'report.xml', relatedCommand: 'pytest --testmon --junitxml=report.xml {files}' };
+    const entry = { kind: 'capture' };
+
+    const pyOnly = relatedPlan(dir, base, entry, ['src/service.py']);
+    expect(pyOnly).not.toBeNull();
+    expect(pyOnly.related).toBe(true);
+    expect(pyOnly.changed).toEqual(['src/service.py']);
+    expect(pyOnly.ran).toEqual([]);
+    expect(pyOnly.command).toContain('src/service.py');
+
+    const pyAndTest = relatedPlan(dir, base, entry, ['src/service.py', 'tests/test_service.py']);
+    expect(pyAndTest).not.toBeNull();
+    expect(pyAndTest.related).toBe(true);
+    expect(pyAndTest.ran).toEqual(['tests/test_service.py']);
+    expect(pyAndTest.changed).toEqual(['src/service.py', 'tests/test_service.py']);
+
+    // Custom relatedExtensions allows non-default languages and restricts to declared extensions.
+    const goPlan = relatedPlan(dir, { ...base, relatedExtensions: ['.go'] }, entry, ['pkg/calc.go']);
+    expect(goPlan).not.toBeNull();
+    expect(goPlan.related).toBe(true);
+    expect(relatedPlan(dir, { ...base, relatedExtensions: ['.go'] }, entry, ['src/service.py'])).toBeNull();
+
+    // Safety fallbacks: WHOLE_SUITE_FILE, deleted files, testReport.surface, non-graph files, leading dash, missing template.
+    for (const f of ['conftest.py', 'tests/conftest.py', 'pyproject.toml', 'uv.lock', 'setup.cfg', 'setup.py']) {
+      expect(relatedPlan(dir, base, entry, [f]), f).toBeNull();
+      expect(relatedPlan(dir, base, entry, ['src/service.py', f]), `mixed ${f}`).toBeNull();
+    }
+    expect(relatedPlan(dir, base, entry, ['src/deleted.py'])).toBeNull();
+    expect(relatedPlan(dir, { ...base, surface: ['tests/helpers'] }, entry, ['tests/helpers/factory.py'])).toBeNull();
+    expect(relatedPlan(dir, { ...base, surface: ['tests/helpers/factory.py'] }, entry, ['tests/helpers/factory.py'])).toBeNull();
+    expect(relatedPlan(dir, base, entry, ['fixtures/sample.json'])).toBeNull();
+    expect(relatedPlan(dir, base, entry, ['-flag.py'])).toBeNull();
+    expect(relatedPlan(dir, { ...base, relatedCommand: undefined }, entry, ['src/service.py'])).toBeNull();
   });
 });
 

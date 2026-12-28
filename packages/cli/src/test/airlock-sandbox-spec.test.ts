@@ -513,3 +513,47 @@ describePosix('buildSandboxSpec: client hosts and the session model (GH-356)', (
     expect(spec.env.CLAUDE_CONFIG_DIR).toBeUndefined();
   });
 });
+
+describePosix('buildSandboxSpec: Antigravity CLI (GH-429)', () => {
+  const agy = (over: Partial<SandboxSession> = {}) => session({
+    client: 'agy',
+    inferenceHosts: ['generativelanguage.googleapis.com'],
+    maskedEnv: ['GEMINI_API_KEY'],
+    ...over,
+  });
+
+  it('makes ~/.gemini/antigravity-cli its writable state, sets marker to agy, and has no machineOwn login', () => {
+    const spec = buildSandboxSpec(policy(), agy());
+    expect(spec.filesystem.allowWrite).toContain('/home/u/.gemini/antigravity-cli');
+    expect(spec.filesystem.allowWrite).not.toContain('/home/u/.pi/agent');
+    expect(spec.filesystem.allowWrite).not.toContain('/home/u/.claude');
+    expect(spec.filesystem.allowWrite).not.toContain('/home/u/.codex');
+    expect(spec.filesystem.machineOwn).toBeUndefined();
+    expect(spec.env[AIRLOCK_SANDBOX_MARKER]).toBe('agy');
+  });
+
+  it('keeps agy host code (hooks, plugins, skills, mcp_config, settings, statusline) unwritable', () => {
+    const spec = buildSandboxSpec(policy(), agy());
+    expect(spec.filesystem.denyWrite).toEqual(expect.arrayContaining([
+      '/home/u/.gemini/config/hooks.json',
+      '/home/u/.gemini/config/plugins',
+      '/home/u/.gemini/config/skills',
+      '/home/u/.gemini/config/mcp_config.json',
+      '/home/u/.gemini/antigravity-cli/settings.json',
+      '/home/u/.gemini/antigravity-cli/statusline.js',
+    ]));
+    expect(spec.filesystem.denyWrite).not.toContain('/home/u/.gemini/antigravity-cli');
+  });
+
+  it('masks GEMINI_API_KEY and GOOGLE_GENERATIVE_AI_API_KEY on generativelanguage.googleapis.com (or custom host)', () => {
+    const def = buildSandboxSpec(policy(), agy({ maskedEnv: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'] }));
+    expect(def.maskedEnv).toEqual([
+      { name: 'GEMINI_API_KEY', injectHosts: ['generativelanguage.googleapis.com'] },
+      { name: 'GOOGLE_GENERATIVE_AI_API_KEY', injectHosts: ['generativelanguage.googleapis.com'] },
+    ]);
+
+    const custom = buildSandboxSpec(policy(), agy({ inferenceHosts: ['gw.example.com:8443'] }));
+    expect(custom.network.allow).toContain('gw.example.com:8443');
+    expect(custom.maskedEnv).toEqual([{ name: 'GEMINI_API_KEY', injectHosts: ['gw.example.com'] }]);
+  });
+});

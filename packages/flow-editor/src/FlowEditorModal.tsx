@@ -7,6 +7,14 @@ import { flowDefinitionIssues, stepIssue, withStepIds } from './flowDefinition';
 import { ContractProblems, ContractWarnings, RecordsLane, StepContractButton, StepContractDialog, TemplatePicker } from './FlowContractSection';
 import { ExitCriteriaEditorModal } from './ExitCriteriaEditorModal';
 import { estimateTokenCount } from './estimateTokens';
+import {
+  downloadHubFlowFile,
+  hubFlowExportFileName,
+  hubFlowFileToDraft,
+  parseHubFlowImportFile,
+  stringifyHubFlowExport,
+  HubFlowImportError,
+} from './hubFlowFile';
 
 // ── Host injection ─────────────────────────────────────────────────────────
 // The editor accepts its data layer (server REST + community registry) and
@@ -23,6 +31,11 @@ interface FlowEditorHost {
   labels: FlowEditorLabels;
   /** Optional host control above the registry search box. */
   registryToolbar?: React.ReactNode;
+  /**
+   * Hub flow file export/import, supplied by the hub admin host. Its presence
+   * is the opt-in: Export appears on hub-sourced flows, Import in the sidebar.
+   */
+  hubFlowFile?: { exportedBy: string };
 }
 
 const DEFAULT_HOST_TAB_LABELS = { myFlows: 'My Flows', registry: 'Community' };
@@ -39,6 +52,7 @@ const useRegistryClient = (): RegistryClient => useHost().registryClient;
 const useEditorTheme = (): 'light' | 'dark' => useHost().theme;
 const useTabLabels = () => useHost().tabLabels;
 const useEditorLabels = (): FlowEditorLabels => useHost().labels;
+const useHubFlowFile = (): FlowEditorHost['hubFlowFile'] => useHost().hubFlowFile;
 import { X, Plus, Trash2, GripVertical, Save, GitBranch, Check, CopyPlus, Lock, Search, Globe, Loader2, AlertCircle, Download, Upload, ExternalLink, Zap, FlaskConical, ShieldCheck, Clock, BookOpen, Briefcase, Eye, Code, Bug, Star, Lightbulb, Pause, Archive } from 'lucide-react';
 
 // Available icons for flow steps — key stored in FlowStep.icon, value rendered in UI
@@ -123,7 +137,10 @@ function makeFreshAnchors(): [FlowStep, FlowStep] {
   ];
 }
 
-function cloneFlow(source: Flow, newName: string, keepDisabledChecks: boolean): Omit<Flow, 'id' | 'createdAt' | 'updatedAt'> & { id?: undefined } {
+/** An unsaved flow definition being edited in the panel — a community clone or a hub flow file import. */
+type FlowDraft = Omit<Flow, 'id' | 'createdAt' | 'updatedAt'> & { id?: undefined };
+
+function cloneFlow(source: Flow, newName: string, keepDisabledChecks: boolean): FlowDraft {
   const [todo, done] = makeFreshAnchors();
   const middle = source.steps
     .filter(s => !s.isAnchor)
@@ -340,6 +357,19 @@ const EditorPanel: React.FC<EditorPanelProps> = ({
   const flowClient = useFlowClient();
   const registryClient = useRegistryClient();
   const labels = useEditorLabels();
+  const hubFlowFile = useHubFlowFile();
+  // Hub flow file export: the button renders only where the module would
+  // accept the row — a hub-sourced flow with an id — so a click never hits
+  // the module's refusal.
+  const canExportHubFlow =
+    !!hubFlowFile && flow?.source === 'hub' && !!flow.id?.trim();
+  const handleExportHubFlow = () => {
+    if (!flow || !hubFlowFile) return;
+    downloadHubFlowFile(
+      stringifyHubFlowExport(flow, hubFlowFile.exportedBy),
+      hubFlowExportFileName(flow.name),
+    );
+  };
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -1142,6 +1172,18 @@ const EditorPanel: React.FC<EditorPanelProps> = ({
                 Clone to Edit
               </button>
             )}
+            {canExportHubFlow && (
+              <button
+                data-testid="export-flow-btn"
+                type="button"
+                title="Download this flow as a .json file"
+                onClick={handleExportHubFlow}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-body font-semibold border border-border-soft text-ink-secondary hover:text-accent-ink hover:border-accent disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              >
+                <Download size={15} />
+                Export
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -1411,7 +1453,35 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
   // CGLAB-428: off unless the host is the hub admin.
   const canDisableChecks = isLegacy ? false : ((props as FlowEditorModalProps).canDisableChecks ?? false);
   const tabLabels = useTabLabels();
-  const { registryToolbar } = useHost();
+  const { registryToolbar, hubFlowFile } = useHost();
+  // Hub flow file import: a refusal (wrong version, not JSON, …) renders here
+  // and loads nothing; a valid file lands as an unsaved draft, the same
+  // mechanism the community "Clone to Edit" uses.
+  const [hubFlowImportError, setHubFlowImportError] = useState<string | null>(null);
+  const hubFlowImportInputRef = useRef<HTMLInputElement>(null);
+  const handleHubFlowImportFile = async (file: File) => {
+    setHubFlowImportError(null);
+    try {
+      const text = await file.text();
+      const parsed = parseHubFlowImportFile(file.name, text);
+      const draft = hubFlowFileToDraft(parsed, generateId);
+      // The draft carries the file's steps with fresh ids; the panel's Flow
+      // type and the module's core-based one differ only in fields this
+      // transform never sets (server timestamps, source), so the cast is the
+      // same structural bridge the clone state already makes.
+      setClonedFlow(draft as unknown as FlowDraft);
+      setDraftSeq(n => n + 1);
+      setIsNewFlow(false);
+      setSelectedFlowId(null);
+      setCreatedFlow(null);
+    } catch (e) {
+      setHubFlowImportError(
+        e instanceof HubFlowImportError
+          ? e.message
+          : 'Could not read the hub flow file.',
+      );
+    }
+  };
 
   const queryClient = useQueryClient();
   const flowClient = useFlowClient();
@@ -1425,7 +1495,12 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
   const [isNewFlow, setIsNewFlow] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   // clonedFlow holds a not-yet-saved clone being edited
-  const [clonedFlow, setClonedFlow] = useState<(Omit<Flow, 'id' | 'createdAt' | 'updatedAt'> & { id?: undefined }) | null>(null);
+  const [clonedFlow, setClonedFlow] = useState<FlowDraft | null>(null);
+  // Bumped every time a fresh draft (clone or hub flow file) replaces the
+  // current one. The panel is keyed on it so replacing a draft (import B over
+  // import A) remounts the panel and its id-keyed init effect — otherwise the
+  // panel would keep showing the previous draft's name/steps.
+  const [draftSeq, setDraftSeq] = useState(0);
   // A new flow the panel has just written. `isNewFlow` has to drop after the
   // save (the row exists now), but the panel is keyed on that state — so the
   // id has to live in the parent, which survives the remount, or the freshly
@@ -1494,9 +1569,10 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
   useEffect(() => {
     if (!isOpen) return;
     // The component never unmounts (the wrapper mounts it and it self-returns
-    // null when closed), so a stale delete failure would otherwise still be on
-    // screen the next time the modal is opened.
+    // null when closed), so a stale delete failure or hub flow import refusal
+    // would otherwise still be on screen the next time the modal is opened.
     setDeleteError(null);
+    setHubFlowImportError(null);
     if (isLegacy && (props as LegacyProps).flow?.id) {
       setSelectedFlowId((props as LegacyProps).flow!.id);
       setIsNewFlow(false);
@@ -1571,6 +1647,7 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
     const copy = cloneFlow(installed, installed.name, canDisableChecks);
     setActiveTab('my-flows');
     setClonedFlow(copy);
+    setDraftSeq(n => n + 1);
     setIsNewFlow(false);
     setSelectedFlowId(null);
     setCreatedFlow(null);
@@ -1590,6 +1667,7 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
   const handleClone = (source: Flow, sourceName: string) => {
     const copy = cloneFlow(source, `Copy of ${sourceName}`, canDisableChecks);
     setClonedFlow(copy);
+    setDraftSeq(n => n + 1);
     setIsNewFlow(false);
     setSelectedFlowId(null);
     setCreatedFlow(null);
@@ -1875,6 +1953,37 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
               New Flow
             </button>
           </div>
+          {hubFlowFile && (
+            <div className="px-3 pb-1">
+              <button
+                data-testid="import-flow-btn"
+                type="button"
+                onClick={() => hubFlowImportInputRef.current?.click()}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-body font-semibold text-accent-ink hover:bg-accent-fill transition-colors"
+              >
+                <Download size={15} />
+                Import Flow File
+              </button>
+              <input
+                ref={hubFlowImportInputRef}
+                data-testid="hub-flow-import-input"
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={e => {
+                  const file = e.target.files?.[0];
+                  // Reset so choosing the same file twice still fires.
+                  e.target.value = '';
+                  if (file) void handleHubFlowImportFile(file);
+                }}
+              />
+              {hubFlowImportError && (
+                <p data-testid="hub-flow-import-error" className="text-small text-status-danger-text mt-1">
+                  {hubFlowImportError}
+                </p>
+              )}
+            </div>
+          )}
           </>
           )}
         </div>
@@ -1897,7 +2006,7 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
             )
           ) : selectedFlowId !== null || isNewFlow || isEditingClone ? (
             <EditorPanel
-              key={isEditingClone ? '__clone__' : isNewFlow ? '__new__' : selectedFlowId}
+              key={isEditingClone ? `__clone__${draftSeq}` : isNewFlow ? '__new__' : selectedFlowId}
               flow={selectedFlow}
               isReadOnly={isReadOnly}
               isHubManaged={isHubManagedSelected}
@@ -1974,10 +2083,16 @@ export type FlowEditorModalPublicProps = (FlowEditorModalProps | LegacyProps) & 
   labels?: Partial<FlowEditorLabels>;
   /** Optional host control above the registry search box (registry switcher). */
   registryToolbar?: React.ReactNode;
+  /**
+   * Hub flow file export/import. Only the hub admin passes this; the
+   * standalone client omits it and the editor shows neither button. Its
+   * presence unlocks Export on hub-sourced flows and Import in the sidebar.
+   */
+  hubFlowFile?: { exportedBy: string };
 };
 
 export const FlowEditorModal: React.FC<FlowEditorModalPublicProps> = ({
-  flowClient, registryClient, theme = 'light', tabLabels, labels, registryToolbar, ...rest
+  flowClient, registryClient, theme = 'light', tabLabels, labels, registryToolbar, hubFlowFile, ...rest
 }) => {
   const host = React.useMemo<FlowEditorHost>(
     () => ({
@@ -1985,6 +2100,7 @@ export const FlowEditorModal: React.FC<FlowEditorModalPublicProps> = ({
       registryClient,
       theme,
       registryToolbar,
+      hubFlowFile,
       tabLabels: {
         myFlows: tabLabels?.myFlows || DEFAULT_HOST_TAB_LABELS.myFlows,
         registry: tabLabels?.registry || DEFAULT_HOST_TAB_LABELS.registry,
@@ -1999,6 +2115,7 @@ export const FlowEditorModal: React.FC<FlowEditorModalPublicProps> = ({
       flowClient, registryClient, theme, registryToolbar,
       tabLabels?.myFlows, tabLabels?.registry,
       labels?.save, labels?.saved, labels?.useFlow,
+      hubFlowFile,
     ],
   );
   return (

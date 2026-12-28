@@ -214,10 +214,15 @@ export interface StorageProvider extends AgEnFKPlugin {
   recordAirlockHostObservations(observations: AirlockHostObservation[]): Promise<void>;
   /** Every learned host, most recently seen first. */
   listAirlockLearnedHosts(): Promise<AirlockLearnedHost[]>;
-  /** SX-1: record cards an Airlock sandbox touched; one already recorded keeps its first `since`. */
-  markAirlockCovered(itemIds: string[], since: string): Promise<void>;
+  /**
+   * SX-1: record cards an Airlock sandbox touched; one already recorded keeps its first `since`.
+   * `enforced`: the launch requires enforce (GH-432), remembered for good beside it.
+   */
+  markAirlockCovered(itemIds: string[], since: string, enforced?: boolean): Promise<void>;
   /** Which of `itemIds` are recorded as covered. */
   airlockCoveredAmong(itemIds: string[]): Promise<string[]>;
+  /** Which of `itemIds` a launch that requires enforce touched. */
+  airlockEnforcedAmong(itemIds: string[]): Promise<string[]>;
   /** When a card was first covered; null when it never was. */
   airlockCoveredSince(itemId: string): Promise<string | null>;
 }

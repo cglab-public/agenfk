@@ -11,7 +11,7 @@ import { describe, it, expect, afterAll } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { subagentTranscripts } from '../reviewTranscripts';
+import { ompSubagentTranscripts, subagentTranscripts } from '../reviewTranscripts';
 
 const cleanup: string[] = [];
 afterAll(() => { for (const d of cleanup) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
@@ -65,5 +65,40 @@ describe('subagentTranscripts', () => {
     cleanup.push(home);
     expect(subagentTranscripts(home, 'nope')).toEqual([]);
     expect(subagentTranscripts(home, '../escape')).toEqual([]);
+  });
+});
+
+/** GH-455: omp keeps a session's helpers in a folder named after its own file. */
+describe('ompSubagentTranscripts', () => {
+  const session = (id: string, prompt: string) => line({ type: 'title', title: 't' }) + line({ type: 'session', version: 3, id, cwd: '/w' })
+    + line({ type: 'message', message: { role: 'user', content: [{ type: 'text', text: prompt }] } });
+  function omp() {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agenfk-rtx-'));
+    cleanup.push(home);
+    const own = path.join(home, '2026-12-28T13-05-13-045Z_01a2bcc1-4755-730b-949e-81bedcd19b7e.jsonl');
+    const dir = own.replace(/\.jsonl$/, '');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(own, session('own', 'Do the card'));
+    const put = (name: string, body: string, at: number) => { fs.writeFileSync(path.join(dir, name), body); fs.utimesSync(path.join(dir, name), at, at); };
+    put('Explore.jsonl', session('a', 'Explore the code'), 1000);
+    put('CardReviewer.jsonl', session('b', 'You are an independent reviewer'), 2000);
+    put('changes.jsonl', line({ path: 'math.js' }), 3000);
+    return { own, dir };
+  }
+
+  it("lists the session's helpers newest first with their prompts, and not omp's record of changed files", () => {
+    const { own } = omp();
+    expect(ompSubagentTranscripts(own).map(c => [path.basename(c.path), c.prompt])).toEqual([
+      ['CardReviewer.jsonl', 'You are an independent reviewer'], ['Explore.jsonl', 'Explore the code'],
+    ]);
+  });
+
+  it('for a helper that is the author, lists the others beside it', () => {
+    const { dir } = omp();
+    expect(ompSubagentTranscripts(path.join(dir, 'Explore.jsonl')).map(c => path.basename(c.path))).toEqual(['CardReviewer.jsonl']);
+  });
+
+  it('has none for a session without helpers', () => {
+    expect(ompSubagentTranscripts('/nowhere/2026-12-28T13-05-13-045Z_x.jsonl')).toEqual([]);
   });
 });

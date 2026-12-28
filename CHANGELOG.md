@@ -2,6 +2,151 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.13] — 2026-12-27
+
+Beta, cumulative over 2.2.0-beta.12: everything in 2.2.0-beta.1 to 2.2.0-beta.12, plus the changes below.
+
+**Airlock: enforce for one project (#432, #470)**
+
+- **An org that observes can hold one project to `enforce`.** Set it in the project's override, on the hub (Admin, Airlock, Projects) or in the board's Airlock settings. It covers the sandbox's network, its tool calls and the commands the server runs for its cards.
+- **It only tightens.** `enforce` is the only value, and an org that is off stays off. The org's choice of models still applies.
+- **What cannot be told is refused.** When a project's repository cannot be read, or no server answers and the repository is not known, commands and launches are refused, not observed.
+- **Older installations keep to the org's mode.** An installation older than 2.2.0-beta.13 ignores the setting. The hub page names each one, with its version.
+
+**Hub: service tokens from the command line (#432, #471)**
+
+- **`agenfk hub admin service-tokens create`, `list` and `revoke`.** A hub admin makes a token for a short-lived machine, with no deploy and no hub restart. The machine then runs `agenfk hub sync --readonly` without joining the hub.
+- **Safe by default.** A token can only read the org's Airlock policy and flows unless `events:ingest` is asked for. `--expires-in-days` gives it an end date, and `--token-only` prints the token alone, to pipe into a secret store. A revoked or expired token is refused on its next request.
+- **Accountable.** The list shows who made each token and when it was last used, never its value. Each create and revoke is in the audit log. The hub needs this version too.
+
+## [2.2.0-beta.12] — 2026-12-27
+
+Beta, cumulative over 2.2.0-beta.11: everything in 2.2.0-beta.1 to 2.2.0-beta.11, plus the changes below.
+
+**Airlock & Antigravity (agy)**
+
+- **agy can read files in the sandbox (#451, #468).** The agy version in the Airlock image reads a hook answer of `{}` as a refusal with no reason, so every tool call was blocked. The gatekeeper and enforcer hooks now print nothing when they have no objection. Their refusals, with reasons, are unchanged.
+
+**Airlock: enforce for one launch (#432, #469)**
+
+- **`agenfk airlock --require-enforce <client>`.** Holds this launch to `enforce` while the organization's policy observes, for every model, or refuses to start it. Its network, its tool calls and the commands the server runs for its cards are all enforced.
+- **A refusal a script can read.** Exit code 125, and a last line of JSON on stderr: `{"airlock":"refused","reason":"...","message":"..."}`. The reasons are `no-server`, `server-too-old`, `no-policy`, `policy-off`, `policy-too-old`, `sandbox-unavailable` and `launch-refused`. It needs the AgEnFK server running, on this version.
+- **Synced rules have an age limit.** With the flag, rules from `agenfk hub sync --readonly` last checked more than 24 hours ago are refused. `--max-policy-age <hours>` changes the limit. The sync now records each check, also when the hub answers that nothing changed.
+- **It does not share its sandbox.** A session with the flag and one without it cannot run in the same repository at once: the second launch is refused until the first ends.
+
+**CLI**
+
+- **Copy a card's id from the terminal board (#458, #467).** Press `c` on a card in `agenfk ui --terminal` to copy its id.
+
+## [2.2.0-beta.11] — 2026-12-23
+
+Beta, cumulative over 2.2.0-beta.10: everything in 2.2.0-beta.1 to 2.2.0-beta.10, plus the changes below.
+
+**Usage: Antigravity (agy) subagents**
+
+- **Subagent usage is charged to the right card (#411, #466).** An agy subagent's turns go to the card it has claimed, else to the first card it claims later, else to the card its spawner was on. Before, turns before the first claim, and every turn of a subagent that claimed nothing, were on no card.
+- **Subagents in agy worktrees count for their spawner's project (#411, #466).** They used to match any project whose root contains the home directory.
+- **Stored history is corrected once (#466).** The first server start after the upgrade moves stored agy turns onto their cards and projects. It never moves a turn off a card. The hub is not sent closed cards again, so its totals for those can stay too low.
+
+**Board**
+
+- **Open parent cards show their usage (#466).** The Usage tab of an open epic or story adds its own usage and its sub-cards'. Before, a parent showed a total only after it closed. The API is `GET /items/:id/usage`.
+
+**Security**
+
+- **es-toolkit 1.54.0 (#466).** The version that mermaid uses moves from 1.49.0 to 1.54.0 (high-severity advisory GHSA-mc5p-3gj7-h877).
+
+## [2.2.0-beta.10] — 2026-12-23
+
+Beta, cumulative over 2.2.0-beta.9: everything in 2.2.0-beta.1 to 2.2.0-beta.9, plus the changes below.
+
+**CLI & Airlock**
+
+- **Mount `~/.gemini/config` for Airlock `agy` sessions (#464).** `STATE.agy` now mounts `~/.gemini/config` alongside `~/.gemini/antigravity-cli` so Antigravity CLI can create project state under `~/.gemini/config/projects/` inside read-only microVMs while keeping host-code paths (`hooks.json`, `plugins`, `skills`, `mcp_config.json`) in `denyWrite`.
+- **Drain stdout before exiting `agenfk verify --headless` (#464).** `verify --headless --json` now flushes stdout before calling `process.exit`, preventing >64 KB JSON payloads from being truncated when piped.
+
+## [2.2.0-beta.9] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.8: everything in 2.2.0-beta.1 to 2.2.0-beta.8, plus the changes below.
+
+**CLI: the terminal board**
+
+- **Columns take the flow's step colours, like the web board (#458, #463).** `agenfk ui --terminal` used a fixed palette by column position. It now uses the step's own colour, else the web board's default for the status, else the colour the web board gives that step name, with the dark-theme values. The column bars, the selected card's border and the compact headings use it, with dark or white bar text picked for contrast. Terminals without true colour get the nearest colour, and piped output stays plain.
+
+## [2.2.0-beta.8] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.7: everything in 2.2.0-beta.1 to 2.2.0-beta.7, plus the changes below.
+
+**CLI: the terminal board**
+
+- **It is `agenfk ui --terminal` only (#458, #461).** `agenfk board` from 2.2.0-beta.7 is removed. `agenfk ui --terminal` shows the board in the current terminal, also inside herdr. `agenfk ui --terminal tab` opens it in a new tab of the current herdr workspace, and `agenfk ui --terminal pane` in a side pane of the current tab (the herdr mode `side` is now `pane`). `--project` and `--open <id>` still apply. Piped, it prints the board once, so `--once` is gone.
+- **↑/↓ and the mouse wheel walk every card (#462).** At a column's last card they go on into the next column with cards, so the stacked layout of a narrow pane scrolls as one list.
+- **No more flicker (#462).** A repaint writes only the lines that changed, inside one synchronized frame, and nothing when nothing changed.
+- **Agents can open it in herdr (#462).** From an agent's tool shell (herdr's socket, workspace and tab, but no pane of its own), `--terminal pane` splits the focused pane of the agent's tab and `--terminal tab` opens in its workspace. `--terminal tab|pane` that cannot open in herdr now exits 1 instead of running the board in place, and with `TERM=dumb` the board prints once and exits.
+
+## [2.2.0-beta.7] — 2026-12-21
+
+Beta, cumulative over 2.2.0-beta.6: everything in 2.2.0-beta.1 to 2.2.0-beta.6, plus the changes below.
+
+**CLI**
+
+- **`agenfk board`: the board in the terminal (#458, #459).** A read-only Kanban of the project's active flow, live over the server's socket. Cards show as tiles with a type badge, the short id and the issue key. TODO and DONE show as counts. A card an agent is working on gets a spinning icon and a green border. Arrows or the mouse select a card, and Enter or a second click opens its details. The details show the description and the last comments with Markdown formatted. `/` filters, `p` switches project, `o` opens the card on the web board, and `--once` prints the board and exits. Inside herdr, `--herdr side` opens it in a side pane and `--herdr tab` in a new tab. `agenfk ui --terminal [side|tab]` opens the same board instead of the browser.
+
+**Security**
+
+- **vite 7.3.8 for the test runner.** The vite that vitest uses moves from 7.3.7 to 7.3.8 (critical advisory GHSA-p4f5-76q4-ffq7). The board and hub UI already used vite 8.
+
+## [2.2.0-beta.6] — 2026-12-15
+
+Beta, cumulative over 2.2.0-beta.5: everything in 2.2.0-beta.1 to 2.2.0-beta.5, plus the changes below.
+
+**Board**
+
+- **The board and the hub UI render again (#453, #454).** Since 2.2.0-beta.4 both showed a blank page (`Cannot read properties of undefined (reading 'from')`). The shared flow editor imported one helper from the `@agenfk/core` barrel, which put Node-only code into the browser bundle. It now imports that helper from its own file, and a new test fails when a browser bundle of the flow editor, the board or the hub UI reaches a Node builtin.
+
+## [2.2.0-beta.5] — 2026-12-15
+
+Beta, cumulative over 2.2.0-beta.4: everything in 2.2.0-beta.1 to 2.2.0-beta.4, plus the changes below.
+
+**Antigravity CLI (agy)**
+
+- **CLI-first workflow and mechanical enforcement for Antigravity CLI (#451, #452).** The installer adds an `agenfk-plugin` to `~/.gemini/config/plugins` with CLI-first rules (the command reference beside them, to fit agy's 24,000-byte rule cap) and hooks: the gatekeeper denies edits with no active card, the enforcer denies direct database reads and `curl` to the local server, and the PR-sizing reminder reaches the agent as a system message before its next model call. The hook scripts now answer in agy's protocol (`deny` / `{}`; agy ignored the old `block`), and honour the payload's `cwd` and `run_command`'s own `Cwd`. The `agenfk` MCP server is registered for agy only with `--with-mcp`; a reinstall removes the entry the pre-1.0.3 integration left, and the uninstaller removes the plugin, the Airlock hook and the MCP entry.
+
+## [2.2.0-beta.4] — 2026-12-11
+
+Beta, cumulative over 2.2.0-beta.3: everything in 2.2.0-beta.1 to 2.2.0-beta.3, plus the changes below.
+
+**Hub Flows**
+
+- **Export and import hub flows to/from files (#447).** Hub-sourced flows can be exported to a JSON file and imported through a file-backed "Clone to Edit" in the shared Flow editor, wired into both hub-ui clients. Invalid files fail cleanly with a user-facing error.
+
+**CI**
+
+- **Airlock conformance checks run as network-free unit tests (#444).** The live smolvm + external HTTP probe job is replaced by unit tests, removing the network dependency from CI.
+
+## [2.2.0-beta.3] — 2026-12-05
+
+Beta, cumulative over 2.2.0-beta.2: everything in 2.2.0-beta.1 and 2.2.0-beta.2, plus the changes below.
+
+**Project Configuration & Verify**
+
+- **Shared `testReport` in `.agenfk/project.json`.** Repositories can now declare `testReport` (`format`, `command`, `reportPath` as `string | string[]`, `relatedCommand` with `{files}`, `relatedExtensions`, `reuseIgnore`, `surface`, and `sandbox`) directly in `.agenfk/project.json`. Values are validated with the same `HOME_PATH` and hidden-character safety rules and applied automatically at runtime (`agenfk verify`, `agenfk verify --plan`, `agenfk list-projects`) without requiring per-machine `agenfk update-project`, while preserving `hubRepoSettings.verifyCommand` precedence.
+
+## [2.2.0-beta.2] — 2026-12-04
+
+Beta, cumulative over 2.2.0-beta.1.
+
+- **Antigravity CLI transcripts in review records.** `agenfk review record` recognizes Antigravity CLI transcripts.
+
+## [2.2.0-beta.1] — 2026-12-04
+
+Beta over 2.1.0.
+
+- **Headless command-check execution (#437).** `agenfk verify --headless` executes `command-check:*` step checks.
+- **Airlock sandboxing around narrowed test commands (#438).** `testReport.sandbox: true` wraps narrowed test commands in `agenfk airlock exec` at execution time.
+- **Python and configurable graph extensions in `relatedPlan` (#439).** Supports `.py` and `testReport.relatedExtensions` for affected-tests narrowing.
+- **Lightweight entry baseline on `planning -> test-authoring` (#440).** Skips full-suite entry capture when `existing-tests-still-green` is disabled.
+
 ## [2.1.0] — 2026-11-23
 
 Stable. Everything in 2.1.0-beta.1 to 2.1.0-beta.24, plus the fixes below. The sections under each beta describe the
@@ -151,6 +296,14 @@ Beta, cumulative over 2.1.0-beta.20: everything in 2.1.0-beta.20, plus the chang
 
 - **The hub's new `events` index does not block event ingest on Postgres.** It is built `CONCURRENTLY`, and an
   index left INVALID by a failed build is rebuilt on the next boot.
+
+**Fixes**
+
+- **`agenfk delete` and `agenfk move` refuse an ambiguous id prefix instead of acting on its first match.** A short
+  id that started more than one item's id deleted (or moved, with all its children) whichever came first in the list.
+  Both now fail with exit 1, list the matching items and change nothing, like `get` and `update`. A prefix nothing
+  starts with now also exits 1 (it printed an error and exited 0). Every command that resolves a short id through
+  the shared resolver (`run start`, `run list --item`) lists the candidates of an ambiguous prefix too.
 
 ## [2.1.0-beta.18] — 2026-11-15
 

@@ -1,6 +1,6 @@
 export * from './types';
 export { matchHost, isValidHostPattern } from './hosts';
-export { normalizeAirlockPolicy, airlockPolicyErrors, effectivePolicyFor } from './policy';
+export { normalizeAirlockPolicy, airlockPolicyErrors, effectivePolicyFor, enforcedAirlockPolicy } from './policy';
 export {
   canonicalHostLists, mergeHostLists, allowedFor, deniedFor, networkAllow, networkDeny, hostEntries, hostListsFromEntries,
   type HostEntry, type HostEntryDirection,
@@ -26,4 +26,17 @@ export {
   EMPTY_HOST_CONTEXT, hostLabels, isAddressHost, sanitizeHostContext, AIRLOCK_HOST_LABEL_TEXT, mergeHostContext, MAX_CONTEXT_PROJECTS, MAX_PROJECT_CHARS, MAX_HINT_CHARS, MAX_HINT_BY_CHARS,
 } from './hostContext';
 export type { AirlockHostContext, AirlockHostLabel } from './learnTypes';
-export { AIRLOCK_SESSION_HEADER, mintAirlockSessionMarker, verifyAirlockSessionMarker, airlockLaunchNonce, airlockMarkerProject } from './sessionMarker';
+export { AIRLOCK_SESSION_HEADER, mintAirlockSessionMarker, verifyAirlockSessionMarker, airlockLaunchNonce, airlockMarkerProject, airlockMarkerRequiresEnforce } from './sessionMarker';
+export {
+  defaultReadonlyCacheDir,
+  readonlySyncCachePath,
+  readonlyFlowsCachePath,
+  readReadonlySyncCache,
+  writeReadonlySyncCache,
+  storedPolicyFromReadonlyCache,
+  readonlyCacheToPolicyView,
+  type ReadonlySyncActiveFlow,
+  type ReadonlySyncFlowsSnapshot,
+  type ReadonlySyncSnapshot,
+  type ReadonlyPolicyView,
+} from './readonlyCache';

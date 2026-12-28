@@ -29,6 +29,7 @@ export const TOKEN_CLIENTS = [
   'cursor',
   'opencode',
   'pi',
+  'omp',
   'agy',
 ] as const;
 
@@ -97,7 +98,7 @@ export interface TerminalSession {
   openedAt: string;
 }
 
-export const TERMINAL_AGENT_IDS = ['claude-code', 'codex', 'gemini', 'pi', 'shell'] as const;
+export const TERMINAL_AGENT_IDS = ['claude-code', 'codex', 'gemini', 'pi', 'omp', 'shell'] as const;
 export type TerminalAgentId = typeof TERMINAL_AGENT_IDS[number];
 
 export interface TokenEvent {
@@ -615,8 +616,8 @@ export interface GateSettingChange<T> {
 export interface TestReportSetting {
   format: 'vitest-json' | 'junit-xml';
   command: string;
-  /** Relative to the tree the command runs in. */
-  reportPath: string;
+  /** Relative to the tree the command runs in. A single path is a string; multiple suites may declare an array. */
+  reportPath: string | string[];
   /** Extra files or directories the tests depend on (helpers, fixtures, setup), hashed into the surface. */
   surface?: string[];
   /**
@@ -632,6 +633,19 @@ export interface TestReportSetting {
    * over its entry results; without it, the whole suite.
    */
   relatedCommand?: string;
+  /**
+   * GH-438: wrap the test command (after `withTestFiles()` / `relatedPlan()`
+   * narrowing) in `agenfk airlock exec --cwd <root> -- <cmd>` at execution
+   * time (fail-closed if Airlock is unavailable), keeping `command` a clean
+   * runner invocation so narrowing still applies.
+   */
+  sandbox?: boolean;
+  /**
+   * Optional list of source file extensions (e.g. `[".py"]` or `[".go"]`) that
+   * `relatedCommand` can trace through imports. When omitted, defaults to
+   * JS/TS and Python (`GRAPH_FILE`).
+   */
+  relatedExtensions?: string[];
 }
 
 /**

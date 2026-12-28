@@ -72,6 +72,12 @@ describe('every client the repo ships for is one the CLI admits to', () => {
     expect(declaredPlatforms().labels).toContain('pi');
   });
 
+  it('names omp, by its command and by its full name (GH-455)', () => {
+    expect(platformsTheInstallerKnows()).toContain('omp');
+    expect(declaredPlatforms().labels).toContain('omp');
+    expect(declaredPlatforms().aliases).toEqual(expect.arrayContaining(['omp', 'oh-my-pi']));
+  });
+
   it('leaves none of them out', () => {
     const shipped = platformsTheInstallerKnows();
     const labels = new Set(declaredPlatforms().labels);

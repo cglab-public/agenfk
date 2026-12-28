@@ -2,12 +2,12 @@ import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import { harnessActor, resolveFromOptions } from './harnessModel.js';
 import axios from 'axios';
-import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS } from '@agenfk/core';
+import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS, ompSessionRoots } from '@agenfk/core';
 import { findUpdateNotice } from './updateNotice.js';
 import { recordActiveWork, gatekeeperSessionId, reportSessionCard } from './activeWork.js';
 import { resolveItemIdPrefix } from './resolveItemId.js';
 import { TelemetryClient, getApiUrl, readServerPort, DEFAULT_API_PORT, setTelemetryEnabled } from '@agenfk/telemetry';
-import { checkClaudeCodeEnforcement, checkPiEnforcement } from './enforcement.js';
+import { checkClaudeCodeEnforcement, checkOmpEnforcement, checkPiEnforcement } from './enforcement.js';
 import { execSync, execFileSync, spawn, spawnSync } from 'child_process';
 import { runTool } from './runTool.js';
 import { claudeMcpServerCommand, installedAgenfkBin } from './mcpCommand.js';
@@ -20,7 +20,7 @@ import path from 'path';
 import os from 'os';
 import { stageJsonMigration } from './db-migration.js';
 import { followValidateRun } from './verifyRun.js';
-import { subagentTranscripts } from './reviewTranscripts.js';
+import { ompSubagentTranscripts, subagentTranscripts } from './reviewTranscripts.js';
 import { buildPrBody, prRegisterComment, readDisabledChecks, type GateEvent, type CustomCheckRow, type TreeWarningRow } from './humanGates.js';
 import { registryFlowToLocal } from './registryFlowFile.js';
 import { ghPrCreateArgs } from './prArgs.js';
@@ -29,6 +29,7 @@ import { registerHubCommands } from './commands/hub.js';
 import { HUB_ADMIN_SKILL } from './hubAdmin/skill.js';
 import { registerAirlockCommands } from './commands/airlock.js';
 import { registerCiCommands } from './commands/ci.js';
+import { runHeadlessVerify, formatHeadlessVerifyText, writeAndExit, HEADLESS_STEP_ROLES } from './commands/verifyHeadless.js';
 import { toonEncode } from './toon.js';
 import { releaseHint } from './releaseHint.js';
 import { ensureLocalIgnored, stripLegacyProjectId, readLegacyProjectId, projectFileTracked, writeLocalProjectId, LOCAL_FILE_REL } from './localProject.js';
@@ -46,6 +47,20 @@ program.option('--toon', 'Emit token-optimized TOON instead of JSON on read comm
 function structuredOutput(data: unknown): string {
   return program.opts().toon ? toonEncode(data) : JSON.stringify(data, null, 2);
 }
+
+/**
+ * Resolve an <id> argument the way `get` does (resolveItemIdPrefix): a full id
+ * is taken as-is, a unique prefix becomes the full id. An unknown or ambiguous
+ * prefix prints why - the ambiguous one with its candidates - and exits 1, so
+ * the command sends nothing that names an item. Returns null in that case.
+ */
+async function resolveItemIdOrExit(id: string): Promise<string | null> {
+  if (id.length >= 36) return id;
+  const { data: allItems } = await axios.get(`${API_URL}/items`);
+  const resolved = resolveItemIdPrefix(allItems, id);
+  if (!resolved.ok) { console.error(chalk.red(resolved.error)); process.exit(1); return null; }
+  return resolved.id;
+}
 const INTEGRATION_ALIASES: Record<string, string> = {
   claude: 'claude',
   'claude-code': 'claude',
@@ -55,6 +70,10 @@ const INTEGRATION_ALIASES: Record<string, string> = {
   gemini: 'gemini',
   'gemini-cli': 'gemini',
   pi: 'pi',
+  omp: 'omp',
+  'oh-my-pi': 'omp',
+  agy: 'agy',
+  antigravity: 'agy',
 };
 const INTEGRATION_LABELS: Record<string, string> = {
   claude: 'Claude Code',
@@ -76,6 +95,8 @@ const INTEGRATION_LABELS: Record<string, string> = {
    * from the installer so the next divergence fails instead of misleading.
    */
   pi: 'Pi',
+  omp: 'Oh My Pi',
+  agy: 'Antigravity CLI',
 };
 
 const telemetry = new TelemetryClient();
@@ -1068,13 +1089,71 @@ program
     }
   });
 
+/**
+ * `agenfk ui --terminal [tab|pane]` (GH-458): the read-only board in the terminal.
+ * No mode runs it here; `tab` and `pane` open it inside herdr, in a new tab of the
+ * current workspace or a side pane of the current tab, relaunching it plain there.
+ */
+async function terminalBoard(options: { project?: string; filter?: string; mode?: string }): Promise<void> {
+    if (options.mode !== undefined && options.mode !== 'tab' && options.mode !== 'pane') {
+      console.error(chalk.red(`--terminal takes tab or pane, not "${options.mode}".`));
+      process.exitCode = 1;
+      return;
+    }
+    const projectId = options.project || findProjectId(process.cwd());
+    if (!projectId) {
+      console.error(chalk.red('No project here: run inside an agenfk project, or pass --project <id> (see agenfk list-projects).'));
+      process.exitCode = 1;
+      return;
+    }
+    if (options.mode) {
+      const { inHerdr, launchInHerdr } = await import('./board/herdr.js');
+      if (inHerdr(process.env)) {
+        // This very CLI, not whatever `agenfk` the pane's PATH finds first.
+        const argv = [process.execPath, process.argv[1], 'ui', '--terminal', '--project', projectId];
+        if (options.filter) argv.push('--open', options.filter);
+        try {
+          launchInHerdr(options.mode as 'tab' | 'pane', process.env, argv, { cwd: process.cwd() });
+          return;
+        } catch (e: any) {
+          console.error(chalk.red(`Could not open the board in herdr: ${e?.message ?? e}`));
+          process.exitCode = 1;
+          return;
+        }
+      }
+      // Never fall back to running here: whoever asked for a tab or a pane (an
+      // agent, often) is not looking at this terminal, and the board would run
+      // unseen and never exit.
+      console.error(chalk.red(`--terminal ${options.mode} opens the board in herdr, and this is not inside herdr. Run agenfk ui --terminal to show it here.`));
+      process.exitCode = 1;
+      return;
+    }
+    const { runBoard } = await import('./board/run.js');
+    try {
+      await runBoard({ apiUrl: API_URL, projectId, filter: options.filter, selfArgv: [process.execPath, process.argv[1]] });
+    } catch (e: any) {
+      console.error(chalk.red(`Could not load the board from ${API_URL}: ${e?.message ?? e}. Is the server up? (agenfk up)`));
+      process.exitCode = 1;
+    }
+}
+
 program
   .command('ui')
   .description('Open the dashboard: the desktop app when there is one, otherwise the browser')
   .option('--open <itemId>', 'Open the dashboard with that item highlighted (deep-links the Search Box to the item id)')
   .option('--details', 'With --open: open the card itself, on its Overview tab (where a step is approved), instead of only highlighting it')
   .option('--web', 'Force the browser, even when the desktop app is installed or running')
-  .action(async (options: { open?: string; web?: boolean; details?: boolean }) => {
+  .option('--terminal [mode]', 'Show the board in the terminal instead (read-only, live): here, or inside herdr in a new tab (tab) or a side pane (pane). Piped, it prints once')
+  .option('--project <id>', 'With --terminal: the project to show (default: the current directory\'s project)')
+  .action(async (options: { open?: string; web?: boolean; details?: boolean; terminal?: string | boolean; project?: string }) => {
+    if (options.terminal !== undefined) {
+      await terminalBoard({
+        project: options.project,
+        filter: options.open?.trim() || undefined,
+        mode: options.terminal === true ? undefined : String(options.terminal),
+      });
+      return;
+    }
     console.log(chalk.cyan('🌐 Opening UI...'));
 
     const rootDir = path.resolve(__dirname, '../../..');
@@ -2125,16 +2204,9 @@ program
   .description('Delete an item')
   .action(async (id) => {
     try {
-      let targetId = id;
-      if (id.length < 36) {
-        const { data: allItems } = await axios.get(`${API_URL}/items`);
-        const found = allItems.filter((i: any) => i.id.startsWith(id));
-        if (found.length === 0) {
-           console.error(chalk.red(`Item starting with ${id} not found.`));
-           return;
-        }
-        targetId = found[0].id;
-      }
+      // An ambiguous prefix is refused, never resolved to its first match: this deletes.
+      const targetId = await resolveItemIdOrExit(id);
+      if (!targetId) return;
 
       await axios.delete(`${API_URL}/items/${targetId}`);
       console.log(chalk.green(`Deleted item ${targetId}`));
@@ -2148,16 +2220,9 @@ program
   .description('Move an item and all its children to another project')
   .action(async (id, targetProjectId) => {
     try {
-      let targetId = id;
-      if (id.length < 36) {
-        const { data: allItems } = await axios.get(`${API_URL}/items`);
-        const found = allItems.filter((i: any) => i.id.startsWith(id));
-        if (found.length === 0) {
-          console.error(chalk.red(`Item starting with ${id} not found.`));
-          return;
-        }
-        targetId = found[0].id;
-      }
+      // An ambiguous prefix is refused, never resolved to its first match: this moves a subtree.
+      const targetId = await resolveItemIdOrExit(id);
+      if (!targetId) return;
 
       const { data } = await axios.post(`${API_URL}/items/${targetId}/move`, { targetProjectId });
       const { item, movedCount } = data;
@@ -2278,7 +2343,9 @@ program
   .option('--test-report-path <path>', 'Where that command writes the report, relative to the project root; several reports (one per suite) as a comma list')
   .option('--test-report-surface <paths>', 'Comma-separated test paths (files or directories) the report cannot name, so test-surface-frozen can see them; "none" clears them')
   .option('--test-report-related-command <cmd>', 'The runner\'s related-tests command with {files} (e.g. "npx vitest related --run {files}"): a step that changed code runs only the tests it affects; "none" clears it')
+  .option('--test-report-related-extensions <exts>', 'Comma-separated source file extensions the related-tests command traces (e.g. ".py,.go"); "none" reverts to default (JS/TS/Python)')
   .option('--test-report-reuse-ignore <globs>', 'Comma-separated globs a re-run skips when only they changed, unless a test names the file (default: **/*.md); "none" ignores nothing. The final step skips the verify command for them too: do not cover files that command checks (a markdown lint, prettier --check)')
+  .option('--test-report-sandbox <on|off>', 'Wrap the test command (after tests-only / related narrowing) in agenfk airlock exec at execution time (fail-closed if unavailable)')
   .option('--test-report <none>', 'Pass "none" to clear the test report setting')
   .option('--verify-at-scope <scope>', 'With the flow\'s verifyAt "parent": "project" lets a card in another worktree defer its suite run to its parent (whose verify then waits until that work is merged), "worktree" only one in the parent\'s tree; "none" goes back to the flow\'s setting')
   .option('--exclusive-suite <on|off>', 'Run at most one of this project\'s suites at a time (for suites that share a database or fixed ports); other projects are not held back')
@@ -2307,7 +2374,8 @@ program
       const wantsTestReport = options.testReport !== undefined || options.testReportFormat !== undefined
         || options.testReportCommand !== undefined || options.testReportPath !== undefined
         || options.testReportSurface !== undefined || options.testReportReuseIgnore !== undefined
-        || options.testReportRelatedCommand !== undefined;
+        || options.testReportRelatedCommand !== undefined || options.testReportSandbox !== undefined
+        || options.testReportRelatedExtensions !== undefined;
       if (options.name !== undefined) updates.name = options.name;
       if (options.description !== undefined) updates.description = options.description;
       if (options.verifyCommand === undefined && options.projectRoot === undefined
@@ -2337,6 +2405,22 @@ program
           process.exit(1);
           return;
         }
+        if (options.testReport === 'none' && options.testReportSandbox !== undefined) {
+          console.error(chalk.red('Error: --test-report none clears the whole setting, sandbox included; pass --test-report-sandbox on its own to change only sandboxing.'));
+          process.exit(1);
+          return;
+        }
+        let parsedSandbox: boolean | undefined;
+        if (options.testReportSandbox !== undefined) {
+          const val = String(options.testReportSandbox).trim().toLowerCase();
+          if (val === 'on' || val === 'true') parsedSandbox = true;
+          else if (val === 'off' || val === 'false') parsedSandbox = false;
+          else {
+            console.error(chalk.red(`--test-report-sandbox must be on or off, not "${options.testReportSandbox}".`));
+            process.exit(1);
+            return;
+          }
+        }
         if (options.testReport === 'none') {
           body = { testReport: null };
         } else {
@@ -2364,6 +2448,14 @@ program
           const relatedCommand = options.testReportRelatedCommand === undefined ? stored.relatedCommand
             : options.testReportRelatedCommand === 'none' ? undefined : String(options.testReportRelatedCommand);
           if (relatedCommand !== undefined) merged.relatedCommand = relatedCommand;
+          // GH-438: declarative Airlock sandboxing, kept across other changes.
+          const sandbox = parsedSandbox === undefined ? stored.sandbox : (parsedSandbox ? true : undefined);
+          if (sandbox) merged.sandbox = true;
+          // GH-439: kept across other changes; "none" reverts to default GRAPH_FILE.
+          const relatedExtensions = options.testReportRelatedExtensions === undefined
+            ? stored.relatedExtensions
+            : options.testReportRelatedExtensions === 'none' ? undefined : String(options.testReportRelatedExtensions).split(',').map(p => p.trim()).filter(Boolean);
+          if (relatedExtensions !== undefined) merged.relatedExtensions = relatedExtensions;
           if (!merged.format || !merged.command || !merged.reportPath) {
             console.error(chalk.red('Error: this project has no test report to change yet. Set one with --test-report-format, --test-report-command and --test-report-path.'));
             process.exit(1);
@@ -2614,31 +2706,34 @@ program
       console.log('Checking Claude Code enforcement... ' + chalk.gray('N/A (Claude Code not detected)'));
     }
 
-    const piDir = path.join(os.homedir(), '.pi');
-    if (fs.existsSync(piDir)) {
-      process.stdout.write('Checking pi enforcement... ');
-      const result = checkPiEnforcement(
-        fs.existsSync(path.join(piDir, 'agent', 'extensions', 'agenfk.ts')),
-        // The extension delegates every decision to these, and its runner
-        // swallows a spawn failure rather than break the host — so missing
-        // scripts mean pi allows every edit, silently.
-        script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
-      );
-      if (result.ok) {
-        console.log(chalk.green('OK'));
+    // pi and its fork omp (GH-455) carry the same extension, each in its own folder.
+    for (const [client, check] of [['pi', checkPiEnforcement], ['omp', checkOmpEnforcement]] as const) {
+      const clientDir = path.join(os.homedir(), `.${client}`);
+      if (fs.existsSync(clientDir)) {
+        process.stdout.write(`Checking ${client} enforcement... `);
+        const result = check(
+          fs.existsSync(path.join(clientDir, 'agent', 'extensions', 'agenfk.ts')),
+          // The extension delegates every decision to these, and its runner
+          // swallows a spawn failure rather than break the host — so missing
+          // scripts mean it allows every edit, silently.
+          script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
+        );
+        if (result.ok) {
+          console.log(chalk.green('OK'));
+        } else {
+          console.log(chalk.red('INCOMPLETE'));
+          if (result.missing.length) {
+            console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
+          }
+          if (result.missingBinaries.length) {
+            console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
+          }
+          console.log(chalk.gray(`   - Fix: ${result.hint}`));
+          issues++;
+        }
       } else {
-        console.log(chalk.red('INCOMPLETE'));
-        if (result.missing.length) {
-          console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
-        }
-        if (result.missingBinaries.length) {
-          console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
-        }
-        console.log(chalk.gray(`   - Fix: ${result.hint}`));
-        issues++;
+        console.log(`Checking ${client} enforcement... ` + chalk.gray(`N/A (${client} not detected)`));
       }
-    } else {
-      console.log('Checking pi enforcement... ' + chalk.gray('N/A (pi not detected)'));
     }
 
     // 4. Skills Check
@@ -4065,7 +4160,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.opened hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4098,7 +4193,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.updated hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4469,7 +4564,7 @@ const reviewCmd = program
 
 reviewCmd
   .command('record <id>')
-  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions or ~/.codex/sessions), so the reviewer must not be the author. MCP: record_review.')
+  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions, ~/.omp/agent/sessions, ~/.codex/sessions or ~/.gemini/antigravity-cli/brain), so the reviewer must not be the author. MCP: record_review.')
   .requiredOption('--transcript <path>', 'The REVIEWER\'s session log, e.g. a Claude Code sub-agent\'s <session>/subagents/agent-<id>.jsonl')
   .option('--range <from..to>', 'The commits the review covered. Leave it out (or pass auto) and the server uses where the card began, up to HEAD - uncommitted work included')
   .requiredOption('--findings <json>', 'JSON list of { "title", "state": "fixed"|"rejected", "severity"?: "HIGH"|"MEDIUM"|"LOW", "reason"? } ([] when nothing was found)')
@@ -4500,8 +4595,11 @@ reviewCmd
       console.error(chalk.red(`❌ ${error}`));
       // CGLAB-457: refused over the transcript - list this session's sub-agent logs to choose from. Never pick one.
       const session = process.env.CLAUDE_CODE_SESSION_ID;
-      if (session && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
-        const candidates = subagentTranscripts(os.homedir(), session);
+      // omp first: it sets this in every shell, also when Claude Code started omp.
+      const own = process.env.PI_SESSION_FILE;
+      const ompFile = own && ompSessionRoots(os.homedir()).some(root => own.startsWith(root + path.sep)) ? own : null;
+      if ((ompFile || session) && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
+        const candidates = ompFile ? ompSubagentTranscripts(ompFile) : subagentTranscripts(os.homedir(), session!);
         if (candidates.length) {
           console.error(chalk.yellow("This session's sub-agent transcripts, newest first - pass the reviewer's as --transcript:"));
           for (const c of candidates) console.error(`  ${c.path}${c.prompt ? `\n      "${c.prompt}"` : ''}`);
@@ -4526,17 +4624,68 @@ reviewCmd
   });
 
 program
-  .command('verify <id> [command]')
-  .description('Log evidence and advance item to next flow step (MCP fallback: validate_progress). [command] runs only on intermediate steps; on the final step the server runs the project verifyCommand.')
-  .option('--evidence <text>', 'REQUIRED: How you satisfied the current step\'s exit criteria')
+  .command('verify [id] [command]')
+  .description('Log evidence and advance item to next flow step (MCP fallback: validate_progress), or run headless step verification with --headless.')
+  .option('--evidence <text>', 'REQUIRED (unless --headless or --plan): How you satisfied the current step\'s exit criteria')
   // 961f301d: removed. Kept hidden and IGNORED, so an older script or rule bundle still verifies - and still waits.
   .addOption(new Option('--no-wait').hideHelp())
   .option('--wait-minutes <n>', 'How long to wait for a person\'s approval before giving up (default 9)')
   .option('--check <name=outcome>', 'Report an agent check of this step: <name>=pass or <name>=fail (repeatable)', (v: string, acc: string[] = []) => [...acc, v])
   .option('--check-note <name=text>', 'What you found for a reported agent check, or your answer to one of the step\'s failing warnings: <name>=<text> (repeatable)', (v: string, acc: string[] = []) => [...acc, v])
   .option('--plan', 'Dry run: say what leaving the current step would run on this tree (reuse, only the changed or affected tests, the whole suite, a sibling\'s green, or nothing) - runs nothing, moves nothing')
-  .option('--json', 'With --plan: print the plan as JSON')
+  .option('--headless', 'Run deterministic step verification locally without a running AgEnFK server or SQLite board')
+  .option('--step-role <role>', `With --headless: step role to verify (${HEADLESS_STEP_ROLES.join(' | ')})`)
+  .option('--workdir <path>', 'With --headless: git working directory to verify (defaults to current directory)')
+  .option('--flow <flow.json>', 'With --headless: optional flow JSON file defining step checks')
+  .option('--context <context.json>', 'With --headless: optional context JSON file with step-to-step state')
+  .option('--verify-cmd <cmd>', 'With --headless: command to run for test capture / verification')
+  .option('--sandbox', 'With --headless: run --verify-cmd and command-check checks inside agenfk airlock exec (fail-closed exit 125)')
+  .option('--json', 'With --plan or --headless: print structured JSON output')
   .action(async (id, command, options) => {
+    if (options.headless) {
+      if (!options.stepRole) {
+        const msg = `Error: --step-role is required with --headless (${HEADLESS_STEP_ROLES.join(' | ')}).`;
+        if (options.json) console.log(JSON.stringify({ passed: false, exitCode: 1, error: msg }));
+        else console.error(chalk.red(msg));
+        process.exit(1);
+        return;
+      }
+      try {
+        const result = await runHeadlessVerify({
+          stepRole: options.stepRole,
+          workdir: options.workdir,
+          flowPath: options.flow,
+          contextPath: options.context,
+          verifyCmd: options.verifyCmd ?? command,
+          sandbox: Boolean(options.sandbox),
+          json: Boolean(options.json),
+        });
+        if (options.json) {
+          await writeAndExit(process.stdout, JSON.stringify(result, null, 2), result.exitCode);
+          return;
+        }
+        const text = formatHeadlessVerifyText(result);
+        if (result.passed) {
+          await writeAndExit(process.stdout, chalk.green(text), result.exitCode);
+        } else {
+          await writeAndExit(process.stderr, chalk.red(text), result.exitCode);
+        }
+        return;
+      } catch (e: any) {
+        const msg = e?.message || String(e);
+        if (options.json) {
+          await writeAndExit(process.stdout, JSON.stringify({ passed: false, exitCode: 1, error: msg }), 1);
+        } else {
+          await writeAndExit(process.stderr, chalk.red(`Error: ${msg}`), 1);
+        }
+        return;
+      }
+    }
+    if (!id) {
+      console.error(chalk.red('Error: <id> is required unless --headless is specified.'));
+      process.exit(1);
+      return;
+    }
     // 2ebacb23: the dry run needs no evidence and never posts a verify.
     if (options.plan) {
       try {
@@ -5080,7 +5229,7 @@ prCmd
   .option('--draft', 'Create as a draft PR')
   .option('--base <branch>', 'Target branch of the PR (passed to gh pr create --base). Defaults to gh\'s own detection. Use this when the item branch was cut from a non-default base, e.g. beta.')
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (e.g. claude-opus-4-8, glm-5.2) — recorded on the pr.opened hub event. Never copy an example; report your own model.')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, omp, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (itemId, options) => {
     if (!checkGhCli()) {
@@ -5829,7 +5978,7 @@ if (process.env.NODE_ENV !== 'test') {
     process.exit(0);
   }
   (async () => {
-    await checkUpgradeTier();
+    if (!rootArgs.includes('--headless')) await checkUpgradeTier();
     program.parse(process.argv);
   })();
 }
