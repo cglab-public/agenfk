@@ -57,7 +57,8 @@ const SCHEMA_SQLITE = `
     external_id TEXT,
     reporting_version TEXT,
     payload TEXT NOT NULL,
-    child_hub_id TEXT
+    child_hub_id TEXT,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_events_org_time ON events(org_id, occurred_at);
   CREATE INDEX IF NOT EXISTS idx_events_user_time ON events(org_id, user_key, occurred_at);
@@ -183,7 +184,8 @@ const SCHEMA_SQLITE = `
     detached_by_email TEXT,
     release_requested_at TEXT,
     release_reason TEXT,
-    identity_policy TEXT
+    identity_person TEXT,
+    identity_installation TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_child_hubs_org ON child_hubs(org_id);
 
@@ -351,7 +353,8 @@ const SCHEMA_SQLITE = `
     registry_branch TEXT NOT NULL DEFAULT 'main',
     registry_token_enc TEXT,
     registry_copied_at TEXT,
-    identity_policy TEXT,
+    identity_person TEXT,
+    identity_installation TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
@@ -880,7 +883,8 @@ const SCHEMA_SQLITE = `
     not_reusable_reason TEXT,
     report_gz_b64 TEXT,
     report_bytes INTEGER,
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_receipts_repo
     ON receipts(org_id, remote_url, kind, content_tree);
@@ -908,6 +912,23 @@ const SCHEMA_SQLITE = `
     revoked_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_ci_tokens_org ON ci_tokens(org_id);
+
+  -- Scoped service tokens (GH-432 / GH-433). A svc_ token is used by ephemeral
+  -- headless workers for scoped operations (e.g. readonly:sync, events:ingest)
+  -- without creating a persistent installation record. Lives in its own table
+  -- so installation api_key routes never accept it.
+  CREATE TABLE IF NOT EXISTS service_tokens (
+    token_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL,
+    created_by_email TEXT,
+    revoked_at TEXT,
+    expires_at TEXT,
+    last_used_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_service_tokens_org ON service_tokens(org_id);
 `;
 
 class SqliteAdapter implements HubDb {
@@ -955,6 +976,29 @@ class SqliteAdapter implements HubDb {
   /** Escape hatch for SQLite-specific tooling (PRAGMA inspections, etc). Avoid in route code. */
   __raw(): RawDb {
     return this.raw;
+  }
+}
+
+/**
+ * Per-field identity coding (GH-395) on child_hubs and org_settings. Both
+ * tables exist on deployed hubs, so CREATE TABLE IF NOT EXISTS never adds the
+ * columns; without them the ping route's SELECT throws and every child in the
+ * group reads dead on the parent's roster.
+ *
+ * The binary identity_policy that came before is reset, not carried over: an
+ * existing `pseudonymize` becomes as written (both new columns NULL), by the
+ * user's decision. Clearing the old value keeps a downgrade from finding it
+ * half-applied. Nothing writes identity_policy any more, so on every boot
+ * after the first this changes nothing.
+ */
+function migrateIdentityCodingColumns(raw: RawDb): void {
+  for (const table of ['child_hubs', 'org_settings']) {
+    const have = new Set((raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(c => c.name));
+    if (have.size === 0) continue;
+    for (const col of ['identity_person', 'identity_installation']) {
+      if (!have.has(col)) raw.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT`);
+    }
+    if (have.has('identity_policy')) raw.exec(`UPDATE ${table} SET identity_policy = NULL WHERE identity_policy IS NOT NULL`);
   }
 }
 
@@ -1066,8 +1110,18 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
   // events.child_hub_id — CGLAB-184. Nullable, so existing rows keep meaning
   // "this hub's own data" without a backfill.
   const evCols2 = raw.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>;
-  if (!new Set(evCols2.map(c => c.name)).has('child_hub_id')) {
+  const evHave2 = new Set(evCols2.map(c => c.name));
+  if (!evHave2.has('child_hub_id')) {
     raw.exec("ALTER TABLE events ADD COLUMN child_hub_id TEXT");
+  }
+  if (!evHave2.has('actor_kind')) {
+    raw.exec("ALTER TABLE events ADD COLUMN actor_kind TEXT NOT NULL DEFAULT 'human'");
+  }
+  raw.exec("CREATE INDEX IF NOT EXISTS idx_events_org_actor_kind ON events(org_id, actor_kind, occurred_at)");
+
+  const rcptCols = raw.prepare("PRAGMA table_info(receipts)").all() as Array<{ name: string }>;
+  if (rcptCols.length > 0 && !new Set(rcptCols.map(c => c.name)).has('actor_kind')) {
+    raw.exec("ALTER TABLE receipts ADD COLUMN actor_kind TEXT NOT NULL DEFAULT 'human'");
   }
 
   // rollups_daily.child_hub_id joins the PRIMARY KEY, which SQLite cannot do
@@ -1098,18 +1152,7 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
     `);
   }
 
-  // child_hubs.identity_policy + org_settings.identity_policy — CGLAB-184.
-  // Both tables already exist on deployed hubs, so CREATE TABLE IF NOT EXISTS
-  // never adds them. Without these the ping route's SELECT throws and every
-  // child in the group reads dead on the parent's roster.
-  const chCols = raw.prepare("PRAGMA table_info(child_hubs)").all() as Array<{ name: string }>;
-  if (chCols.length > 0 && !new Set(chCols.map(c => c.name)).has('identity_policy')) {
-    raw.exec("ALTER TABLE child_hubs ADD COLUMN identity_policy TEXT");
-  }
-  const osCols = raw.prepare("PRAGMA table_info(org_settings)").all() as Array<{ name: string }>;
-  if (osCols.length > 0 && !new Set(osCols.map(c => c.name)).has('identity_policy')) {
-    raw.exec("ALTER TABLE org_settings ADD COLUMN identity_policy TEXT");
-  }
+  migrateIdentityCodingColumns(raw);
 
   const ukmCols = raw.prepare("PRAGMA table_info(user_key_merges)").all() as Array<{ name: string }>;
   if (ukmCols.length > 0 && !new Set(ukmCols.map(c => c.name)).has('reverted_at')) {
@@ -1242,6 +1285,12 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
   if (!rdHave.has('transitions_judged')) raw.exec("ALTER TABLE rollups_daily ADD COLUMN transitions_judged INTEGER NOT NULL DEFAULT 0");
   if (!rdHave.has('transitions_compliant')) raw.exec("ALTER TABLE rollups_daily ADD COLUMN transitions_compliant INTEGER NOT NULL DEFAULT 0");
 
+  // service_tokens.expires_at / last_used_at — tokens an admin manages (GH-432).
+  const stHave = new Set((raw.prepare("PRAGMA table_info(service_tokens)").all() as Array<{ name: string }>).map(c => c.name));
+  for (const col of ['expires_at', 'last_used_at']) {
+    if (!stHave.has(col)) raw.exec(`ALTER TABLE service_tokens ADD COLUMN ${col} TEXT`);
+  }
+
   // flows.org_available — org-available flag.
   const flowCols = raw.prepare("PRAGMA table_info(flows)").all() as Array<{ name: string }>;
   const flowHave = new Set(flowCols.map(c => c.name));
@@ -1254,6 +1303,8 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
   raw.exec("CREATE INDEX IF NOT EXISTS idx_events_remote_time ON events(org_id, remote_url, occurred_at)");
   raw.exec("CREATE INDEX IF NOT EXISTS idx_events_item_type_time ON events(org_id, item_type, occurred_at)");
   raw.exec("CREATE INDEX IF NOT EXISTS idx_events_external_id ON events(org_id, external_id)");
+  // GH-389 usage overview: a card's steps and closes, by card.
+  raw.exec("CREATE INDEX IF NOT EXISTS idx_events_org_item_type ON events(org_id, item_id, type)");
   raw.exec("CREATE INDEX IF NOT EXISTS idx_rollups_org_day_user ON rollups_daily(org_id, day, user_key)");
   // Here, not in SCHEMA_SQLITE: on an upgraded hub the column does not exist
   // until the migration above has run, and CREATE INDEX over a missing column

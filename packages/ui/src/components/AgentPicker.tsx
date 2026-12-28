@@ -47,6 +47,7 @@ export interface AgentPickerProps {
 /** How to get each agent. Shown on the rows the user cannot pick. */
 const INSTALL_HINT: Record<string, string> = {
   pi: 'Install from pi.dev',
+  omp: 'Install from omp.sh',
   'claude-code': 'Install with: npm i -g @anthropic-ai/claude-code',
   codex: 'Install with: npm i -g @openai/codex',
   gemini: 'Install with: npm i -g @google/gemini-cli',

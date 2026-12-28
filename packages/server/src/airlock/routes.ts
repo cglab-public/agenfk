@@ -61,6 +61,11 @@ import {
   evaluateAirlock,
   modelFromPi,
   normalizeAirlockPolicy,
+  readReadonlySyncCache,
+  storedPolicyFromReadonlyCache,
+  airlockMarkerProject,
+  airlockMarkerRequiresEnforce,
+  enforcedAirlockPolicy,
   writePrivateFileSync,
   type AgentRun,
   type AirlockApprovalCapability,
@@ -76,6 +81,7 @@ import {
   type Capability,
   type HubEventType,
   type SessionModel,
+  type AirlockMode,
   type StorageProvider,
   type StoredAirlockPolicy,
 } from '@agenfk/core';
@@ -185,13 +191,22 @@ export interface AirlockPolicyView {
   hubManaged: boolean;
   local: StoredAirlockPolicy | null;
   hub: StoredAirlockPolicy | null;
+  /** The policy came from `agenfk hub sync --readonly`: when the hub last answered (GH-432). */
+  readonlySync?: { syncedAt: string; checkedAt?: string };
 }
 
 export const defaultAirlockStateFile = (): string => path.join(os.homedir(), '.agenfk', 'airlock-state.json');
 
-/** hub row > local row > the (off) default. */
+/** hub row > readonly sync cache > local row > the (off) default. */
 export async function resolveAirlockPolicy(storage: StorageProvider, hubJoined: boolean): Promise<AirlockPolicyView> {
-  const [local, hub] = await Promise.all([storage.getAirlockPolicy('local'), storage.getAirlockPolicy('hub')]);
+  const [local, dbHub] = await Promise.all([storage.getAirlockPolicy('local'), storage.getAirlockPolicy('hub')]);
+  let hub = dbHub;
+  let readonlySync: AirlockPolicyView['readonlySync'];
+  if (!hub) {
+    const cached = readReadonlySyncCache();
+    if (cached) hub = storedPolicyFromReadonlyCache(cached);
+    if (cached && hub) readonlySync = { syncedAt: cached.syncedAt, ...(cached.checkedAt ? { checkedAt: cached.checkedAt } : {}) };
+  }
   const winner = hub ?? local;
   return {
     effective: winner ? winner.policy : normalizeAirlockPolicy(DEFAULT_AIRLOCK_POLICY),
@@ -200,7 +215,43 @@ export async function resolveAirlockPolicy(storage: StorageProvider, hubJoined: 
     hubManaged: hubJoined || !!hub,
     local,
     hub,
+    ...(readonlySync ? { readonlySync } : {}),
   };
+}
+
+type ProjectRepoOf = (projectId: string) => Promise<string | null | undefined>;
+
+/**
+ * A project's effective policy (PO-1). Its repository (pinned, repoPins.ts) is
+ * needed only when the policy has repository overrides; a lookup that fails or times out
+ * throws AIRLOCK_PROJECT_UNKNOWN rather than reading as "no repository", which
+ * would drop the overrides that tighten.
+ */
+async function airlockProjectPolicy(policy: AirlockPolicy, projectId: string, repoOf?: ProjectRepoOf, opts: { pin?: boolean } = {}): Promise<{ effective: AirlockPolicy; repo: string | null }> {
+  const needsRepo = Object.keys(policy.projects ?? {}).some(k => !k.startsWith('project:'));
+  let repo: string | null = null;
+  // `pin`: the launcher's and exec's fetch, made before a sandbox runs, looks the
+  // repository up (and so pins it) even when no override needs it yet.
+  if ((needsRepo || opts.pin) && repoOf) {
+    try {
+      repo = airlockRepoKey(await repoOf(projectId));
+    } catch (e) {
+      if (!needsRepo) return { effective: effectivePolicyFor(policy, { repo: null, projectId }), repo: null };
+      throw Object.assign(new Error(`The repository of project ${projectId} could not be read (${(e as Error)?.message ?? e}), so its Airlock overrides cannot be told; retry shortly.`), { code: AIRLOCK_PROJECT_UNKNOWN });
+    }
+  }
+  return { effective: effectivePolicyFor(policy, { repo, projectId }), repo };
+}
+
+/**
+ * The mode a project's commands run under (GH-432): the org's, or enforce where the project's
+ * override says so. The repository is asked for only when an override could change the answer;
+ * one that cannot be read then throws, and the caller refuses.
+ */
+export async function airlockModeOfProject(storage: StorageProvider, hubJoined: boolean, projectId: string | null, repoOf?: ProjectRepoOf): Promise<AirlockMode> {
+  const { effective: org } = await resolveAirlockPolicy(storage, hubJoined);
+  if (org.mode !== 'observe' || !projectId || !Object.values(org.projects ?? {}).some(o => o.mode)) return org.mode;
+  return (await airlockProjectPolicy(org, projectId, repoOf)).effective.mode;
 }
 
 /**
@@ -560,7 +611,7 @@ async function verdictWithGrants(
  * `machine-image` (CGLAB-696) - the policy it serves keeps machineImage: an older one drops it, and
  * the launcher would run the repository's image over the one the policy names.
  */
-export const AIRLOCK_SERVER_CAPABILITIES = Object.freeze(['sandboxed-commands', 'machine-image']);
+export const AIRLOCK_SERVER_CAPABILITIES = Object.freeze(['sandboxed-commands', 'machine-image', 'require-enforce']);
 
 /**
  * The file-body keys the adapter (bin/agenfk-airlock.mjs CONTENT_KEYS) keeps out of the judged
@@ -690,27 +741,8 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
     return true;
   };
 
-  /**
-   * A project's effective policy (PO-1). Its repository (pinned, repoPins.ts) is
-   * needed only when the policy has repository overrides; a lookup that fails or times out
-   * throws AIRLOCK_PROJECT_UNKNOWN rather than reading as "no repository", which
-   * would drop the overrides that tighten.
-   */
-  const projectPolicy = async (policy: AirlockPolicy, projectId: string, opts: { pin?: boolean } = {}): Promise<{ effective: AirlockPolicy; repo: string | null }> => {
-    const needsRepo = Object.keys(policy.projects ?? {}).some(k => !k.startsWith('project:'));
-    let repo: string | null = null;
-    // `pin`: the launcher's and exec's fetch, made before a sandbox runs, looks the
-    // repository up (and so pins it) even when no override needs it yet.
-    if ((needsRepo || opts.pin) && deps.projectRepoOf) {
-      try {
-        repo = airlockRepoKey(await deps.projectRepoOf(projectId));
-      } catch (e) {
-        if (!needsRepo) return { effective: effectivePolicyFor(policy, { repo: null, projectId }), repo: null };
-        throw Object.assign(new Error(`The repository of project ${projectId} could not be read (${(e as Error)?.message ?? e}), so its Airlock overrides cannot be told; retry shortly.`), { code: AIRLOCK_PROJECT_UNKNOWN });
-      }
-    }
-    return { effective: effectivePolicyFor(policy, { repo, projectId }), repo };
-  };
+  const projectPolicy = (policy: AirlockPolicy, projectId: string, opts?: { pin?: boolean }) =>
+    airlockProjectPolicy(policy, projectId, deps.projectRepoOf, opts);
   const projectUnknown = (e: unknown, res: any): boolean => {
     if ((e as any)?.code !== AIRLOCK_PROJECT_UNKNOWN) return false;
     res.status(503).json({ error: AIRLOCK_PROJECT_UNKNOWN, message: (e as Error).message });
@@ -850,7 +882,9 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
       // (the coverage middleware read it from the marker), never a note the
       // agent could choose; any other call, under its active card's project.
       const projectId: string | null = req.airlockSession !== undefined ? (req.airlockProject ?? null) : (work?.projectId ?? null);
-      const effective = projectId ? (await projectPolicy(view.effective, projectId)).effective : view.effective;
+      const applied = projectId ? (await projectPolicy(view.effective, projectId)).effective : view.effective;
+      // GH-432: a launch that requires enforce is judged enforced, whatever the org's mode is now.
+      const effective = launch && airlockMarkerRequiresEnforce(launch) ? enforcedAirlockPolicy(applied) : applied;
       const at = now();
       const judge = (grants: string[]) => evaluateAirlock(effective, {
         client: body.client, model, toolName, capabilities,
@@ -922,7 +956,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
           target: target ? redactTarget(capabilityText(target)) : null,
           decision: logged.decision,
           rule: logged.rule,
-          mode: view.effective.mode,
+          mode: effective.mode,
           itemId: work?.itemId ?? null,
           sessionId: sessionId ?? null,
           source: 'tool' as const,
@@ -939,7 +973,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
         });
       }
 
-      res.json({ verdict: publicVerdict(verdict), mode: view.effective.mode, applies, revision: view.revision, source: view.source });
+      res.json({ verdict: publicVerdict(verdict), mode: effective.mode, applies, revision: view.revision, source: view.source });
     } catch (e) { if (!projectUnknown(e, res)) next(e); }
   });
 
@@ -986,6 +1020,10 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
       const launch = typeof body.launch === 'string' && body.launch && body.launch.length <= MAX_AIRLOCK_FIELD * 2 ? body.launch : undefined;
       const sessionId = typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : (launch ? launchSessions.get(launch) : undefined);
       const view = await resolveAirlockPolicy(deps.storage(), deps.hubJoined());
+      const project = launch ? airlockMarkerProject(launch) : null;
+      // For the log only: a project whose repository cannot be read is logged under the org's mode.
+      const mode = launch && airlockMarkerRequiresEnforce(launch) ? 'enforce' as const
+        : await airlockModeOfProject(deps.storage(), deps.hubJoined(), project ?? null, deps.projectRepoOf).catch(() => view.effective.mode);
       const noteKey = activeWorkKeyFor(sessionId, launch);
       const work = noteKey ? deps.activeWork(noteKey.key) : null;
       const at = now();
@@ -1018,7 +1056,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
           target: redactTarget(port === null ? d.host : `${d.host}:${port}`),
           decision: d.decision,
           rule: d.rule,
-          mode: view.effective.mode,
+          mode,
           itemId: work?.itemId ?? null,
           sessionId: sessionId ?? null,
           source: 'proxy',
@@ -1026,7 +1064,7 @@ export function registerAirlockRoutes(app: any, deps: AirlockRouteDeps): void {
         if (datasetOn()) {
           dataset.proxy({
             client: body.client as string, model: modelLabel(model), sessionId: sessionId ?? null, host: d.host, port,
-            decision: d.decision, rule: d.rule, mode: view.effective.mode, revision: view.revision, card: await cardOf(work?.itemId),
+            decision: d.decision, rule: d.rule, mode, revision: view.revision, card: await cardOf(work?.itemId),
           });
         }
         recorded++;

@@ -65,12 +65,12 @@ const userSnap: Snapshot = async (db, orgId, p) =>
   (await db.get('SELECT id, email, name, role, active, provider, password_hash FROM users WHERE id = ? AND org_id = ?', [p.id, orgId])) ?? null;
 const authConfigSnap: Snapshot = async (db, orgId) => (await db.get('SELECT * FROM auth_config WHERE org_id = ?', [orgId])) ?? null;
 const registrySnap: Snapshot = async (db, orgId) =>
-  (await db.get('SELECT registry_repo, registry_branch, registry_token_enc, identity_policy FROM org_settings WHERE org_id = ?', [orgId])) ?? null;
+  (await db.get('SELECT registry_repo, registry_branch, registry_token_enc FROM org_settings WHERE org_id = ?', [orgId])) ?? null;
 const assignmentsSnap: Snapshot = async (db, orgId) =>
   db.all('SELECT scope, target_id, flow_id FROM flow_assignments WHERE org_id = ? ORDER BY scope, target_id', [orgId]);
 const childHubSnap: Snapshot = async (db, orgId, p) => (await db.get('SELECT * FROM child_hubs WHERE id = ? AND org_id = ?', [p.id, orgId])) ?? null;
-const identityPolicySnap: Snapshot = async (db, orgId) =>
-  (await db.get('SELECT identity_policy FROM org_settings WHERE org_id = ?', [orgId])) ?? null;
+const identityCodingSnap: Snapshot = async (db, orgId) =>
+  (await db.get('SELECT identity_person, identity_installation FROM org_settings WHERE org_id = ?', [orgId])) ?? null;
 /** A param, or the same field of the body (a create names its key there). */
 const keyOf = (p: Params, req: Request, k: string) => (p[k] ?? (typeof req.body?.[k] === 'string' ? req.body[k] : '')).trim();
 const hiddenSnap: Snapshot = async (db, orgId, p, req) =>
@@ -90,6 +90,17 @@ const ciTokenSnap: Snapshot = async (db, orgId, p, req) => {
     : await db.get<any>('SELECT token_hash, label, remote_url, created_at, revoked_at FROM ci_tokens WHERE org_id = ? AND lower(token_hash) LIKE ? AND revoked_at IS NULL', [orgId, `${String(p.tokenHashPreview ?? '').toLowerCase()}%`]);
   if (!row) return null;
   (req as any)._auditCiTokenHash = row.token_hash;
+  const { token_hash: _hash, ...rest } = row;
+  return rest;
+};
+const serviceTokenSnap: Snapshot = async (db, orgId, p, req) => {
+  const known = (req as any)._auditServiceTokenHash as string | undefined;
+  const cols = 'token_hash, label, scopes_json, created_at, expires_at, revoked_at';
+  const row = known
+    ? await db.get<any>(`SELECT ${cols} FROM service_tokens WHERE org_id = ? AND token_hash = ?`, [orgId, known])
+    : await db.get<any>(`SELECT ${cols} FROM service_tokens WHERE org_id = ? AND lower(token_hash) LIKE ? AND revoked_at IS NULL`, [orgId, `${String(p.tokenHashPreview ?? '').toLowerCase()}%`]);
+  if (!row) return null;
+  (req as any)._auditServiceTokenHash = row.token_hash;
   const { token_hash: _hash, ...rest } = row;
   return rest;
 };
@@ -164,6 +175,9 @@ export const AUDITED_ROUTES: AuditedRoute[] = [
   // CI read tokens (RFC-002). The issue keeps the request (label, scope, repo) as `after`: it never holds the token, which only the reply carries.
   { method: 'POST', path: '/v1/admin/ci-tokens', area: 'api-keys', action: 'ci-token.issue', target: (_p, req) => `CI token ${typeof req.body?.label === 'string' ? req.body.label : ''}`.trim() },
   { method: 'DELETE', path: '/v1/admin/ci-tokens/:tokenHashPreview', area: 'api-keys', action: 'ci-token.revoke', target: param('tokenHashPreview', 'CI token'), snapshot: ciTokenSnap },
+  // Service tokens (GH-432), as CI tokens: the request is kept, never the reply that carries the token.
+  { method: 'POST', path: '/v1/admin/service-tokens', area: 'api-keys', action: 'service-token.issue', target: (_p, req) => `service token ${typeof req.body?.label === 'string' ? req.body.label : ''}`.trim() },
+  { method: 'DELETE', path: '/v1/admin/service-tokens/:tokenHashPreview', area: 'api-keys', action: 'service-token.revoke', target: param('tokenHashPreview', 'service token'), snapshot: serviceTokenSnap },
   { method: 'POST', path: '/hub/device/approve', area: 'api-keys', action: 'device.approve', target: bodyField('userCode', 'device'), noBody: true },
   { method: 'POST', path: '/hub/admin-device/approve', area: 'api-keys', action: 'admin-cli.approve', target: bodyField('userCode', 'admin CLI sign-in'), noBody: true },
   { method: 'DELETE', path: '/v1/admin/cli-sessions/:id', area: 'api-keys', action: 'admin-cli.revoke', target: param('id', 'admin CLI session'), noBody: true },
@@ -210,11 +224,11 @@ export const AUDITED_ROUTES: AuditedRoute[] = [
   { method: 'PUT', path: '/v1/admin/child-hubs/:id', area: 'federation', action: 'child-hub.update', target: param('id', 'child hub'), snapshot: childHubSnap },
   { method: 'POST', path: '/v1/admin/child-hubs/:id/detach', area: 'federation', action: 'child-hub.detach', target: param('id', 'child hub'), snapshot: childHubSnap },
   { method: 'POST', path: '/v1/admin/child-hubs/invite', area: 'federation', action: 'child-hub.invite', target: () => 'child hub invite', noBody: true },
-  { method: 'PUT', path: '/v1/admin/child-hubs/:id/identity-policy', area: 'federation', action: 'child-hub.identity-policy', target: param('id', 'child hub'), snapshot: childHubSnap },
+  { method: 'PUT', path: '/v1/admin/child-hubs/:id/identity', area: 'federation', action: 'child-hub.identity-coding', target: param('id', 'child hub'), snapshot: childHubSnap },
   { method: 'POST', path: '/v1/admin/federation/join', area: 'federation', action: 'parent.join', target: () => 'parent hub', noBody: true },
   { method: 'POST', path: '/v1/admin/federation/release-request', area: 'federation', action: 'parent.release-request', target: () => 'parent hub' },
   { method: 'DELETE', path: '/v1/admin/federation', area: 'federation', action: 'parent.leave', target: () => 'parent hub' },
-  { method: 'PUT', path: '/v1/admin/federation/identity-policy', area: 'federation', action: 'identity-policy.update', target: () => 'identity policy', snapshot: identityPolicySnap },
+  { method: 'PUT', path: '/v1/admin/federation/identity', area: 'federation', action: 'identity-coding.update', target: () => 'identity coding', snapshot: identityCodingSnap },
   { method: 'POST', path: '/hub/federation/invite/create', area: 'federation', action: 'child-hub.invite', target: () => 'child hub invite', noBody: true },
   { method: 'POST', path: '/v1/federation/enroll', area: 'federation', action: 'child-hub.join', target: (_p, req) => `child hub ${req.body?.name ?? ''}`.trim(), noBody: true, source: 'federation' },
   { method: 'POST', path: '/v1/federation/release-request', area: 'federation', action: 'child-hub.leave-request', target: () => 'child hub', noBody: true },
@@ -243,6 +257,7 @@ export const AUDIT_EXEMPT_ROUTES: Record<string, string> = {
   'POST /auth/logout': 'a sign-out, not a change to any setting',
   'POST /v1/events': "installations' activity events, the hub's data, not its configuration",
   'POST /v1/receipts': 'receipts are what installations report, the hub\'s data, not its configuration',
+  'POST /v1/ingest/autonomous': "autonomous workers' runs, token usage, PRs and receipts, the hub's data, not its configuration",
   'POST /v1/admin/flows/contract': 'describes a draft flow and stores nothing',
   'POST /v1/admin/rollups/recompute': 'rebuilds derived statistics from the events; no setting changes',
   'POST /v1/admin/system/pending/ack': 'dismisses a notice the hub showed; no setting changes',

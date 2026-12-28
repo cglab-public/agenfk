@@ -1232,6 +1232,97 @@ describePosix('AgEnFK\'s MCP for an OpenCode session in the machine (story revie
   });
 });
 
+/** GH-455: omp keeps its logins in agent.db, so its folder is never mounted: what it needs is copied in. */
+describePosix('omp\'s folder in the machine', () => {
+  const agent = () => path.join(home, '.omp', 'agent');
+  const put = (rel: string, content: string) => {
+    fs.mkdirSync(path.dirname(path.join(agent(), rel)), { recursive: true });
+    fs.writeFileSync(path.join(agent(), rel), content);
+  };
+  const ompSpec = () => buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', hosts: { allow: ['api.github.com'] } }),
+    session({ client: 'omp', piAgentDir: undefined, ompDirs: { root: path.join(home, '.omp'), agentDir: agent() } }));
+  beforeEach(() => {
+    fs.mkdirSync(path.join(agent(), 'sessions'), { recursive: true });
+    put('config.yml', 'CONFIG-MARK'); put('models.yml', 'MODELS-MARK'); put('extensions/agenfk.ts', 'EXTENSION-MARK'); put('skills/x/SKILL.md', 'SKILL-MARK');
+    put('agent.db', 'LOGIN-MARK'); put('agent.db-wal', 'LOGIN-MARK'); put('auth.json', 'LOGIN-MARK'); put('history.db', 'HISTORY-MARK');
+  });
+
+  it('shares only the sessions with the host', async () => {
+    const { rt, smolvm } = runtime();
+    await rt.launch(ompSpec(), cmd());
+    const mounted = [...smolvm.mounts.values()].flat().map((m) => m.source).filter((s) => s.includes('.omp'));
+    expect(mounted).toEqual([path.join(agent(), 'sessions')]);
+  });
+
+  it('copies in its settings, models, extensions and skills, and never its logins or history', async () => {
+    const { rt, smolvm } = runtime();
+    await rt.launch(ompSpec(), cmd());
+    const sent = smolvm.copied.map((c) => c.content ?? '').join('');
+    for (const mark of ['CONFIG-MARK', 'MODELS-MARK', 'EXTENSION-MARK', 'SKILL-MARK']) expect(sent).toContain(mark);
+    expect(sent).not.toMatch(/LOGIN-MARK|HISTORY-MARK/);
+    expect(smolvm.execs().some((a) => flag(a, '-u') === 'root' && a.join(' ').includes('tar -x') && a.join(' ').includes(agent()))).toBe(true);
+  });
+
+  it('follows a link to a skill kept elsewhere, but none the session could have repointed at a host file', async () => {
+    const outside = path.join(root, 'dotfiles');
+    const secret = path.join(root, 'secret');
+    fs.mkdirSync(path.join(outside, 'mine'), { recursive: true });
+    fs.mkdirSync(secret, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'mine', 'SKILL.md'), 'LINKED-MARK');
+    fs.writeFileSync(path.join(secret, 'key'), 'SECRET-MARK');
+    fs.symlinkSync(path.join(outside, 'mine'), path.join(agent(), 'skills', 'mine'));
+    // The person links a skill they develop in the project; a session there leaves a link beside it.
+    fs.mkdirSync(path.join(workspace, 'dev-skill'));
+    fs.symlinkSync(path.join(secret, 'key'), path.join(workspace, 'dev-skill', 'notes.md'));
+    fs.symlinkSync(secret, path.join(workspace, 'dev-skill', 'more'));
+    fs.symlinkSync(path.join(workspace, 'dev-skill'), path.join(agent(), 'skills', 'dev'));
+    // ...or repoints one the person's link runs through.
+    fs.symlinkSync(secret, path.join(workspace, 'hop'));
+    fs.symlinkSync(path.join(workspace, 'hop'), path.join(outside, 'mine', 'via'));
+    const warnings: string[] = [];
+    const { rt, smolvm } = runtime({ warn: (m: string) => warnings.push(m) });
+    await rt.launch(ompSpec(), cmd());
+    const sent = smolvm.copied.map((c) => c.content ?? '').join('');
+    expect(sent).toContain('LINKED-MARK');
+    expect(sent).not.toContain('SECRET-MARK');
+    expect(warnings.join('\n')).toMatch(/skills\/dev/);
+  });
+
+  // macOS and Windows disks take a name in any case: the same folder, spelled otherwise.
+  it.skipIf(!fs.existsSync(__filename.toUpperCase()))('knows a folder the session writes by any spelling of its name', async () => {
+    const secret = path.join(root, 'secret');
+    fs.mkdirSync(path.join(workspace, 'dev'));
+    fs.writeFileSync(secret, 'SECRET-MARK');
+    fs.symlinkSync(secret, path.join(workspace, 'dev', 'SKILL.md'));
+    fs.symlinkSync(path.join(path.dirname(workspace), path.basename(workspace).toUpperCase(), 'dev'), path.join(agent(), 'skills', 'dev'));
+    const { rt, smolvm } = runtime();
+    await rt.launch(ompSpec(), cmd());
+    expect(smolvm.copied.map((c) => c.content ?? '').join('')).not.toContain('SECRET-MARK');
+  });
+
+  it('launches omp with nothing configured, and copies nothing for pi', async () => {
+    fs.rmSync(agent(), { recursive: true }); fs.mkdirSync(path.join(agent(), 'sessions'), { recursive: true });
+    const { rt, sp } = runtime();
+    const session = await rt.launch(ompSpec(), cmd());
+    expect(sp.spawn).toHaveBeenCalledTimes(1);
+    put('config.yml', 'CONFIG-MARK');
+    sp.children[0].finish(0);
+    await session.exited;
+    const pi = runtime();
+    await pi.rt.launch(specOf(), cmd());
+    expect(pi.smolvm.copied.map((c) => c.content ?? '').join('')).not.toContain('CONFIG-MARK');
+  });
+
+  it('refuses to launch when they cannot be put in the machine: without its extension nothing gates omp', async () => {
+    const { rt } = runtime({ smolvm: fakeSmolvm({ execFails: (a) => (a.join(' ').includes('tar -x') ? 'no tar' : null) }) });
+    await expect(rt.launch(ompSpec(), cmd())).rejects.toThrow(/omp.*no tar/s);
+  });
+
+  it('holds the project\'s .omp, whose extensions the host\'s omp would run', () => {
+    expect(guestPlanOf(ompSpec(), workspace).readOnly).toContain(path.join(workspace, '.omp'));
+  });
+});
+
 /** Story review 2 (LIFE-2): a policy changed while a session runs reaches its machine. */
 describePosix('a network policy changed while the session runs (story review 2)', () => {
   const policySpec = (hosts: { allow?: string[]; deny?: string[] }, mode: 'enforce' | 'observe' = 'enforce') =>
@@ -1301,6 +1392,136 @@ describePosix('a network policy changed while the session runs (story review 2)'
     expect(await fast).toBe('applied');
     expect(events).toEqual(['a fetch', 'a fetched', 'b fetch']);
     expect(fs.readFileSync(path.join(stateDir, 'machines', machineNameOf(workspace), 'network.json'), 'utf8')).toContain('b.example');
+  });
+
+  // GH-432: the adapters read this copy while the server cannot answer. The host's file is the org's.
+  describe('the machine\'s copy of the policy state says the mode the machine is held to', () => {
+    const file = () => path.join(home, '.agenfk', 'airlock-state.json');
+    const write = (mode: string, revision = 3) => { fs.mkdirSync(path.dirname(file()), { recursive: true }); fs.writeFileSync(file(), JSON.stringify({ mode, revision })); };
+    const start = async (network: 'enforce' | 'observe') => {
+      const r = runtime({ policyFollowMs: 5 });
+      const launched = await r.rt.launch(policySpec({}, network), cmd());
+      const given = () => r.smolvm.copied.filter((c) => c.dest.endsWith('airlock-state.json')).map((c) => JSON.parse(c.content!));
+      const end = async () => { r.sp.children[0].finish(0); await launched.exited; };
+      return { ...r, given, end };
+    };
+
+    it('a project that enforces while the org observes; an org that is off, or observes, is given as it is', async () => {
+      for (const [org, network, mode] of [['observe', 'enforce', 'enforce'], ['off', 'enforce', 'off'], ['observe', 'observe', 'observe']] as const) {
+        write(org);
+        const m = await start(network);
+        expect(m.given()[0], `${org}/${network}`).toEqual({ mode, revision: 3 });
+        await m.end();
+      }
+    });
+
+    it('a copy being read stays whole while another launcher sharing the machine writes its own', async () => {
+      write('observe');
+      const m = await start('enforce');
+      const own = path.dirname(m.smolvm.calls.filter((c) => c.args[1] === 'cp' && c.args.at(-1)!.endsWith('airlock-state.json'))[0].args.at(-2)!);
+      const fd = fs.openSync(path.join(own, 'airlock-state.json'), 'r');
+      write('observe', 4);
+      await vi.waitFor(() => expect(m.given().at(-1)).toEqual({ mode: 'enforce', revision: 4 }));
+      expect(JSON.parse(fs.readFileSync(fd, 'utf8'))).toEqual({ mode: 'enforce', revision: 3 });
+      fs.closeSync(fd);
+      await m.end();
+    });
+
+    it('the org turns to observe while the session runs: enforce until the session\'s own policy does too', async () => {
+      write('enforce');
+      const m = await start('enforce');
+      write('observe', 4);
+      await vi.waitFor(() => expect(m.given().at(-1)).toEqual({ mode: 'enforce', revision: 4 }));
+      await m.rt.updateNetwork(workspace, async () => policySpec({}, 'observe'));
+      await vi.waitFor(() => expect(m.given().at(-1)).toEqual({ mode: 'observe', revision: 4 }));
+      await m.end();
+    });
+  });
+
+  // GH-432: a launch may require enforce while the org observes; the machine is shared.
+  describe('a session in the machine requires enforce', () => {
+    const strict = (over: Partial<SandboxSpec> = {}): SandboxSpec => ({ ...policySpec({}), requireEnforce: true, ...over });
+
+    it('shares its machine with no session that does not, whichever came first, an older launcher\'s included', async () => {
+      for (const [first, second] of [[strict(), policySpec({})], [policySpec({}), strict()]]) {
+        const { rt, sp } = runtime();
+        const one = await rt.launch(first, cmd());
+        await expect(rt.launch(second, cmd())).rejects.toThrow(/Another session is in the Airlock machine/);
+        sp.children[0].finish(0);
+        await one.exited;
+        fs.rmSync(stateDir, { recursive: true, force: true });
+      }
+      const { rt } = runtime();
+      await rt.launch(strict(), cmd());
+      // What a launcher from before the flag compares, to join.
+      expect(fs.readFileSync(path.join(stateDir, 'machines', machineNameOf(workspace), 'network.json'), 'utf8')).not.toBe(networkKey(strict().network));
+      await expect(rt.launch(strict(), cmd())).resolves.toBeTruthy();
+    });
+
+    it('an unflagged command beside it does not loosen the network; its own updates apply, and it still shares with its like', async () => {
+      const { rt, egress } = runtime();
+      await rt.launch(strict(), cmd());
+      expect(await rt.updateNetwork(workspace, async () => policySpec({}, 'observe'))).toBe('unchanged');
+      expect(egress.updateNetwork).not.toHaveBeenCalled();
+      const tighter = strict({ network: policySpec({ deny: ['evil.example'] }).network });
+      expect(await rt.updateNetwork(workspace, async () => tighter)).toBe('applied');
+      expect(await rt.updateNetwork(workspace, async () => tighter)).toBe('unchanged');
+      await expect(rt.launch(policySpec({ deny: ['evil.example'] }), cmd())).rejects.toThrow(/Another session/);
+      await expect(rt.launch(tighter, cmd())).resolves.toBeTruthy();
+    });
+
+    it('a command of its beside an unflagged session: that session\'s updates still apply, enforced until the command ends', async () => {
+      const { rt, egress, sp } = runtime();
+      await rt.launch(policySpec({}), cmd());
+      const command = { ...buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', hosts: { allow: [] } }), session({ purpose: 'command', inferenceHosts: [] })), requireEnforce: true };
+      const run = await rt.launch(command, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace });
+      const observe = policySpec({ deny: ['evil.example'] }, 'observe');
+      expect(await rt.updateNetwork(workspace, async () => observe)).toBe('applied');
+      expect(egress.updateNetwork.mock.calls.at(-1)![1]).toMatchObject({ mode: 'enforce', deny: expect.arrayContaining(['evil.example']) });
+      sp.children[1].finish(0);
+      await run.exited;
+      expect(await rt.updateNetwork(workspace, async () => observe)).toBe('applied');
+      expect(egress.updateNetwork.mock.calls.at(-1)![1]).toMatchObject({ mode: 'observe' });
+    });
+
+    it('a command of its does not join a session of an older AgEnFK, which could loosen the machine under it', async () => {
+      const { rt } = runtime();
+      await rt.launch(policySpec({}), cmd());
+      const dir = path.join(stateDir, 'machines', machineNameOf(workspace), 'sessions');
+      for (const f of fs.readdirSync(dir)) {
+        const { requireEnforce: _new, ...old } = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+        fs.writeFileSync(path.join(dir, f), JSON.stringify(old));
+      }
+      const command = buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', hosts: { allow: [] } }), session({ purpose: 'command', inferenceHosts: [] }));
+      await expect(rt.launch({ ...command, requireEnforce: true }, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).rejects.toThrow(/older AgEnFK/);
+      await expect(rt.launch(command, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).resolves.toBeTruthy();
+    });
+
+    it('a client the image does not have refuses the launch, before it is started', async () => {
+      const smolvm = fakeSmolvm({ execFails: (args) => (args.some((x) => x.includes('command -v "$1"')) ? 'not found' : null) });
+      const { rt, sp } = runtime({ smolvm });
+      await expect(rt.launch(strict(), cmd())).rejects.toThrow(/has no /);
+      expect(sp.spawn).not.toHaveBeenCalled();
+    });
+
+    it('its machine tells the adapters to refuse while the server cannot answer', async () => {
+      const marker = (smolvm: ReturnType<typeof fakeSmolvm>) => rootScripts(smolvm).filter((x) => x.includes('airlock-require-enforce'));
+      const plain = runtime();
+      await plain.rt.launch(policySpec({}), cmd());
+      expect(marker(plain.smolvm)).toEqual([]);
+      fs.rmSync(stateDir, { recursive: true, force: true });
+      const held = runtime();
+      await held.rt.launch(strict(), cmd());
+      expect(marker(held.smolvm)).toHaveLength(1);
+    });
+
+    it('a command that requires enforce never joins a machine that only observes', async () => {
+      const { rt } = runtime();
+      await rt.launch(policySpec({}, 'observe'), cmd());
+      const command = { ...buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', hosts: { allow: [] } }), session({ purpose: 'command', inferenceHosts: [] })) };
+      await expect(rt.launch({ ...command, requireEnforce: true }, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).rejects.toThrow(/only observes/);
+      await expect(rt.launch(command, { file: '/bin/sh', args: ['-c', 'true'], cwd: workspace })).resolves.toBeTruthy();
+    });
   });
 
   it('applies nothing when there is nothing to apply (the server not answering, the policy off)', async () => {
@@ -1464,9 +1685,11 @@ describePosix('guestPlanOf: what the session cannot move aside or plant', () => 
 
   // GH-356: what the host's Claude Code and Codex run or load next from the workspace (project
   // hooks, settings, skills) is held read-only for every client's session, as .claude/commands is.
+  // GH-429: Antigravity CLI's workspace dirs (.gemini, .agents, .agent) likewise.
   it.each([
     ['.claude/settings.json', 'file'], ['.claude/settings.local.json', 'file'], ['.claude/hooks', 'dir'],
     ['.claude/skills', 'dir'], ['.codex', 'dir'],
+    ['.gemini', 'dir'], ['.agents', 'dir'], ['.agent', 'dir'],
   ] as const)('holds the workspace\'s %s read-only', (rel, kind) => {
     const p0 = path.join(workspace, rel);
     if (kind === 'dir') fs.mkdirSync(p0, { recursive: true });
@@ -1531,6 +1754,22 @@ describePosix('guestPlanOf: what the session cannot move aside or plant', () => 
     expect(p.readOnly).toContain(local);
     expect(p.placeholders).toContainEqual({ path: path.join(workspace, '.codex'), kind: 'dir' });
     expect(p.readOnly).toContain(path.join(workspace, '.codex'));
+  });
+
+  // GH-429: untrusted repos cannot plant agy hooks/settings in .gemini, .agents, or .agent;
+  // and missing agy config files in ~/.gemini/antigravity-cli are held as file placeholders.
+  it('holds missing .gemini, .agents, .agent as read-only dir placeholders and missing agy settings/statusline as file placeholders', () => {
+    const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(agyDir, { recursive: true });
+    const p = guestPlanOf(specOf({ client: 'agy', piAgentDir: undefined }), workspace);
+    for (const dir of ['.gemini', '.agents', '.agent']) {
+      expect(p.placeholders).toContainEqual({ path: path.join(workspace, dir), kind: 'dir' });
+      expect(p.readOnly).toContain(path.join(workspace, dir));
+    }
+    expect(p.placeholders).toContainEqual({ path: path.join(agyDir, 'settings.json'), kind: 'file', content: '{}\n' });
+    expect(p.placeholders).toContainEqual({ path: path.join(agyDir, 'statusline.js'), kind: 'file', content: '' });
+    expect(p.readOnly).toContain(path.join(agyDir, 'settings.json'));
+    expect(p.readOnly).toContain(path.join(agyDir, 'statusline.js'));
   });
 
   it('a login file that is a symbolic link is refused: the bind would land where it points', () => {
@@ -4093,6 +4332,85 @@ describe.skipIf(!smolvmHere || !baseImageArchive)('the AgEnFK base image in a re
       fs.writeFileSync(path.join(workspace, 'done'), '');
       expect((await pi.exited).code).toBe(0);
       expect(fs.readFileSync(path.join(workspace, 'pi.out'), 'utf8')).toBe('pi-sees-its-state\n');
+    } finally {
+      await rt.reset(workspace).catch(() => undefined);
+      await rt.dispose();
+      icpt.close();
+      process.env.HOME = sandboxHome;
+    }
+  }, 600_000);
+});
+
+describe.skipIf(!smolvmHere || !baseImageArchive)('omp in a real machine (GH-455)', () => {
+  it('runs on the settings and extension copied in, writes its session to the host, and finds no login', async () => {
+    const root = path.join(home, '.omp');
+    const agent = path.join(root, 'agent');
+    const put = (rel: string, content: string) => {
+      fs.mkdirSync(path.dirname(path.join(agent, rel)), { recursive: true });
+      fs.writeFileSync(path.join(agent, rel), content);
+    };
+    fs.mkdirSync(path.join(agent, 'sessions'), { recursive: true });
+    put('agent.db', 'LOGIN-MARK');
+    put('config.yml', 'modelRoles:\n  default: stub/echo\n');
+    put('models.yml', 'providers:\n  stub:\n    baseUrl: http://127.0.0.1:4799/v1\n    api: openai-completions\n    apiKey: none\n    models:\n      - id: echo\n        name: echo\n        contextWindow: 100000\n        maxTokens: 1000\n');
+    put('extensions/probe.ts', 'import { writeFileSync } from "node:fs";\nexport default (api: any) => { api.on("session_start", () => writeFileSync(process.cwd() + "/extension.loaded", "yes")); };\n');
+    fs.writeFileSync(path.join(workspace, 'stub.cjs'), `require('http').createServer((q, r) => { q.resume(); q.on('end', () => {
+      r.writeHead(200, { 'content-type': 'text/event-stream' });
+      const c = (o) => r.write('data: ' + JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'echo', ...o }) + '\\n\\n');
+      c({ choices: [{ index: 0, delta: { role: 'assistant', content: 'stub-answer' } }] });
+      c({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } });
+      r.end('data: [DONE]\\n\\n');
+    }); }).listen(4799, '127.0.0.1');`);
+    const icpt = await allowAllInterceptor();
+    const egress: EgressBroker = {
+      ensure: async () => ({ address: icpt.address, token: icpt.token }), watch: () => () => undefined, stop: async () => undefined,
+      routeSocket: () => path.join(fs.mkdtempSync(path.join('/tmp', 'agenfk-r-')), 's.sock'), addRoute: () => () => undefined,
+    };
+    const rt = new SmolvmRuntime({ image: baseImageArchive!, egress, stateDir, isTTY: false, hostEnv: {} });
+    const spec = (homeAccess?: 'home-read-only') => buildSandboxSpec(normalizeAirlockPolicy({ mode: 'enforce', ...(homeAccess ? { homeAccess } : {}) }), session({ client: 'omp', piAgentDir: undefined, inferenceHosts: [], ompDirs: { root, agentDir: agent } }));
+    const sandboxHome = process.env.HOME;
+    process.env.HOME = os.userInfo().homedir;
+    const run = async (lines: string[], homeAccess?: 'home-read-only') => {
+      const out = path.join(workspace, 'probe.out');
+      const launched = await rt.launch(spec(homeAccess), { file: 'sh', args: ['-c', `(${lines.join('; ')}) > ${out} 2>&1`], cwd: workspace });
+      await launched.exited;
+      return fs.readFileSync(out, 'utf8');
+    };
+    try {
+      const first = await run([
+        'node stub.cjs & S=$!; sleep 1',
+        'timeout 90 omp -p "say it" </dev/null; kill $S',
+        `grep -rl LOGIN-MARK ${root} 2>/dev/null && echo login-visible`,
+        // The extension that gates omp is root's: not to be edited, replaced or moved away.
+        `for t in "echo x >> ${agent}/extensions/probe.ts" "rm -rf ${agent}/extensions" "mv ${agent}/extensions ${agent}/x" "mv ${agent} ${root}/x" "mv ${root} ${home}/x"; do sh -c "$t" 2>/dev/null && echo "allowed: $t"; done`,
+      ]);
+      expect(first.trim().split('\n').at(-1)).toBe('stub-answer');
+      expect(fs.existsSync(path.join(workspace, 'extension.loaded'))).toBe(true);
+      const logs = (fs.readdirSync(path.join(agent, 'sessions'), { recursive: true }) as string[]).filter((f) => f.endsWith('.jsonl'));
+      expect(logs).toHaveLength(1);
+      expect(fs.readFileSync(path.join(agent, 'sessions', logs[0]), 'utf8')).toContain('stub-answer');
+      expect(fs.readFileSync(path.join(agent, 'agent.db'), 'utf8')).toBe('LOGIN-MARK');
+      // A session already in the machine cannot put its own folder in the way of the next launch's copy.
+      const racing = await rt.launch(spec(), { file: 'sh', args: ['-c', `while [ ! -e race.done ]; do mkdir ${agent}/extensions; done 2>/dev/null`], cwd: workspace });
+      const second = await run([`stat -c %u ${agent}/extensions ${agent}/extensions/probe.ts`, `rm -rf ${agent}/extensions 2>/dev/null`, `ls ${agent}/extensions`]);
+      fs.writeFileSync(path.join(workspace, 'race.done'), '');
+      await racing.exited;
+      expect(second).toBe('0\n0\nprobe.ts\n');
+      // The next launch has what the host has now.
+      fs.rmSync(path.join(agent, 'extensions'), { recursive: true });
+      put('skills/new/SKILL.md', 'NEW-SKILL');
+      expect(await run([`ls -d ${agent}/extensions 2>/dev/null`, `cat ${agent}/skills/new/SKILL.md`])).toBe('NEW-SKILL');
+      // On the host's own folder (homeAccess): omp runs, and what the host's omp would run stays unwritable.
+      // omp opens this one: empty is a new database to it.
+      put('agent.db', '');
+      fs.mkdirSync(path.join(root, 'natives'));
+      const open = await run([
+        'node stub.cjs & S=$!; sleep 1',
+        'timeout 90 omp -p "say it" </dev/null; kill $S',
+        `for f in ${agent}/config.yml ${agent}/.mcp.json ${root}/profiles/p/agent/config.yml ${root}/plugins/x; do sh -c "mkdir -p $(dirname $f); echo x >> $f" 2>/dev/null && echo "allowed: $f"; done`,
+      ], 'home-read-only');
+      expect(open.trim().split('\n').at(-1), open).toBe('stub-answer');
+      expect(fs.readdirSync(path.join(root, 'natives'))).toEqual([]);
     } finally {
       await rt.reset(workspace).catch(() => undefined);
       await rt.dispose();

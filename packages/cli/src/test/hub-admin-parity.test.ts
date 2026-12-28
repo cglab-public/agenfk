@@ -104,6 +104,7 @@ describe('human-readable output', () => {
     // Something in every table, so a cell reading a wrong field shows up as missing data.
     const asBoard = (m: 'post' | 'put', p: string, body: unknown) => (supertest(hub.server) as any)[m](p).set('Cookie', hub.cookie).send(body);
     await asBoard('post', '/v1/admin/ci-tokens', { label: 'gha-smoke', scope: 'org' });
+    await asBoard('post', '/v1/admin/service-tokens', { label: 'worker-smoke' });
     await asBoard('post', '/v1/admin/hidden-users', { userKey: 'gone@x' });
     await asBoard('post', '/v1/admin/user-keys/merge', { from: 'old@x', to: 'new@x' });
     await asBoard('post', '/v1/admin/flows', { definition: { name: 'Smoke Flow', steps: [
@@ -119,13 +120,13 @@ describe('human-readable output', () => {
     'whoami': /admin@x/, 'sessions list': /admin@x/, 'users list': /admin@x\s+admin\s+yes/,
     'identities suggestions': null, 'identities merges': /old@x\s+new@x/, 'identities hidden': /gone@x\s+admin@x/,
     'installations list': /inst-1\s+dev@x/, 'sign-in show': /Password: on/, 'api-keys list': /machine/,
-    'ci-tokens list': /gha-smoke\s+org\s+admin@x/, 'flows list': /Smoke Flow\s+1\s+hub\s+no/, 'flows default': /\d+\. \S+/,
+    'ci-tokens list': /gha-smoke\s+org\s+admin@x/, 'service-tokens list': /worker-smoke\s+readonly:sync\s+admin@x/, 'flows list': /Smoke Flow\s+1\s+hub\s+no/, 'flows default': /\d+\. \S+/,
     'flows assignments': null, 'flows registry show': /\S+\/\S+@\S+/, 'flows dispatches': null, 'flows projects': /acme\/api/,
     'upgrades list': null, 'upgrades dispatches': null, 'repoint status': /No address change/,
     'airlock policy show': /allow: github\.com/, 'airlock installations': null, 'airlock history': /admin@x/,
     'airlock decisions': null, 'airlock dataset show': /Collection: off/, 'airlock learning list': /Policy revision 1/,
     'repos list': /acme\/api\.git\s+npm test\s+1\s+off/, 'models list': /model-a\s+1/, 'org pending': /Nothing pending/,
-    'federation status': /No parent hub/, 'federation identity-policy show': /Child One\s+child-1\s+inherit/,
+    'federation status': /No parent hub/, 'federation identity show': /Child One\s+child-1\s+inherit\s+inherit/,
     'child-hubs list': /child-1\s+Child One/, 'jira show': /cid-smoke/, 'audit list': /admin@x\s+board/,
   };
 

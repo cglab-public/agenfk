@@ -264,6 +264,13 @@ describe('agent marks', () => {
     }
   });
 
+  it('gives omp its own mark and says where to get it (GH-455)', async () => {
+    renderPicker({ listAgents: async () => [...AGENTS, { id: 'omp', label: 'Oh My Pi', installed: false }] });
+    const row = within(await openMenu()).getByRole('option', { name: /oh my pi/i });
+    expect(row.querySelector('[data-agent-mark="omp"]')).not.toBeNull();
+    expect(row.textContent).toMatch(/omp\.sh/);
+  });
+
   it('draws the vendors’ own marks, not placeholder geometry', async () => {
     // All four carry real brand path data now, inlined from @lobehub/icons.
     // An earlier version of this comment said Claude and Gemini came from

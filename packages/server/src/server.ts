@@ -12,12 +12,12 @@ import { argvHash, awaitsPersonApproval, judgeCommandChecks, type CommandApprova
 import { suggestTestReport, withTestFiles, quoteArg } from './testReportHint';
 import { SuiteSlots, suiteRunLimit, waitingLine, projectWaitingLine, type SuiteWait } from './suiteSlots';
 import { DEFAULT_REUSE_IGNORE, namedByTests, reuseIgnoreMatcher } from './reuseIgnore';
-import { capturedGreen, checksDeferredToApproval, countedApproval, evaluateChecks, needsNetwork, judgeReview, formatCheckResults, describeCapture, TEST_FILE_PATTERN, ANY_TEST_FILE_PATTERN, needsCapture, needsEntryRecord, parseAgentReports, parseCheckAnswers, describeTreeWarnings, MAX_UNREVIEWED_LINES, type AgentReport, type CheckResult, type TreeWarning } from './checkEngine';
+import { capturedGreen, checksDeferredToApproval, countedApproval, evaluateChecks, needsNetwork, judgeReview, formatCheckResults, describeCapture, TEST_FILE_PATTERN, ANY_TEST_FILE_PATTERN, needsCapture, needsEntryRecord, isLightweightEntryTransition, parseAgentReports, parseCheckAnswers, describeTreeWarnings, MAX_UNREVIEWED_LINES, type AgentReport, type CheckResult, type TreeWarning } from './checkEngine';
 import { retainSuperseded, withRecordRetention } from './recordRetention';
 import { compactAuthored, expandAuthored } from './authoredRecord';
 import { pruneStepRecords } from './pruneRecords';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
-import { readProjectFile, writePrivateFileSync, newestFrameworkStable, newerFrameworkStables, strongestTier, tightenPrivateFile, hiddenCharacters, unreadableFileCommand, describeProjectSettings, decompositionContract, reviewProposal, StorageProvider, ItemType, buildBranchName, Status, AgEnFKItem, Project, ReviewRecord, migrateCardsToFlow, Flow, DEFAULT_FLOW, getActiveFlow, getActiveStepItems, isBoundaryStep, computeSizingFromItems, SizingCounts, normalizeFlowSteps, DEFAULT_APP_SETTINGS, isLegalSettingValue, type AppSettings, TERMINAL_AGENT_IDS, isPersistableProjectRoot, parseGitStatus, isInsideRoot, containedPath, resolveThroughLinks, EXPENSIVE_ROUTE_LIMIT, EXPENSIVE_ROUTE_WINDOW_MS, planPrImport, isValidPrNumber, leavingEndsFlow, canTransition, isTerminal, recordFailure, isHubRelease, type DispatchState, flowChecksErrors, flowContractWarnings, mergeStepContracts, resolveStepChecks, disabledStepChecks, describeFlowContract, stepContractFields, wouldStripContracts, STRIPPED_PUBLISH_MESSAGE, registryInstallSteps, commitOnLeaveNote, stepCommitsOnLeave, verifyAtError, flowVerifyAt, verifyAtScopeError, effectiveVerifyAtScope, INACTIVE_STATUSES, computeFlowAdherence, flowIdsInHistories, validateRequeueFilters, indicatorHint, NO_VERIFY_COMMAND, VERIFY_COMMAND_FLAG, AIRLOCK_SESSION_HEADER } from "@agenfk/core";
+import { readProjectFile, mergeProjectSettings, writePrivateFileSync, newestFrameworkStable, newerFrameworkStables, strongestTier, tightenPrivateFile, hiddenCharacters, unreadableFileCommand, describeProjectSettings, decompositionContract, reviewProposal, StorageProvider, ItemType, buildBranchName, Status, AgEnFKItem, Project, ReviewRecord, migrateCardsToFlow, Flow, DEFAULT_FLOW, getActiveFlow, getActiveStepItems, isBoundaryStep, computeSizingFromItems, SizingCounts, normalizeFlowSteps, DEFAULT_APP_SETTINGS, isLegalSettingValue, type AppSettings, TERMINAL_AGENT_IDS, isPersistableProjectRoot, parseGitStatus, isInsideRoot, containedPath, resolveThroughLinks, EXPENSIVE_ROUTE_LIMIT, EXPENSIVE_ROUTE_WINDOW_MS, planPrImport, isValidPrNumber, leavingEndsFlow, canTransition, isTerminal, recordFailure, isHubRelease, type DispatchState, flowChecksErrors, flowContractWarnings, mergeStepContracts, resolveStepChecks, disabledStepChecks, describeFlowContract, stepContractFields, wouldStripContracts, STRIPPED_PUBLISH_MESSAGE, registryInstallSteps, commitOnLeaveNote, stepCommitsOnLeave, verifyAtError, flowVerifyAt, verifyAtScopeError, effectiveVerifyAtScope, INACTIVE_STATUSES, computeFlowAdherence, flowIdsInHistories, validateRequeueFilters, indicatorHint, NO_VERIFY_COMMAND, VERIFY_COMMAND_FLAG, AIRLOCK_SESSION_HEADER, TOKEN_CLIENTS } from "@agenfk/core";
 import { TelemetryClient, getInstallationId, isTelemetryEnabled, setTelemetryEnabled, getInstallSource, findAvailablePort, writeServerPortFile, removeServerPortFile, DEFAULT_API_PORT } from "@agenfk/telemetry";
 import { HubClient, Flusher, loadHubConfig, PENDING_ORG } from "./hub/index.js";
 import { hubConfirmedAbsent } from "./hub/hubClient.js";
@@ -38,6 +38,11 @@ import type { HubConfig } from "./hub/types.js";
 import { requeueDeadletter, readDeadletterIndicator, RequeueRewriteFailed } from "./hub/deadletter.js";
 import { defaultDeadletterPath } from "./hub/flusher.js";
 import { resolveActor } from "./hub/identity";
+import { createUsageIngestion, defaultIngestionSources, type UsageIngestion } from "./token-ingestion/service.js";
+import { createPriceTable, fetchPublicPriceTable, type PriceTable } from "./token-ingestion/priceTable.js";
+import { computeCardUsage, computeItemUsage, computeOwnUsage, computeStepUsage, describeCardUsage, describeUsage } from "./usage/stepUsage.js";
+import { createNoCardUsageSender, fileSentState, localMidnight, mergeUsage, noCardUsageByDay, type NoCardUsageSender } from "./usage/noCardUsage.js";
+import type { CardUsage, StepUsage, UsageSummary } from "@agenfk/core";
 import { spawnSync } from 'child_process';
 import { v4 as uuidv4 } from "uuid";
 import * as path from "path";
@@ -65,7 +70,7 @@ import { Server } from "socket.io";
 import { readGitStatus } from './gitStatus.js';
 import { createGitMemo, fenceOf, gitStateMayHaveMoved, isReadOnlyGit, noteChildProcess, rawGitRunner, type GitMemo, type GitRunner } from './gitMemo';
 import { buildHerdrSnapshot, realHerdrDeps } from './herdrRoutes.js';
-import { resolveAirlockPolicy, registerAirlockRoutes, reconcileAirlockStateFile, AIRLOCK_BODY_LIMIT } from './airlock/routes.js';
+import { airlockModeOfProject, registerAirlockRoutes, reconcileAirlockStateFile, AIRLOCK_BODY_LIMIT } from './airlock/routes.js';
 import { ensureAirlockReportToken, airlockReportTokenReader } from './airlock/reportToken.js';
 import { airlockCoverageMiddleware, coverWritesIn } from './airlock/coverage.js';
 import { airlockRepoPins } from './airlock/repoPins.js';
@@ -149,7 +154,8 @@ app.use(airlockCoverageMiddleware({ storage: () => storage, reportToken: airlock
 // setup) run through `agenfk airlock exec`, in the sandbox, while the policy enforces.
 const airlockRunDeps: AirlockRunDeps = {
   storage: () => storage,
-  effectiveMode: async () => (await resolveAirlockPolicy(storage, hubClient.isEnabled)).effective.mode,
+  // The card's project's, which may enforce while the org observes (GH-432).
+  effectiveMode: (projectId) => airlockModeOfProject(storage, hubClient.isEnabled, projectId, airlockProjectRepo),
   // The CLI beside this server (an installed copy is a repo-shaped tree). The
   // variable is for tests and development checkouts only.
   cliPath: () => process.env.AGENFK_AIRLOCK_EXEC_CLI || path.resolve(__dirname, '..', '..', 'cli', 'bin', 'agenfk.js'),
@@ -1131,9 +1137,20 @@ const syncParentStatus = async (parentId: string, how: RollUp = {}) => {
       .map(w => ({ step: w.step, kind: 'exit' as const, at: timestamp, walked: true, disabled: w.disabled }));
     // Read again for the append (BUG 91d2941d): a verify or record may have landed on the parent since it was read above.
     const fresh: any = walked.length ? await storage.getItem(parent.id) : null;
-    await storage.updateItem(parent.id, { status: newStatus, ...(walked.length ? { stepRecords: [...((fresh ?? parent as any).stepRecords ?? []), ...walked] } : {}) } as any);
+    const statusesOf = async () => JSON.stringify([
+      (await storage.getItem(parent.id))?.status,
+      ...(await storage.listItems({ parentId })).map(c => `${c.id}:${c.status}`).sort(),
+    ]);
+    const before = await statusesOf();
+    const moveUsage = await prepareMoveUsage(parent.id, parent.status, newStatus, parentFlow);
+    // GH-389: computing the usage can take seconds; a child reopened or the
+    // parent moved meanwhile makes this roll-up's decision stale. Skip it: the
+    // change that landed runs its own roll-up.
+    if (await statusesOf() !== before) return;
+    const saved = await saveMove(parent.id, parent, { status: newStatus, ...(walked.length ? { stepRecords: [...((fresh ?? parent as any).stepRecords ?? []), ...walked] } : {}) }, moveUsage);
+    if (!saved) return;
     io.emit('items_updated');
-    recordMoveEvents(parent, parent.status, newStatus, parentFlow);
+    recordMoveEvents(parent, parent.status, newStatus, parentFlow, moveUsage);
   }
   /*
    * Up the tree when this parent moved - and, when something under it was
@@ -1667,7 +1684,7 @@ const initStorage = async () => {
   await closeStorage();
   // ec325925: every record write keeps only the captures something still reads.
   // SX-1: cards written while a request from an Airlock sandbox is handled are covered (airlock/coverage.ts).
-  storage = coverWritesIn(withRecordRetention(new SQLiteStorageProvider()));
+  storage = lockItemWrites(coverWritesIn(withRecordRetention(new SQLiteStorageProvider())));
 
   console.log(`[SERVER_START] Using Database: ${dbPath} (SQLite)`);
   restoreStagedSnapshot(dbPath);
@@ -1704,7 +1721,55 @@ const initStorage = async () => {
   }
 
   startHubSubsystems();
+  startUsageIngestion();
 };
+
+/**
+ * GH-389: token usage from the harnesses' session logs, ingested locally.
+ * Created on every init so a transition can flush the card's sessions; it
+ * polls only in a real server, never under the test runner (the tests drive
+ * passes themselves and must not read the developer's session folders).
+ */
+let usageIngestion: UsageIngestion | null = null;
+/**
+ * GH-397: the price table turns are priced from at ingestion, and the board
+ * prices older usage from. Under the test runner it never fetches: it serves
+ * only a table saved under the (sandboxed) home directory.
+ */
+let usagePriceTable: PriceTable | null = null;
+function startUsageIngestion(): void {
+  usageIngestion?.stop();
+  const underTest = process.env.NODE_ENV === 'test' || !!process.env.VITEST;
+  const priceTable = createPriceTable({
+    file: path.join(os.homedir(), '.agenfk', 'price-table.json'),
+    fetchTable: underTest ? null : fetchPublicPriceTable,
+  });
+  usagePriceTable = priceTable;
+  void priceTable.load();
+  usageIngestion = createUsageIngestion({ storage, sources: defaultIngestionSources(os.homedir(), process.env), prices: () => priceTable.get() });
+  noCardSender?.stop();
+  noCardSender = createNoCardUsageSender({
+    storage,
+    record: (e) => recordHubEvent(e),
+    state: fileSentState(path.join(os.homedir(), '.agenfk', 'hub-no-card-usage.json')),
+  });
+  if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+    usageIngestion.start();
+    noCardSender.start();
+  }
+}
+
+/**
+ * GH-394: each project's usage on no card, queued for the hub as one running
+ * total per local day (usage/noCardUsage.ts). Ticks on its own timer in a real
+ * server; tests call sendNoCardUsageNow.
+ */
+let noCardSender: NoCardUsageSender | null = null;
+
+/** Queue the no-card totals that changed and are due now; how many were queued. */
+export async function sendNoCardUsageNow(): Promise<number> {
+  return noCardSender ? noCardSender.tick() : 0;
+}
 
 /**
  * Close the database and stop the hub subsystems that hold it (#208). Safe to
@@ -1713,6 +1778,10 @@ const initStorage = async () => {
  * next initStorage().
  */
 const closeStorage = async (): Promise<void> => {
+  usageIngestion?.stop();
+  usageIngestion = null;
+  await noCardSender?.stop();
+  noCardSender = null;
   hubSyncHandle?.stop();
   hubSyncHandle = null;
   hubFlusher = null;
@@ -2138,23 +2207,189 @@ function transitionStamp(
  * closed cards by `item.closed`, so a close it is not told about is a close
  * that never happened on its dashboards.
  */
-function recordMoveEvents(item: { id: string; projectId: string; type: string }, from: string, to: string, flow: TransitionFlow): void {
-  if (to === from) return;
+function recordMoveEvents(item: { id: string; projectId: string; type: string }, from: string, to: string, flow: TransitionFlow, usage: MoveUsage = NO_USAGE): MoveUsage {
+  if (to === from) return NO_USAGE;
   recordHubEvent({
     type: 'step.transitioned',
     projectId: item.projectId,
     itemId: item.id,
-    payload: { fromStatus: from, toStatus: to, itemType: item.type, ...transitionStamp(from, to, flow) },
+    payload: { fromStatus: from, toStatus: to, itemType: item.type, ...transitionStamp(from, to, flow), ...hubUsage(usage.step, usage.own) },
   });
   if (isCompletionStep(to, flow) && !isCompletionStep(from, flow)) {
+    // GH-389: a closed card stops collecting usage; the sessions on it are on none until they pick another.
+    storage.endSessionCards(item.id, new Date().toISOString())
+      .catch((e: Error) => console.error(`[USAGE] could not end the sessions on ${item.id}: ${e.message}`));
     recordHubEvent({
       type: 'item.closed',
       projectId: item.projectId,
       itemId: item.id,
-      payload: { fromStatus: from, toStatus: to, itemType: item.type },
+      payload: { fromStatus: from, toStatus: to, itemType: item.type, ...(usage.card ? { usage: usage.card } : {}) },
     });
   }
+  return usage;
 }
+
+/**
+ * GH-389: the usage of a move - the step being left, and the whole card when
+ * it closes - COMPUTED, not stored. It is stored by saveMove, in the same
+ * write as the move, and only if the move is still valid then.
+ *
+ * Computing it flushes session logs, which can take seconds. Two things follow
+ * (review findings). The move must not be visible while that runs, or a
+ * sibling's roll-up can close the parent ahead of this card's own events. And
+ * the card may move meanwhile (a rollback on the board), so the move is
+ * checked again when saved, and usage for a move that did not happen is never
+ * stored.
+ */
+async function prepareMoveUsage(itemId: string, from: string, to: string, flow: TransitionFlow): Promise<MoveUsage> {
+  if (to === from) return NO_USAGE;
+  const step = await computeMoveStep(itemId, from, to);
+  const closing = isCompletionStep(to, flow) && !isCompletionStep(from, flow);
+  const card = closing ? await computeMoveCard(itemId, step, to) : null;
+  // After the step's flush, so the snapshot holds every turn read so far. A
+  // closing move takes ONE snapshot for its step and its close: two reads could
+  // straddle an ingest and show the hub a close below its step - a "restore".
+  const own = !step ? null : closing && card?.own ? card.own : await computeMoveOwn(itemId);
+  return { step, card, closing, own };
+}
+
+/** What a move adds to the card, against the card as stored now. */
+export function usagePatch(fresh: any, usage: MoveUsage): Record<string, unknown> {
+  return {
+    ...(usage.step ? { usageByStep: [...(fresh.usageByStep ?? []), usage.step] } : {}),
+    // A close always replaces the total, with null when it could not be
+    // computed: an older close's total would otherwise come back to life once
+    // the card is in the step it was taken in again (review finding).
+    ...(usage.closing ? { cardUsage: usage.card ?? null } : {}),
+  };
+}
+
+/*
+ * GH-389: one item write at a time.
+ *
+ * A move is checked and then written, and an `await` between the two lets any
+ * other queued continuation run - SQLite being synchronous underneath does not
+ * make two awaited calls one step (review finding: two overlapping saves both
+ * passed their check). So every item write takes this lock, and saveMove holds
+ * it across its check and its write. Reads are not locked.
+ */
+let itemWriteChain: Promise<unknown> = Promise.resolve();
+function withItemWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = itemWriteChain.then(fn, fn);
+  itemWriteChain = run.catch(() => undefined);
+  return run;
+}
+/** The write underneath the lock, kept on the store: only saveMove, already holding the lock, calls it. */
+const unlockedUpdateItem = (id: string, updates: any): Promise<any> => (storage as any).updateItemUnlocked(id, updates);
+function lockItemWrites<S extends StorageProvider>(s: S): S {
+  const raw = s.updateItem.bind(s);
+  (s as any).updateItemUnlocked = raw;
+  s.updateItem = ((id: string, updates: any) => withItemWriteLock(() => raw(id, updates))) as any;
+  // Creating a card can invalidate a parent's close (a new open child), so it
+  // waits for a close being saved too (review finding). Deleting one cannot:
+  // fewer open children never makes a close wrong.
+  const create = s.createItem.bind(s);
+  s.createItem = ((item: any) => withItemWriteLock(() => create(item))) as any;
+  return s;
+}
+
+/**
+ * Save a move with its usage, if the card is still exactly where the move
+ * started - same status AND no move since (the history length: a card that
+ * went WORK -> TODO -> WORK meanwhile has the status but not the history) -
+ * and, for a close, if nothing under it was reopened meanwhile. Returns null
+ * otherwise. The check and the write happen under the item write lock, so
+ * nothing lands between them.
+ */
+export async function saveMove(
+  itemId: string,
+  expected: { status: string; history?: unknown[] },
+  patch: Record<string, unknown>,
+  usage: MoveUsage,
+): Promise<any | null> {
+  return withItemWriteLock(async () => {
+    const fresh: any = await storage.getItem(itemId);
+    if (!fresh || String(fresh.status) !== String(expected.status)) return null;
+    if ((fresh.history ?? []).length !== (expected.history ?? fresh.history ?? []).length) return null;
+    if (usage.closing && holdsClose(await openDescendants(itemId))) return null;
+    return unlockedUpdateItem(itemId, { ...patch, ...usagePatch(fresh, usage) });
+  });
+}
+
+const movedMeanwhile = (itemId: string, from: string) => ({
+  error: `Card ${itemId} is no longer in ${from}: another move landed while this one was recording its usage, so this one was not applied. Run verify again from where the card is now.`,
+});
+
+/** GH-389: what a move recorded - the left step's usage, and the card's when it closed. */
+interface MoveUsage {
+  step: StepUsage | null;
+  card: CardUsage | null;
+  /** The move closes the card: its total is replaced, and nothing under it may be open. */
+  closing?: boolean;
+  /** The card's own usage to date, for the hub only (never stored on the card). */
+  own?: (UsageSummary & { asOf?: string }) | null;
+}
+const NO_USAGE: MoveUsage = { step: null, card: null };
+
+/** GH-389: the card's own usage to date. Never throws. */
+async function computeMoveOwn(itemId: string): Promise<(UsageSummary & { asOf?: string }) | null> {
+  try {
+    return await computeOwnUsage(storage, itemId);
+  } catch (e) {
+    console.error(`[USAGE] could not compute the own usage of ${itemId}: ${(e as Error).message}`);
+    return null;
+  }
+}
+
+/** GH-389: a closing card's usage, its descendants' included. Never throws. */
+async function computeMoveCard(itemId: string, step: StepUsage | null, closesIn: string): Promise<CardUsage | null> {
+  try {
+    return await computeCardUsage(storage, itemId, step?.complete ?? true, step, closesIn);
+  } catch (e) {
+    console.error(`[USAGE] could not compute the card usage of ${itemId}: ${(e as Error).message}`);
+    return null;
+  }
+}
+
+/**
+ * GH-389: the usage of the step a card is leaving. Never throws and never
+ * blocks the move for long: a failure is logged and the move goes on without
+ * a usage row.
+ */
+async function computeMoveStep(itemId: string, from: string, to: string): Promise<StepUsage | null> {
+  try {
+    const item: any = await storage.getItem(itemId);
+    if (!item) return null;
+    return await computeStepUsage({
+      storage,
+      flush: (sessions) => (usageIngestion ? usageIngestion.flush(sessions) : Promise.resolve(0)),
+      item,
+      from,
+      to,
+      at: new Date().toISOString(),
+    });
+  } catch (e) {
+    console.error(`[USAGE] could not compute the usage of ${itemId} in ${from}: ${(e as Error).message}`);
+    return null;
+  }
+}
+
+/**
+ * The usage a step.transitioned event carries: the step's totals, and the
+ * card's own usage to date (a cumulative snapshot the hub reconciles with),
+ * never per-turn data.
+ */
+function hubUsage(usage: StepUsage | null, own?: UsageSummary | null): { usage?: Omit<StepUsage, 'step' | 'to'> & { own?: UsageSummary } } {
+  if (!usage) return {};
+  const { step: _step, to: _to, ...rest } = usage;
+  return { usage: { ...rest, ...(own ? { own } : {}) } };
+}
+
+/** The verify reply's usage lines: the step it left, and the whole card when it closed. */
+const usageNote = (moved: MoveUsage | null): string => {
+  const prices = usagePriceTable?.cached() ?? null;
+  return (moved?.step ? `\n\n${describeUsage(moved.step, prices)}` : '') + (moved?.card ? `\n${describeCardUsage(moved.card, prices)}` : '');
+};
 
 /**
  * What `previousStatus` becomes after a status change through PUT/bulk. It is
@@ -2246,7 +2481,7 @@ async function frozenTestsRollbackRefusal(item: any, toStatus: string, flow: Tra
   const root = resolveCommitRoot(await withEffectiveWorktree(item), project?.projectRoot).root;
   if (!root) return null;
   const listTree = () => execFileSync('git', ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true }).split('\0').filter(Boolean);
-  const owned = reportsOwned(root, project?.testReport);
+  const owned = reportsOwned(root, effectiveTestReportOf(project));
   // A brand-new test file is a change too (d26832d6 re-review): with no declared
   // paths, the entry's own files alone would never look at it.
   // Only files new SINCE THE ENTRY (re-review): a committed test the suite never
@@ -2478,7 +2713,7 @@ app.post("/backup", asyncHandler(async (req: any, res: any) => {
 // Projects API
 
 app.get("/projects", asyncHandler(async (req: any, res: any) => {
-  const projects = await storage.listProjects();
+  const projects = (await storage.listProjects()).map(p => withDeclaredTestReport(p as any));
   res.json(projects);
 }));
 
@@ -2872,6 +3107,35 @@ function readDeclaredSettings(projectRoot?: string | null): {
   return { settings, keys, path: rel, problems };
 }
 
+/**
+ * Resolve the effective `testReport` for a project: a valid `testReport`
+ * declared in `.agenfk/project.json` wins as the shared repository source over
+ * any locally stored SQLite `testReport` (matching `mergeProjectSettings`).
+ * When the file is absent or declares no valid `testReport`, the stored SQLite
+ * setting stands.
+ */
+function resolveProjectTestReport(project: any): { setting: TestReportSetting | undefined; fromFile: boolean } {
+  const declared = readDeclaredSettings(project?.projectRoot).settings.testReport as TestReportSetting | undefined;
+  if (declared) return { setting: declared, fromFile: true };
+  return { setting: project?.testReport as TestReportSetting | undefined, fromFile: false };
+}
+
+function effectiveTestReportOf(project: any): TestReportSetting | undefined {
+  return resolveProjectTestReport(project).setting;
+}
+
+/**
+ * Read-only overlay of `.agenfk/project.json`'s `testReport` onto a project
+ * record for API responses (`GET /projects`, `GET /projects/:id`) so CLI
+ * commands such as `agenfk list-projects` reflect the shared repo config
+ * without mutating SQLite.
+ */
+function withDeclaredTestReport<T extends Record<string, unknown>>(project: T): T {
+  const declared = readDeclaredSettings((project as any).projectRoot).settings.testReport;
+  if (!declared) return project;
+  return mergeProjectSettings({ testReport: declared } as unknown as Partial<T>, project).value;
+}
+
 
 app.get("/projects/:id/settings", limitBoardRoutes, asyncHandler(async (req: any, res: any) => {
   const project = await storage.getProject(req.params.id);
@@ -2890,7 +3154,7 @@ app.get("/projects/:id/settings", limitBoardRoutes, asyncHandler(async (req: any
     /* The problems belong in the answer, not in a log nobody opens: a typo in
        a hand-edited file is only fixable by the person who wrote it. */
     fileProblems: declared.problems,
-    rows: describeProjectSettings({ ...project, ...declared.settings } as any, {
+    rows: describeProjectSettings(mergeProjectSettings(declared.settings, project as any).value, {
       fromFile: declared.keys,
       filePath: declared.path,
       // The name of the flow actually in force — the default's name when the
@@ -3510,7 +3774,7 @@ app.put("/settings", asyncHandler(async (req: any, res: any) => {
 app.get("/projects/:id", asyncHandler(async (req: any, res: any) => {
   const project = await storage.getProject(req.params.id);
   if (!project) return res.status(404).json({ error: "Project not found" });
-  res.json(project);
+  res.json(withDeclaredTestReport(project as any));
 }));
 
 app.put("/projects/:id", limitBoardRoutes, asyncHandler(async (req: any, res: any) => {
@@ -3669,7 +3933,7 @@ async function recordDeclaredVerifyCommand(projectId: string, selected?: string 
 // ── Test reports and step records (CGLAB-379) ────────────────────────────────
 
 const TEST_REPORT_FORMATS = new Set(['vitest-json', 'junit-xml']);
-type TestReportSetting = { format: string; command: string; reportPath: string | string[]; surface?: string[]; reuseIgnore?: string[]; relatedCommand?: string };
+type TestReportSetting = { format: string; command: string; reportPath: string | string[]; surface?: string[]; reuseIgnore?: string[]; relatedCommand?: string; sandbox?: boolean; relatedExtensions?: string[] };
 /**
  * d26832d6 #6: a project may write several reports (a pytest suite and a
  * vitest suite, each its own JUnit file); they are read as one. A single path
@@ -3694,8 +3958,9 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
   if (Object.prototype.hasOwnProperty.call(body, 'testReport') && body.testReport === null) {
     next = null;
   } else {
-    const { format, command, reportPath, surface, reuseIgnore, relatedCommand } = body;
+    const { format, command, reportPath, surface, reuseIgnore, relatedCommand, sandbox, relatedExtensions } = body;
     const text = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
+    const ext = (v: unknown) => typeof v === 'string' && /^\.?[a-z0-9]+$/i.test(v.trim());
     const paths = Array.isArray(reportPath) ? reportPath : [reportPath];
     if (!TEST_REPORT_FORMATS.has(format) || !text(command) || !paths.length || !paths.every(text)) {
       return res.status(400).json({ error: `testReport needs format (${[...TEST_REPORT_FORMATS].join(' | ')}), command and reportPath, or { "testReport": null } to clear it.` });
@@ -3711,7 +3976,17 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
     if (relatedCommand !== undefined && !(text(relatedCommand) && String(relatedCommand).includes('{files}'))) {
       return res.status(400).json({ error: 'testReport.relatedCommand must be the runner\'s related-tests command with {files} where the changed files go, e.g. "npx vitest related --run {files}".' });
     }
-    next = { format, command, reportPath: paths.length === 1 ? paths[0] : paths, ...(surface !== undefined ? { surface } : {}), ...(reuseIgnore !== undefined ? { reuseIgnore } : {}), ...(relatedCommand !== undefined ? { relatedCommand } : {}) };
+    // GH-438: declarative Airlock sandboxing around the (optionally narrowed) test command.
+    if (sandbox !== undefined && typeof sandbox !== 'boolean') {
+      return res.status(400).json({ error: 'testReport.sandbox must be a boolean (true to wrap the test command in agenfk airlock exec at execution time).' });
+    }
+    if (relatedExtensions !== undefined && !(Array.isArray(relatedExtensions) && relatedExtensions.length > 0 && relatedExtensions.every(ext))) {
+      return res.status(400).json({ error: 'testReport.relatedExtensions must be a non-empty array of file extensions (e.g. [".py", ".ts"]).' });
+    }
+    const normalizedRelatedExtensions = relatedExtensions !== undefined
+      ? Array.from(new Set((relatedExtensions as string[]).map(e => { const s = e.trim().toLowerCase(); return s.startsWith('.') ? s : `.${s}`; })))
+      : undefined;
+    next = { format, command, reportPath: paths.length === 1 ? paths[0] : paths, ...(surface !== undefined ? { surface } : {}), ...(reuseIgnore !== undefined ? { reuseIgnore } : {}), ...(relatedCommand !== undefined ? { relatedCommand } : {}), ...(sandbox ? { sandbox: true } : {}), ...(normalizedRelatedExtensions !== undefined ? { relatedExtensions: normalizedRelatedExtensions } : {}) };
   }
   const before: any = await storage.getProject(req.params.id);
   if (!before) return res.status(404).json({ error: "Project not found" });
@@ -3722,7 +3997,7 @@ app.put("/projects/:id/test-report", asyncHandler(async (req: any, res: any) => 
     ...(changed ? { testReportChanges: [...(before.testReportChanges ?? []), { from: previous, to: next, at: new Date().toISOString() }] } : {}),
   } as any);
   if (changed) {
-    const shown = (t: TestReportSetting | null) => (t ? `${t.format} from \`${t.command}\` (${reportPathsOf(t).join(', ')})${t.surface?.length ? `, test paths ${t.surface.join(', ')}` : ''}` : '(none)');
+    const shown = (t: TestReportSetting | null) => (t ? `${t.format} from \`${t.command}\` (${reportPathsOf(t).join(', ')})${t.surface?.length ? `, test paths ${t.surface.join(', ')}` : ''}${t.sandbox ? ', sandboxed (airlock exec)' : ''}` : '(none)');
     await noteGateChangeOnCards(before, 'Project test report changed', `From ${shown(previous)} to ${shown(next)}. Checks that read per-test results now use it.`);
   }
   io.emit('items_updated');
@@ -4715,7 +4990,7 @@ function treeFiles(root: string, excludeRel: TreeExclude, runner: GitRunner = gi
 
 /** The project's test report as a path inside `root`, which no tree state counts: it is what a run writes. */
 const reportRelOf = (root: string, project: any): string | null =>
-  reportPathsOf(project?.testReport).map(p => insideRoot(root, path.resolve(root, p))).find(Boolean) ?? null;
+  reportPathsOf(effectiveTestReportOf(project)).map(p => insideRoot(root, path.resolve(root, p))).find(Boolean) ?? null;
 /** Every report the setting names, owned: the files and the directories that hold only them. */
 const reportsOwned = (root: string, setting: any, git: GitRunner = gitRun): string[] =>
   [...new Set(reportPathsOf(setting).flatMap(p => reportOwned(root, insideRoot(root, path.resolve(root, p)), Array.isArray(setting?.surface) ? setting.surface : [], git)))];
@@ -4748,7 +5023,7 @@ export function reportOwned(root: string, reportRel: string | null, surface: rea
     return [reportRel];
   }
 }
-const reportOwnedOf = (root: string, project: any, git: GitRunner = gitRun): string[] => reportsOwned(root, project?.testReport, git);
+const reportOwnedOf = (root: string, project: any, git: GitRunner = gitRun): string[] => reportsOwned(root, effectiveTestReportOf(project), git);
 
 /**
  * 3ffc9651 — the state of a tree, clean or dirty: the content of every tracked
@@ -4858,16 +5133,18 @@ type CaptureOutcome =
  * `fromFile` is what the hidden-character check keys on: only a command that
  * arrived with the repository is judged by it (#260).
  */
-function effectiveVerifyCommand(project: any): { command: string | null; fromFile: boolean } {
-  const report = typeof project?.testReport?.command === 'string' ? project.testReport.command : null;
-  if (report) return { command: report, fromFile: false };
+function effectiveVerifyCommand(project: any): { command: string | null; fromFile: boolean; commandKey?: 'verifyCommand' | 'testReport.command' } {
+  const report = resolveProjectTestReport(project);
+  if (typeof report.setting?.command === 'string') {
+    return { command: report.setting.command, fromFile: report.fromFile, commandKey: 'testReport.command' };
+  }
   // RFC-002: the hub's command beats the repository file's and the stored row.
   const hub = hubVerifyCommandOf(project);
-  if (hub) return { command: hub, fromFile: true };
+  if (hub) return { command: hub, fromFile: true, commandKey: 'verifyCommand' };
   const declared = readDeclaredSettings(project?.projectRoot).settings.verifyCommand;
-  if (typeof declared === 'string' && declared.trim()) return { command: declared, fromFile: true };
+  if (typeof declared === 'string' && declared.trim()) return { command: declared, fromFile: true, commandKey: 'verifyCommand' };
   const stored = typeof project?.verifyCommand === 'string' ? project.verifyCommand : null;
-  return { command: stored, fromFile: false };
+  return { command: stored, fromFile: false, commandKey: 'verifyCommand' };
 }
 
 /** RFC-002: the hub's authoritative verify command for this project, when the hub has one. */
@@ -4904,7 +5181,7 @@ async function captureStepRecord(item: any, opts?: { onOutput?: (chunk: string) 
   if (!root) {
     return { status: 400, error: 'NO_TREE', message: 'This card has no tree to run in: set the project root (agenfk verify from the repository sets it) or give the card a worktree.' };
   }
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   const resolved = effectiveVerifyCommand(project);
   const command = resolved.command;
   if (!command) {
@@ -4917,12 +5194,21 @@ async function captureStepRecord(item: any, opts?: { onOutput?: (chunk: string) 
    * the final verify: the step checks run the same command on an intermediate step.
    */
   if (resolved.fromFile) {
-    const unreadable = unreadableFileCommand({ key: 'verifyCommand', command });
+    const commandKey = resolved.commandKey ?? 'verifyCommand';
+    const unreadable = unreadableFileCommand({ key: commandKey, command });
     if (unreadable) {
       return { status: 400, error: 'COMMAND_UNREADABLE', message: unreadable.reason, command };
     }
+    if (commandKey === 'testReport.command' && typeof setting?.relatedCommand === 'string') {
+      const unreadableRelated = unreadableFileCommand({ key: 'testReport.relatedCommand', command: setting.relatedCommand });
+      if (unreadableRelated) {
+        return { status: 400, error: 'COMMAND_UNREADABLE', message: unreadableRelated.reason, command: setting.relatedCommand };
+      }
+    }
     // The exact command this capture runs, recorded before it runs (review of #260).
-    await observeDeclaredVerifyCommand(item.projectId, command);
+    if (commandKey === 'verifyCommand') {
+      await observeDeclaredVerifyCommand(item.projectId, command);
+    }
   }
 
   /*
@@ -5012,7 +5298,7 @@ export async function stampCloseGreen(itemId: string, root: string, sha: string,
   const item: any = await storage.getItem(itemId);
   if (!item) return null;
   const project: any = await storage.getProject(item.projectId);
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   if (!setting) return null;
   const runs = (item.stepRecords ?? []).filter((r: any) => isOwnRun(r, setting, root) && stateOfRecord(r) !== null);
   if (!runs.length) return null;
@@ -5043,9 +5329,21 @@ interface LazyPlan { entry: any; ran: string[]; changed: string[]; command: stri
  * a36047ea: a change to one of these can move ANY test's result - the runner
  * config, the dependencies, a setup file - so it always means the whole suite.
  */
-export const WHOLE_SUITE_FILE = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|tsconfig[^/]*\.json|jsconfig\.json|\.babelrc[^/]*|babel\.config\.[^/]+|[^/]*\.config\.[cm]?[jt]s|vitest\.workspace\.[^/]+|[^/]*setup[^/]*\.[cm]?[jt]sx?|conftest\.py|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|requirements[^/]*\.txt|poetry\.lock|uv\.lock|Pipfile(\.lock)?)$/i;
-/** A file a related-tests command follows through imports: JS and TS sources (de5e5a03). */
-export const GRAPH_FILE = /\.[cm]?[jt]sx?$/i;
+export const WHOLE_SUITE_FILE = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|tsconfig[^/]*\.json|jsconfig\.json|\.babelrc[^/]*|babel\.config\.[^/]+|[^/]*\.config\.[cm]?[jt]s|vitest\.workspace\.[^/]+|[^/]*setup[^/]*\.[cm]?[jt]sx?|conftest\.py|pytest\.ini|pyproject\.toml|setup\.py|setup\.cfg|tox\.ini|requirements[^/]*\.txt|poetry\.lock|uv\.lock|Pipfile(\.lock)?)$/i;
+/** A file a related-tests command follows through imports: JS, TS and Python sources by default (de5e5a03, #439). */
+export const GRAPH_FILE = /(\.[cm]?[jt]sx?|\.py)$/i;
+
+/** True when `file` has an extension the project's related-tests runner follows through imports. */
+export function isGraphFile(file: string, relatedExtensions?: readonly string[]): boolean {
+  if (!relatedExtensions?.length) return GRAPH_FILE.test(file);
+  const lower = file.toLowerCase();
+  return relatedExtensions.some(ext => {
+    const norm = ext.trim().toLowerCase();
+    if (!norm) return false;
+    const suffix = norm.startsWith('.') ? norm : `.${norm}`;
+    return lower.endsWith(suffix) && lower.length > suffix.length && !lower.endsWith(`/${suffix}`);
+  });
+}
 
 /**
  * a36047ea — when a step changed code, not just tests: the project's related-
@@ -5056,7 +5354,7 @@ export const GRAPH_FILE = /\.[cm]?[jt]sx?$/i;
  * files run is the runner's to say; every changed test file must be among
  * them, or the run cannot stand for the suite (runAndRead falls back).
  */
-function relatedPlan(root: string, setting: TestReportSetting, entry: any, changed: string[]): LazyPlan | null {
+export function relatedPlan(root: string, setting: TestReportSetting, entry: any, changed: string[]): LazyPlan | null {
   const template = setting.relatedCommand;
   if (typeof template !== 'string' || !template.includes('{files}')) return null;
   const surface = setting.surface ?? [];
@@ -5064,7 +5362,7 @@ function relatedPlan(root: string, setting: TestReportSetting, entry: any, chang
   if (changed.some(f => !fs.existsSync(path.join(root, f)) || WHOLE_SUITE_FILE.test(f) || declared(f) || f.startsWith('-'))) return null;
   const tests = changed.filter(f => isTestPath(f, surface) && TEST_FILE_NAME.test(f));
   // de5e5a03: a related run follows imports. A snapshot, a fixture read from disk, a template: it traces no test to them.
-  if (changed.some(f => !tests.includes(f) && !GRAPH_FILE.test(f))) return null;
+  if (changed.some(f => !tests.includes(f) && !isGraphFile(f, setting.relatedExtensions))) return null;
   // One argument per file, whatever its name holds, quoted for the shell that runs it (cmd.exe on Windows, #208).
   const words = changed.map(f => quoteArg(f));
   if (words.some(w => w === null)) return null;
@@ -5355,6 +5653,8 @@ async function runAndRead(item: any, root: string, setting: TestReportSetting | 
     command, root,
     // ...and read from the same reports: a green that read one of two never stands for both (d26832d6 review).
     ...(setting ? { reportPaths: reportPathsOf(setting) } : {}),
+    // GH-438: record whether the project's declarative Airlock sandbox was enabled for this capture.
+    ...(setting?.sandbox ? { sandbox: true } : {}),
   };
   // Inside the tree lexically AND through symlinks: a report path is never a
   // way to delete or read a file somewhere else.
@@ -5394,10 +5694,25 @@ async function runAndRead(item: any, root: string, setting: TestReportSetting | 
       opts?.onOutput?.(`[agenfk] ${lazy.changed.length} file(s) changed since this step began: running the tests they affect over the entry results\n`);
     } else opts?.onOutput?.(`[agenfk] only test files changed since this step began: running ${lazy.ran.length} of them over the entry results\n`);
   }
-  // SX-3: in the Airlock sandbox when an Airlock sandbox touched this card's tree and the policy enforces.
-  const airlockRun = await airlockCommandFor(airlockRunDeps, item.id, lazy ? lazy.command : command, root);
-  if (airlockRun.sandboxed) opts?.onOutput?.('[agenfk] An Airlock sandbox touched this card, so this run is in the Airlock sandbox (agenfk airlock exec).\n');
+  // SX-3 / GH-438: in the Airlock sandbox when project testReport.sandbox is enabled,
+  // or when an Airlock sandbox touched this card's tree and the policy enforces.
+  // Narrowing (`lazy.command`) has already run on the clean command; wrap it only here.
+  const forceSandbox = setting?.sandbox === true;
+  const airlockRun = await airlockCommandFor(airlockRunDeps, item.id, lazy ? lazy.command : command, root, {
+    forceSandbox,
+    projectId: item.projectId,
+  });
+  if (airlockRun.sandboxed) {
+    opts?.onOutput?.(forceSandbox
+      ? '[agenfk] Project testReport.sandbox is enabled, so this run is in the Airlock sandbox (agenfk airlock exec).\n'
+      : '[agenfk] An Airlock sandbox touched this card, so this run is in the Airlock sandbox (agenfk airlock exec).\n');
+  }
   record.exitCode = await runForExitCode(airlockRun.command, root, verifyMaxMs(), opts?.onOutput);
+  if (airlockRun.refused) {
+    // Fail-closed: never fall back from a lazy run to a second refused full-suite run.
+    record.parseError = airlockRun.refused;
+    return record;
+  }
   // de5e5a03: one read for the fence AND everything the record says the run saw - a later read may see a later tree.
   const after = treeContentRead(root, owned, git);
   const stateAfter = after?.state ?? null;
@@ -5557,6 +5872,7 @@ function resurfacedGreen(candidates: any[], setting: TestReportSetting, root: st
   const sameRun = (r: any) => r?.kind === 'capture' && r.root === root && r.available === true && !r.reusedFrom && !r.lazy && capturedGreen(r)
     && r.command === setting.command && r.format === setting.format && r.surfaceScope === 'declared' && Array.isArray(r.tests)
     && JSON.stringify(r.reportPaths ?? null) === JSON.stringify(reportPathsOf(setting))
+    && Boolean(r.sandbox) === Boolean(setting.sandbox)
     && ((sha !== null && r.clean === true && r.head === sha) || (state !== null && stateOfRecord(r) === state) || (suite !== null && suiteStateOfRecord(r) === suite));
   let best: { card: any; r: any } | null = null;
   for (const card of candidates) for (const r of [...(card.stepRecords ?? []), ...(card.supersededRecords ?? [])]) if (sameRun(r) && (!best || String(r.at) > String(best.r.at))) best = { card, r };
@@ -5583,7 +5899,8 @@ function isOwnRun(r: any, setting: TestReportSetting, root: string): boolean {
 function ranAsSetNow(r: any, setting: TestReportSetting): boolean {
   return r.command === setting.command && r.format === setting.format && r.surfaceScope === 'declared'
     && JSON.stringify(r.reportPaths ?? null) === JSON.stringify(reportPathsOf(setting))
-    && JSON.stringify(r.surfaceDeclared ?? []) === JSON.stringify(setting.surface ?? []);
+    && JSON.stringify(r.surfaceDeclared ?? []) === JSON.stringify(setting.surface ?? [])
+    && Boolean(r.sandbox) === Boolean(setting.sandbox);
 }
 
 /**
@@ -5603,7 +5920,7 @@ function ranAsSetNow(r: any, setting: TestReportSetting): boolean {
  */
 async function reusableCapture(item: any, project: any, root: string, sha: string | null, state: string | null = null, suite: string | null = null, git: GitRunner = gitRun): Promise<any | null> {
   if (!sha && !state && !suite) return null;
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   // As the capture resolves it (captureStepRecord), the repository's file included.
   const command = effectiveVerifyCommand(project).command;
   if (!command) return null;
@@ -6102,7 +6419,7 @@ app.put("/prs/:repo/:number", asyncHandler(async (req: any, res: any) => {
 
 app.get("/token-events", asyncHandler(async (req: any, res: any) => {
   const { itemId, projectId, client, since, until, limit } = req.query as Record<string, string | undefined>;
-  const ALLOWED_CLIENTS = new Set(['claude-code', 'codex', 'gemini', 'cursor', 'opencode']);
+  const ALLOWED_CLIENTS = new Set<string>(TOKEN_CLIENTS);
   if (client && !ALLOWED_CLIENTS.has(client)) {
     return res.status(400).json({ error: `Invalid client '${client}'. Must be one of: ${[...ALLOWED_CLIENTS].join(', ')}` });
   }
@@ -6115,6 +6432,39 @@ app.get("/token-events", asyncHandler(async (req: any, res: any) => {
     limit: limitNum,
   });
   res.json(events);
+}));
+
+/**
+ * GH-394: a project's usage on no card over its last `days` local days
+ * (default 30), from this installation's own store: the total, by model, and
+ * per day. The board's project page reads it.
+ */
+app.get("/usage/no-card", asyncHandler(async (req: any, res: any) => {
+  const { projectId, days } = req.query as Record<string, unknown>;
+  if (typeof projectId !== 'string' || !projectId) return res.status(400).json({ error: 'projectId is required' });
+  const span = days === undefined ? 30 : Number(days);
+  if (!Number.isInteger(span) || span < 1 || span > 366) return res.status(400).json({ error: 'days must be a whole number from 1 to 366' });
+  const since = localMidnight(new Date(), span - 1).toISOString();
+  const byDay = await noCardUsageByDay(storage, { projectId, since });
+  const all = mergeUsage(byDay.map(d => d.usage));
+  res.json({
+    projectId,
+    days: span,
+    since,
+    total: all.total,
+    byModel: all.byModel,
+    byDay: byDay.map(d => ({ day: d.day, total: d.usage.total, byModel: d.usage.byModel })),
+  });
+}));
+
+/**
+ * GH-397: the price table this server prices turns with at ingestion, with
+ * when it was fetched, so the board prices older usage (turns with no stored
+ * price) from the same rates. No table yet: no prices.
+ */
+app.get("/usage/prices", asyncHandler(async (_req: any, res: any) => {
+  const table = usagePriceTable ? await usagePriceTable.get() : null;
+  res.json(table ?? { prices: [], fetchedAt: null });
 }));
 
 // ── Agent runs (orchestrated worker transcripts per item) ──────────────────
@@ -6154,6 +6504,43 @@ app.post("/active-work", asyncHandler(async (req: any, res: any) => {
   // From a sandbox, under its launch: the session id alone is the sandbox's word (review S3).
   const key = activeWorkKeyFor(sessionId, typeof req.airlockSession === 'string' ? req.airlockSession : undefined)!.key;
   writeActiveWork({ itemId: item.id, projectId: item.projectId }, key);
+  res.status(204).end();
+}));
+
+/**
+ * GH-389: the session-to-card journal token attribution reads. A session is on
+ * a card from the moment the gatekeeper authorizes it there (this route, sent
+ * by the CLI with the harness's own transcript session id) or it verifies the
+ * card (handleValidate below). Only clients whose session logs are ingested
+ * mean anything here; the id is a plain identifier, never a path.
+ */
+const SESSION_CARD_CLIENTS = new Set<string>(TOKEN_CLIENTS);
+const SESSION_CARD_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+/** Why a (client, session) pair cannot go in the journal, or null when it can. */
+function sessionCardError(client: unknown, sessionId: unknown): string | null {
+  if (typeof client !== 'string' || !SESSION_CARD_CLIENTS.has(client)) return `client must be one of: ${[...SESSION_CARD_CLIENTS].join(', ')}`;
+  if (typeof sessionId !== 'string' || !SESSION_CARD_ID.test(sessionId)) return 'sessionId must be 1-128 characters of letters, digits, _ . : -';
+  return null;
+}
+
+const recordSessionOnCard = (client: string, sessionId: string, item: { id: string; projectId: string }): Promise<void> =>
+  storage.recordSessionCard({ client, sessionId, itemId: item.id, projectId: item.projectId, at: new Date().toISOString() });
+
+app.post("/session-cards", asyncHandler(async (req: any, res: any) => {
+  // Only the CLI, which holds the internal token: without it, any web page
+  // could post a form here and move a session's usage onto another card
+  // (review finding). CORS does not stop a simple form POST.
+  if (req.headers['x-agenfk-internal'] !== VERIFY_TOKEN) {
+    return res.status(403).json({ error: 'Forbidden: /session-cards requires the internal token.' });
+  }
+  const { client, sessionId, itemId } = req.body || {};
+  const invalid = sessionCardError(client, sessionId);
+  if (invalid) return res.status(400).json({ error: invalid });
+  if (typeof itemId !== 'string' || !itemId) return res.status(400).json({ error: 'itemId is required' });
+  const item: any = await storage.getItem(itemId);
+  if (!item) return res.status(404).json({ error: `Item ${itemId} not found` });
+  await recordSessionOnCard(client, sessionId, item);
   res.status(204).end();
 }));
 
@@ -7410,6 +7797,13 @@ app.get("/items/:id", asyncHandler(async (req: any, res: any) => {
   res.json(withActiveRun(req.query.records === '1' ? item : listShape(item)));
 }));
 
+/** GH-411: a card's usage so far with its sub-cards', closed or not; the board shows it on an open parent. */
+app.get("/items/:id/usage", limitBoardRoutes, asyncHandler(async (req: any, res: any) => {
+  const usage = await computeItemUsage(storage, req.params.id);
+  if (!usage) return res.status(404).json({ error: "Item not found" });
+  res.json(usage);
+}));
+
 /**
  * 9569b4d7: the verify running on a card and the tail of what it printed, for
  * the board. No agent token: it is the project's own test output, which the
@@ -8230,7 +8624,15 @@ app.put("/items/:id", limitBoardRoutes, asyncHandler(async (req: any, res: any) 
   if (externalUrl !== undefined) updates.externalUrl = externalUrl;
 
   try {
-    const updated = await storage.updateItem(req.params.id, updates);
+    // GH-389: a status change saves its usage in the same write, if the card
+    // has not moved meanwhile (computing it can take seconds).
+    const putUsage = statusChanged
+      ? await prepareMoveUsage(req.params.id, currentItem.status, status, activeFlowForEvents!)
+      : NO_USAGE;
+    const updated = statusChanged
+      ? await saveMove(req.params.id, currentItem, updates, putUsage)
+      : await storage.updateItem(req.params.id, updates);
+    if (!updated) return res.status(409).json(movedMeanwhile(req.params.id, currentItem.status));
     // beae41a0/2ec08b41: a card that really moved is no longer held where it waited on a person - a save that
     // leaves the status alone, or a move refused above, keeps the wait.
     if (statusChanged && awaitingPerson.delete(req.params.id)) notifyVerifyRuns();
@@ -8277,19 +8679,11 @@ app.put("/items/:id", limitBoardRoutes, asyncHandler(async (req: any, res: any) 
         itemType: updated.type,
         flow_name: await resolveFlowName(updated.projectId),
       });
-      recordHubEvent({
-        type: 'step.transitioned',
-        projectId: updated.projectId,
-        itemId: updated.id,
-        // CGLAB-612: the PUT path is the ROLLBACK path, so its event carries the
-        // same stamp — a rollback between two steps of the revision is compliant.
-        payload: {
-          fromStatus: currentItem.status,
-          toStatus: status,
-          itemType: updated.type,
-          ...(activeFlowForEvents ? transitionStamp(currentItem.status, status, activeFlowForEvents) : {}),
-        },
-      });
+      // CGLAB-612: the PUT path is the ROLLBACK path, so its event carries the
+      // same stamp; GH-389: and it records the usage of the step it leaves. PUT
+      // can never reach a completion step (refused above), so no item.closed.
+      // activeFlowForEvents is set by the validation block under this same condition.
+      recordMoveEvents(updated, currentItem.status, status, activeFlowForEvents!, putUsage);
     } else {
       recordHubEvent({
         type: 'item.updated',
@@ -8948,7 +9342,7 @@ function deferredToCommand(flow: { steps: any[] }, status: string, project: any,
   // The EFFECTIVE command, not only the stored row: a project that declares
   // its verifyCommand in `.agenfk/project.json` must defer the suite to it too.
   const { command } = effectiveVerifyCommand(project);
-  return final && !project?.testReport && command ? ['suite-green'] : [];
+  return final && !effectiveTestReportOf(project) && command ? ['suite-green'] : [];
 }
 
 /**
@@ -9324,7 +9718,7 @@ export function ownCaptureGreenOf(capture: any, command: string, root: string | 
  * carry a state) and the report's command to BE the verify command.
  */
 async function closeGreenOnRecord(item: any, project: any, root: string | null | undefined, command: string, git: GitRunner = gitRun): Promise<{ green: any; state: string; sha: string | null } | null> {
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   if (!root || !setting || reportPathsOf(setting).length === 0) return null;
   if (effectiveVerifyCommand(project).command !== command) return null;
   // ONE read of the tree: the state matched and the state recorded must be the same content (review: an agent
@@ -9367,13 +9761,16 @@ const entryHoldDetailOf = (next: any) => next ? `${next.name} judges its tests a
 
 function captureOnLeave(flow: { steps: any[] }, status: string, project: any, deferToCommand: string[], opts: { personFirst?: boolean; holdOverridden?: boolean } = {}) {
   const sorted = sortedFlowSteps(flow as any);
-  const next = sorted[sorted.findIndex(st => st.name === status) + 1];
+  const index = sorted.findIndex(st => st.name === status);
+  const current = sorted[index];
+  const next = sorted[index + 1];
   const resolved = resolveStepChecks(flow.steps, status);
   const nextChecks = next ? resolveStepChecks(flow.steps, next.name) : [];
-  const nextNeedsPerTestEntry = !!next && needsEntryRecord(nextChecks.filter(c => c.severity === 'block'));
-  const entryHeld = !opts.personFirst && nextNeedsPerTestEntry && !project?.testReport && !opts.holdOverridden;
+  const lightweight = isLightweightEntryTransition(current, next);
+  const nextNeedsPerTestEntry = !!next && needsEntryRecord(nextChecks.filter(c => c.severity === 'block'), { lightweight });
+  const entryHeld = !opts.personFirst && nextNeedsPerTestEntry && !effectiveTestReportOf(project) && !opts.holdOverridden;
   const checks = resolved.filter(c => !deferToCommand.includes(c.id) && needsCapture([c])).map(c => c.id);
-  const entryBaseline = next && !entryHeld && needsEntryRecord(nextChecks) ? next.name as string : null;
+  const entryBaseline = next && !entryHeld && needsEntryRecord(nextChecks, { lightweight }) ? next.name as string : null;
   return { runs: !opts.personFirst && (checks.length > 0 || !!entryBaseline), checks, entryBaseline, entryHeld, nextNeedsPerTestEntry, next };
 }
 
@@ -9403,6 +9800,8 @@ export interface LeavePlan {
   refuses?: typeof NO_VERIFY_COMMAND | 'COMMAND_UNREADABLE' | 'DEFERRED_CHILD_UNMERGED' | 'NO_TREE';
   /** How a run may be smaller than the whole suite: 'affected-tests' (a related-tests command), 'reuse' (an unchanged tree's green). */
   narrowing: string[];
+  /** GH-438: true when the command is wrapped in `agenfk airlock exec` at execution time via project `testReport.sandbox`. */
+  sandboxed?: boolean;
   /** One line for the agent. */
   advice: string;
 }
@@ -9422,9 +9821,10 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
   const cap = midAnchor ? { ...judged, runs: false, checks: [] as string[], entryBaseline: null, entryHeld: false } : judged;
   // A mid-flow anchor skips the whole gate block - the person-first wait included.
   const waiting = midAnchor ? false : await waitsOnPerson(item, flow, project);
+  const testReport = effectiveTestReportOf(project);
   const verifyCommand: string | undefined = finalVerifyCommandOf(project);
   // As the capture resolves it (captureStepRecord): the report's command, else the verify command.
-  const captureCommand: string | undefined = project?.testReport?.command ?? verifyCommand;
+  const captureCommand: string | undefined = testReport?.command ?? verifyCommand;
   // On the move a verify command gates (the final step, a boundary), it runs unless the suite is deferred to the parent.
   const gateCommand = final && !toParent ? verifyCommand : undefined;
   const runs: LeavePlan['runs'] = cap.runs ? 'suite' : gateCommand ? 'verify-command' : 'nothing';
@@ -9432,7 +9832,7 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
   // Only on the move that ENDS the flow (a mid-flow boundary runs the command after), with a report the capture
   // is fenced by (no report, no state to hold the green to), and no command check running after the capture.
   const closesOnCapture = cap.runs && !!gateCommand && gateCommand === captureCommand && leavingEndsFlow(sorted as any, index)
-    && !!project?.testReport && reportPathsOf(project.testReport).length > 0 && !stepHasCommandChecks(flow, step)
+    && !!testReport && reportPathsOf(testReport).length > 0 && !stepHasCommandChecks(flow, step)
     // GH-291: as the close (own-capture reuse is refused there): a root card in receipts mode runs the command after.
     && !freshRootClose(item, project);
   const thenCommand = cap.runs && gateCommand && !closesOnCapture ? gateCommand : undefined;
@@ -9443,7 +9843,11 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
   // A repository command holding hidden characters is refused before it runs (#260) - at the close (before
   // the gate), and in a capture whose suite IS the file's command - so ahead of NO_TREE, and nothing runs.
   const effective = effectiveVerifyCommand(project);
-  const captureUnreadable = cap.runs && effective.fromFile && !!effective.command && !!unreadableFileVerify(project, effective.command);
+  const captureUnreadable = cap.runs && effective.fromFile && !!effective.command && (
+    !!unreadableFileCommand({ key: effective.commandKey ?? 'verifyCommand', command: effective.command })
+    || (effective.commandKey === 'testReport.command' && typeof testReport?.relatedCommand === 'string'
+      && !!unreadableFileCommand({ key: 'testReport.relatedCommand', command: testReport.relatedCommand }))
+  );
   // 7ddeaf7c: the close a deferred child's unmerged work holds back, as the verify refuses it.
   const unmerged = final && !toParent && item.id ? await unmergedDeferredWork(item, project) : [];
   const refuses: LeavePlan['refuses'] = final && !toParent && !verifyCommand ? NO_VERIFY_COMMAND
@@ -9452,7 +9856,7 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
     : !root && (cap.checks.length > 0 || (!!cap.entryBaseline && cap.nextNeedsPerTestEntry)) ? 'NO_TREE' : undefined;
   const role = (sorted[index] as any)?.role;
   const narrowing = runs === 'nothing' ? [] : [
-    ...(runs === 'suite' && project?.testReport?.relatedCommand && !['testing', 'refactoring'].includes(role) ? ['affected-tests'] : []),
+    ...(runs === 'suite' && testReport?.relatedCommand && !['testing', 'refactoring'].includes(role) ? ['affected-tests'] : []),
     'reuse',
   ];
   const held = cap.entryHeld ? `${next?.name} judges its tests against per-test results recorded as the card enters it, and this project records none (set a test report)` : undefined;
@@ -9487,6 +9891,7 @@ async function leavePlanFor(item: any, flow: { steps: any[]; verifyAt?: unknown;
     ...(closesOnCapture ? { closesOnCapture: true } : {}),
     ...(toParent ? { deferredTo: { id: toParent.id, title: toParent.title } } : {}),
     waitsOnPerson: waiting, ...(held ? { held } : {}), ...(refuses ? { refuses } : {}), narrowing,
+    ...(runs !== 'nothing' && testReport?.sandbox ? { sandboxed: true } : {}),
     advice: parts.join(' '),
   };
 }
@@ -9545,7 +9950,7 @@ async function predictLeave(item: any, plan: LeavePlan, flow: { steps: any[] }, 
   }
   // The capture leg. With no tree there is nothing to diff or reuse against (and the tree readers need one).
   let capture: Omit<LeavePrediction, 'advice' | 'command'> & { said: string };
-  const setting: TestReportSetting | undefined = project?.testReport;
+  const setting: TestReportSetting | undefined = effectiveTestReportOf(project);
   if (!root) capture = { mode: 'full', said: 'would try to run the suite with no tree to run it in (its result cannot be used)' };
   else {
   const entry = setting ? await entryCaptureOf(item, sorted, index) : null;
@@ -9832,8 +10237,9 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
     // beae41a0: the suite is done; what follows (command checks, fetches) is the step's checks again.
     setRunPhase(run, { state: 'checking' });
     // a36047ea: a whole run that only code changes caused, in a project that could have run fewer.
-    if (capture && !capture.lazy && !capture.reusedFrom && lazyOver && project?.testReport && project.projectRoot) {
-      const hint = relatedHint(capture.root ?? project.projectRoot, project.testReport, lazyOver, git);
+    const effectiveReport = effectiveTestReportOf(project);
+    if (capture && !capture.lazy && !capture.reusedFrom && lazyOver && effectiveReport && project?.projectRoot) {
+      const hint = relatedHint(capture.root ?? project.projectRoot, effectiveReport, lazyOver, git);
       if (hint) capture = { ...capture, relatedHint: hint };
     }
   }
@@ -9851,7 +10257,8 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
     produced[r.name] = r.name === 'authoredTests' ? (expandAuthored(r) ?? { unreadable: true }) : r.value;
   }
 
-  const reportPath = reportPathsOf(project?.testReport)[0] ?? null;
+  const activeTestReport = effectiveTestReportOf(project);
+  const reportPath = reportPathsOf(activeTestReport)[0] ?? null;
   // People's approvals and overrides of THIS step (CGLAB-382); a rollback over it dropped older ones.
   const here = records.filter(r => r?.step === item.status);
   const approvals = approvalsAt({ stepRecords: here }, item.status);
@@ -9883,12 +10290,12 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
     ...(agentReports ? { agentReports } : {}),
     review,
     root,
-    git: args => git.run(args),
+    git: (args, opts) => git.run(args, opts),
     item,
     cardBranch: await branchOfCard(item),
     cardKeys: await keysOfCard(item),
-    testPaths: Array.isArray(project?.testReport?.surface) ? project.testReport.surface : [],
-    ignoredPaths: reportPath && root ? reportsOwned(root, project?.testReport, git) : [],
+    testPaths: Array.isArray(activeTestReport?.surface) ? activeTestReport.surface : [],
+    ignoredPaths: reportPath && root ? reportsOwned(root, activeTestReport, git) : [],
     // aa98ccf4: a dirty tree shared with live cards warns instead of blocking.
     ...(resolved.some(c => c.applicable && c.id === 'tree-clean') && root ? { liveTreeMates: await liveTreeMatesOf(item, root, project?.projectRoot, new Set(((flow as any)?.steps ?? []).filter((st: any) => st?.isAnchor || st?.isSpecial).map((st: any) => String(st.name).toUpperCase()))) } : {}),
     deferToCommand,
@@ -9956,7 +10363,7 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
    * verifying again records a baseline its next step can use.
    */
   // Only for checks that would BLOCK there: a warn-only one never held a card (review).
-  if (!opts?.personFirst && next && nextNeedsPerTestEntry && !project?.testReport
+  if (!opts?.personFirst && next && nextNeedsPerTestEntry && !activeTestReport
     && (capture ? capture.available === false && !capture.parseError : !captureError)) {
     const detail = entryHoldDetail;
     // A person can still pass it with a reason (a runner that cannot write a report): no card is stranded.
@@ -9975,7 +10382,7 @@ async function runStepGate(item: any, flow: { steps: any[] }, root: string | nul
    * where fixing the cause and verifying again records one.
    */
   const unusableEntry = capture ? capture.available === false && !!capture.parseError : !!captureError;
-  if (!opts?.personFirst && next && nextNeedsPerTestEntry && project?.testReport && unusableEntry) {
+  if (!opts?.personFirst && next && nextNeedsPerTestEntry && activeTestReport && unusableEntry) {
     const why = capture?.parseError ?? captureError;
     const detail = `${next.name} judges its tests against the per-test results recorded as the card enters it, and this run's could not be used: ${why}. Fix that and verify again.`;
     // Only an override given against THIS verdict lifts it (d26832d6 review): one
@@ -10114,6 +10521,8 @@ function runRecorder(run: ValidateRun) {
 }
 
 async function handleValidateProgress(itemId: string, command: string | undefined, res: any, evidence?: string, asyncRun?: ValidateRun, opts?: { gate?: StepGate; run?: ValidateRun; actor?: ReturnType<typeof parseActor>; agentReports?: Record<string, AgentReport>; answers?: Record<string, string>; joined?: boolean; git?: GitMemo }) {
+  // GH-389: the usage of the step this verify moved the card out of, for its reply.
+  let movedUsage: MoveUsage | null = null;
   /*
    * GH #312: this verify's git memo - a read-only query asked again within one epoch is answered
    * from its first answer, never across requests (a continuation of this same verify passes it on).
@@ -10266,10 +10675,12 @@ async function handleValidateProgress(itemId: string, command: string | undefine
       const waiting = await runStepGate(item, activeFlow, effectiveRoot ?? null, opts?.actor, opts?.agentReports, { personFirst: true, answers: opts?.answers, git: vgit });
       if (waiting.blocked) return refuseOnChecks(res, item, waiting);
     }
-    const nextName = sorted[currentFlowStep.index + 1]?.name;
+    const nextStep = sorted[currentFlowStep.index + 1];
+    const nextName = nextStep?.name;
+    const lightweight = isLightweightEntryTransition(currentFlowStep.step, nextStep);
     const deferred = deferredToCommand(activeFlow, item.status, project);
     const slow = needsCapture(resolveStepChecks(activeFlow.steps, item.status).filter(c => !deferred.includes(c.id)))
-      || (!!nextName && needsEntryRecord(resolveStepChecks(activeFlow.steps, nextName)))
+      || (!!nextName && needsEntryRecord(resolveStepChecks(activeFlow.steps, nextName), { lightweight }))
       // A fetch may take seconds: never inside the request either (1049ce52 review).
       || resolveStepChecks(activeFlow.steps, item.status).some(c => c.applicable && needsNetwork(c))
       // A command check may run for minutes: never inside the request (efcacdeb).
@@ -10389,8 +10800,10 @@ async function handleValidateProgress(itemId: string, command: string | undefine
     const leftTodo = await commitOnLeave(res);
     if (leftTodo.refused) return;
     res = leftTodo.res;
-    const movedToCoding = await storage.updateItem(itemId, { status: codingStep.name as Status, stepRecords: withExitRecord(), comments: [...(item.comments || []), comment] } as any);
-    recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, codingStep.name, activeFlow);
+    const moveUsage = await prepareMoveUsage(itemId, item.status, codingStep.name, activeFlow);
+    const movedToCoding = await saveMove(itemId, item, { status: codingStep.name as Status, stepRecords: withExitRecord(), comments: [...(item.comments || []), comment] } as any, moveUsage);
+    if (!movedToCoding) return res.status(409).json(movedMeanwhile(itemId, item.status));
+    movedUsage = recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, codingStep.name, activeFlow, moveUsage);
     // Entering the first working step is where a worktree earns its keep.
     await ensureWorktreeForItem(movedToCoding, true);
     io.emit('items_updated');
@@ -10398,7 +10811,7 @@ async function handleValidateProgress(itemId: string, command: string | undefine
     const codingCommitNote = commitOnLeaveNote(codingStep.name, stepCommitsOnLeave(sorted as any, codingStep.name));
     const mandatoryNote = (codingStepCriteria ? criteriaBanner(codingStep.name, codingStepCriteria) : '') + (codingCommitNote ? `\n\n${codingCommitNote}` : '');
     const leave = await nextLeaveNote(itemId);
-    return res.json({ status: codingStep.name, message: `✅ Validation Passed!\n\nItem moved to ${codingStep.name}.${mandatoryNote}${leave.text}${nowOn(codingStep.name)}`, ...leave.field });
+    return res.json({ status: codingStep.name, message: `✅ Validation Passed!\n\nItem moved to ${codingStep.name}.${mandatoryNote}${leave.text}${usageNote(movedUsage)}${nowOn(codingStep.name)}`, ...leave.field });
   }
 
   const nextStep = sorted[currentFlowStep.index + 1];
@@ -10620,15 +11033,17 @@ async function handleValidateProgress(itemId: string, command: string | undefine
       if (left2.length) return res.status(422).json(deferredUncommittedRefusal(item, childRoot!, left2));
     }
     // The marker the roll-up reads: this parent owes a suite run, whatever its flow says later.
-    const updated = await storage.updateItem(itemId, { status: nextStatus, stepRecords: withExitRecord(), comments: [...(item.comments || []), comment], suiteDeferredTo: deferTo.id, ...(crossed ? { suiteDeferredCommit: crossed } : {}), ...(isExitStep ? { failureCount: 0 } : {}) } as any);
-    recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow);
+    const moveUsage = await prepareMoveUsage(itemId, item.status, nextStatus, activeFlow);
+    const updated = await saveMove(itemId, item, { status: nextStatus, stepRecords: withExitRecord(), comments: [...(item.comments || []), comment], suiteDeferredTo: deferTo.id, ...(crossed ? { suiteDeferredCommit: crossed } : {}), ...(isExitStep ? { failureCount: 0 } : {}) } as any, moveUsage);
+    if (!updated) return res.status(409).json(movedMeanwhile(itemId, item.status));
+    movedUsage = recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow, moveUsage);
     io.emit('items_updated');
     if (updated.parentId) await syncParentStatus(updated.parentId, { released: await landedFinished(updated) });
     if (!crossTree && commits) gitResult = await autoGitCommit(updated, (project as any)?.projectRoot);
     const crossNote = crossed
       ? `\n\nThis card's work is in another worktree (${crossed.branch ? `branch ${crossed.branch}, ` : ''}commit ${crossed.sha.substring(0, 12)}): the parent's verify is refused until that commit is merged into the parent's branch (a merge - a squash or a rebase makes new commits, which do not count).`
       : '';
-    return res.json({ status: nextStatus, message: `✅ Validation Passed (suite deferred to the parent)!\n\n${note}${crossNote}\nItem moved to ${nextStatus}.${describePush(gitResult)}${nowOn(nextStatus)}` });
+    return res.json({ status: nextStatus, message: `✅ Validation Passed (suite deferred to the parent)!\n\n${note}${crossNote}\nItem moved to ${nextStatus}.${describePush(gitResult)}${usageNote(movedUsage)}${nowOn(nextStatus)}` });
   }
 
   if (isFinalStep && !resolvedCommand) {
@@ -10653,9 +11068,11 @@ async function handleValidateProgress(itemId: string, command: string | undefine
     const comment = { id: uuidv4(), author: 'ValidateTool', content: `### Validation PASSED (${how.how})\n\n${how.note}`, timestamp: new Date() };
     const testId = uuidv4();
     const updates: any = { status: nextStatus, stepRecords: withExitRecord(), comments: [...(item.comments || []), comment], tests: [...testRecords(item.tests), { id: testId, command: resolvedCommand, output: how.recordOutput, status: 'PASSED', executedAt: new Date(), ...how.green }], ...(isExitStep ? { failureCount: 0 } : {}) };
-    const updated = await storage.updateItem(itemId, updates);
+    const moveUsage = await prepareMoveUsage(itemId, item.status, nextStatus, activeFlow);
+    const updated = await saveMove(itemId, item, updates, moveUsage);
+    if (!updated) return r1.status(409).json(movedMeanwhile(itemId, item.status));
     io.emit('items_updated');
-    recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow);
+    movedUsage = recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow, moveUsage);
     if (updated.parentId) await syncParentStatus(updated.parentId, { released: await landedFinished(updated) });
     // Awaited, unlike before: the response describes what the commit did,
     // so it cannot be written before the commit has been attempted. No
@@ -10683,7 +11100,7 @@ async function handleValidateProgress(itemId: string, command: string | undefine
     // The hub counts passes: a close on a green in hand is one (the green's source is in the payload).
     recordHubEvent({ type: 'validate.passed', projectId: item.projectId, itemId, payload: { fromStatus: item.status, toStatus: nextStatus, command: resolvedCommand, via: how.output } });
     recordHubEvent({ type: 'test.logged', projectId: item.projectId, itemId, payload: { command: resolvedCommand, status: 'PASSED', testId, via: how.output } });
-    return r1.json({ status: nextStatus, message: `✅ Validation Passed (${how.how})!\n\nItem moved to ${nextStatus}.${describePush(gitResult)}${nowOn(nextStatus)}`, output: how.output });
+    return r1.json({ status: nextStatus, message: `✅ Validation Passed (${how.how})!\n\nItem moved to ${nextStatus}.${describePush(gitResult)}${usageNote(movedUsage)}${nowOn(nextStatus)}`, output: how.output });
   };
 
   // ── This move's own capture (36c5ca25) ───────────────────────────────────
@@ -10772,15 +11189,17 @@ async function handleValidateProgress(itemId: string, command: string | undefine
         const left = await commitOnLeave(res);
         if (left.refused) return;
         res = left.res;
-        const updated = await storage.updateItem(itemId, { status: nextStatus, stepRecords: withExitRecord(), comments: [...(item.comments || []), sibComment], ...(isExitStep ? { failureCount: 0 } : {}) } as any);
-        recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow);
+        const moveUsage = await prepareMoveUsage(itemId, item.status, nextStatus, activeFlow);
+        const updated = await saveMove(itemId, item, { status: nextStatus, stepRecords: withExitRecord(), comments: [...(item.comments || []), sibComment], ...(isExitStep ? { failureCount: 0 } : {}) } as any, moveUsage);
+        if (!updated) return res.status(409).json(movedMeanwhile(itemId, item.status));
+        movedUsage = recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow, moveUsage);
         // Sibling propagation moves the item into a working step exactly like
         // a verify does. It is the same transition; only the reason differs.
         await ensureWorktreeForItem(updated, true);
         io.emit('items_updated');
         if (updated.parentId) await syncParentStatus(updated.parentId, { released: await landedFinished(updated) });
         const leave = await nextLeaveNote(itemId);
-        return res.json({ status: nextStatus, message: `✅ Validation Passed!\n\nItem moved to ${nextStatus}. ${ahead}${mandatoryInstructions}${leave.text}${nowOn(nextStatus)}`, output: 'Sibling propagation', ...leave.field });
+        return res.json({ status: nextStatus, message: `✅ Validation Passed!\n\nItem moved to ${nextStatus}. ${ahead}${mandatoryInstructions}${leave.text}${usageNote(movedUsage)}${nowOn(nextStatus)}`, output: 'Sibling propagation', ...leave.field });
       }
     }
   }
@@ -10812,13 +11231,15 @@ async function handleValidateProgress(itemId: string, command: string | undefine
     const left = await commitOnLeave(res);
     if (left.refused) return;
     res = left.res;
-    const updated = await storage.updateItem(itemId, { status: nextStatus, stepRecords: withExitRecord(), comments: [...(item.comments || []), comment] } as any);
-    recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow);
+    const moveUsage = await prepareMoveUsage(itemId, item.status, nextStatus, activeFlow);
+    const updated = await saveMove(itemId, item, { status: nextStatus, stepRecords: withExitRecord(), comments: [...(item.comments || []), comment] } as any, moveUsage);
+    if (!updated) return res.status(409).json(movedMeanwhile(itemId, item.status));
+    movedUsage = recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow, moveUsage);
     await ensureWorktreeForItem(updated, true);
     io.emit('items_updated');
     if (updated.parentId) await syncParentStatus(updated.parentId, { released: await landedFinished(updated) });
     const leave = await nextLeaveNote(itemId);
-    return res.json({ status: nextStatus, message: `✅ Validation Passed!\n\nItem moved to ${nextStatus}.${mandatoryInstructions}${leave.text}${nowOn(nextStatus)}`, ...leave.field });
+    return res.json({ status: nextStatus, message: `✅ Validation Passed!\n\nItem moved to ${nextStatus}.${mandatoryInstructions}${leave.text}${usageNote(movedUsage)}${nowOn(nextStatus)}`, ...leave.field });
   }
 
   // See above: declining beats committing somewhere plausible.
@@ -10885,9 +11306,18 @@ async function handleValidateProgress(itemId: string, command: string | undefine
   // occurrence with no recovery short of a restart. capture.end() is idempotent
   // and owns the close.
   let settledCapture: CapturedOutput | null = null;
-  // SX-3: in the Airlock sandbox when an Airlock sandbox touched this card's tree and the policy enforces.
-  const airlockRun = await airlockCommandFor(airlockRunDeps, itemId, resolvedCommand, runRoot ?? process.cwd());
-  if (airlockRun.sandboxed) capture.note('[agenfk] An Airlock sandbox touched this card, so this command runs in the Airlock sandbox (agenfk airlock exec).\n');
+  // SX-3 / GH-438: in the Airlock sandbox when project testReport.sandbox is enabled,
+  // or when an Airlock sandbox touched this card's tree and the policy enforces.
+  const forceSandbox = effectiveTestReportOf(project)?.sandbox === true;
+  const airlockRun = await airlockCommandFor(airlockRunDeps, itemId, resolvedCommand, runRoot ?? process.cwd(), {
+    forceSandbox,
+    projectId: item.projectId,
+  });
+  if (airlockRun.sandboxed) {
+    capture.note(forceSandbox
+      ? '[agenfk] Project testReport.sandbox is enabled, so this command runs in the Airlock sandbox (agenfk airlock exec).\n'
+      : '[agenfk] An Airlock sandbox touched this card, so this command runs in the Airlock sandbox (agenfk airlock exec).\n');
+  }
   const { captured, code, timedOut, signal, spawnError } = await (async () => {
    try {
     return await new Promise<{
@@ -11006,10 +11436,12 @@ async function handleValidateProgress(itemId: string, command: string | undefine
         // it started from.
         updates.tests = [...testRecords(item.tests), { id: testId, command: resolvedCommand, output: preview, status: 'PASSED', executedAt: new Date() }];
       }
-      const updated = await storage.updateItem(itemId, updates);
+      const moveUsage = await prepareMoveUsage(itemId, item.status, nextStatus, activeFlow);
+      const updated = await saveMove(itemId, item, updates, moveUsage);
+      if (!updated) return res2.status(409).json(movedMeanwhile(itemId, item.status));
       io.emit('items_updated');
       // Before the roll-up: the child's move is recorded ahead of the parent's.
-      recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow);
+      movedUsage = recordMoveEvents({ id: itemId, projectId: item.projectId, type: item.type }, item.status, nextStatus, activeFlow, moveUsage);
       if (updated.parentId) await syncParentStatus(updated.parentId, { released: await landedFinished(updated) });
       // HEAD just before our own close commit. If it moved during the run,
       // another agent landed work this green never covered, so no commit is
@@ -11156,7 +11588,7 @@ async function handleValidateProgress(itemId: string, command: string | undefine
       payload: { command: resolvedCommand, status: 'PASSED', testId },
     });
     const leave = await nextLeaveNote(itemId);
-    return res2.json({ status: nextStatus, message: `✅ Validation Passed!\n\nCommand: \`${resolvedCommand}\`\nItem moved to ${nextStatus}.${mandatoryInstructions}${describePush(gitResult)}${leave.text}${nowOn(nextStatus)}`, output: preview, ...leave.field });
+    return res2.json({ status: nextStatus, message: `✅ Validation Passed!\n\nCommand: \`${resolvedCommand}\`\nItem moved to ${nextStatus}.${mandatoryInstructions}${describePush(gitResult)}${leave.text}${usageNote(movedUsage)}${nowOn(nextStatus)}`, output: preview, ...leave.field });
   } else {
     const updates: any = { status: failureStatus, comments };
     // Same positional predicate as the PASSED record above: a red final gate on
@@ -11637,6 +12069,11 @@ app.post("/items/:id/validate", limitExpensive, asyncHandler(async (req: any, re
   const parsedAnswers = parseCheckAnswers(req.body.checkAnswers);
   if ('error' in parsedAnswers) return res.status(400).json({ error: parsedAnswers.error });
   const answers = parsedAnswers.answers;
+  // GH-389: the session verifying the card is working on it.
+  if (validatedItem) {
+    const caller = parseActor(req.body.actor);
+    if (caller && !sessionCardError(caller.client, caller.sessionId)) await recordSessionOnCard(caller.client, caller.sessionId, validatedItem);
+  }
   const asyncMode = req.body.async === true || req.body.async === 'true';
   // cf6941e0: a new verify of the card ends its wait on a person; a refusal held by one sets it again.
   if (awaitingPerson.delete(req.params.id)) notifyVerifyRuns();
@@ -13374,7 +13811,7 @@ export const API_PATH_PREFIXES = [
   // fails. A guard test in serve-ui.test.ts catches exactly this.
   '/herdr',
   '/api', '/version', '/db', '/backup', '/projects', '/flows', '/prs',
-  '/token-events', '/registry', '/items', '/internal', '/jira', '/github',
+  '/token-events', '/usage', '/session-cards', '/registry', '/items', '/internal', '/jira', '/github',
   '/releases', '/agent-runs', '/active-work', '/settings', '/terminal-sessions', '/socket.io', '/webauthn', '/verify-runs',
   // `/decompositions` reviews a proposed tree and writes nothing. Same trap as
   // `/herdr`: without the prefix the desktop answers it with index.html and a

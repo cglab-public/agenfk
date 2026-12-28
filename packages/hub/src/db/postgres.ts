@@ -58,7 +58,8 @@ const SCHEMA_PG = `
     external_id TEXT,
     reporting_version TEXT,
     payload TEXT NOT NULL,
-    child_hub_id TEXT
+    child_hub_id TEXT,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_events_org_time ON events(org_id, occurred_at);
   CREATE INDEX IF NOT EXISTS idx_events_user_time ON events(org_id, user_key, occurred_at);
@@ -174,7 +175,8 @@ const SCHEMA_PG = `
     detached_by_email TEXT,
     release_requested_at TIMESTAMPTZ,
     release_reason TEXT,
-    identity_policy TEXT
+    identity_person TEXT,
+    identity_installation TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_child_hubs_org ON child_hubs(org_id);
 
@@ -337,7 +339,8 @@ const SCHEMA_PG = `
     registry_branch TEXT NOT NULL DEFAULT 'main',
     registry_token_enc TEXT,
     registry_copied_at TIMESTAMPTZ,
-    identity_policy TEXT,
+    identity_person TEXT,
+    identity_installation TEXT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
 
@@ -764,7 +767,8 @@ const SCHEMA_PG = `
     not_reusable_reason TEXT,
     report_gz_b64 TEXT,
     report_bytes INTEGER,
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_receipts_repo
     ON receipts(org_id, remote_url, kind, content_tree);
@@ -786,6 +790,20 @@ const SCHEMA_PG = `
     revoked_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_ci_tokens_org ON ci_tokens(org_id);
+
+  -- Scoped service tokens (GH-432 / GH-433). Mirrors SQLite DDL above.
+  CREATE TABLE IF NOT EXISTS service_tokens (
+    token_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL,
+    created_by_email TEXT,
+    revoked_at TEXT,
+    expires_at TEXT,
+    last_used_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_service_tokens_org ON service_tokens(org_id);
 `;
 
 /**
@@ -904,6 +922,73 @@ export async function backfillPrEventRemoteUrls(adapter: HubDb): Promise<void> {
   }
 }
 
+/**
+ * An index on the events ingestion table, built so it never blocks ingest
+ * and never fails boot.
+ *
+ * - CONCURRENTLY, and NOT inside SCHEMA_PG: that batch is one multi-statement
+ *   simple query, which Postgres wraps in an implicit transaction, where a
+ *   plain CREATE INDEX would hold a SHARE lock on events - blocking every
+ *   insert - until the batch commits. Each standalone exec() is its own
+ *   implicit transaction, where CONCURRENTLY is legal.
+ * - A failed concurrent build leaves an INVALID index that the planner never
+ *   uses, and IF NOT EXISTS matches it by name, so it would stay forever: an
+ *   invalid one is dropped (concurrently) and built again.
+ * - Any failure is logged and boot goes on (the reads work, only slower).
+ */
+export async function ensureEventsIndexConcurrently(adapter: Pick<HubDb, 'all' | 'exec'>, name: string, spec: string): Promise<void> {
+  // The index of that name ON events in the schema the unqualified DDL below
+  // resolves to - not a namesake elsewhere.
+  let rows: Array<{ indisvalid: boolean }> | null = null;
+  try {
+    rows = await adapter.all<{ indisvalid: boolean }>(
+      `SELECT i.indisvalid FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_class t ON t.oid = i.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relname = ? AND t.relname = 'events' AND n.nspname = current_schema()`, [name],
+    );
+  } catch (e) {
+    console.warn(`[hub] ${name}: could not read the index catalog, building anyway:`, (e as Error)?.message);
+  }
+  if (rows && rows.length > 0 && rows[0].indisvalid) return;
+  if (rows && rows.length > 0) {
+    try {
+      await adapter.exec(`DROP INDEX CONCURRENTLY IF EXISTS ${name}`);
+    } catch (e) {
+      console.warn(`[hub] ${name} is INVALID (a failed build) and could not be dropped; queries will not use it until it is:`, (e as Error)?.message);
+      return;
+    }
+  }
+  try {
+    await adapter.exec(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON ${spec}`);
+  } catch (e) {
+    console.warn(`[hub] ${name} build skipped:`, (e as Error)?.message);
+  }
+}
+
+/**
+ * Per-field identity coding (GH-395) on child_hubs and org_settings. See the
+ * SQLite block: deployed hubs already have both tables, so the columns only
+ * ever arrive through an ALTER, and an existing binary `pseudonymize` is
+ * reset to as written rather than carried over. Exported so a test can run it
+ * against a pg-mem database shaped like a deployed hub; bootstrap runs it on
+ * every boot, where it changes nothing after the first.
+ */
+export async function migrateIdentityCodingColumns(adapter: Pick<HubDb, 'all' | 'exec'>): Promise<void> {
+  for (const table of ['child_hubs', 'org_settings']) {
+    const cols = await adapter.all<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = '${table}'`,
+    );
+    const have = new Set(cols.map(c => c.column_name));
+    if (have.size === 0) continue;
+    for (const col of ['identity_person', 'identity_installation']) {
+      if (!have.has(col)) await adapter.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} TEXT`);
+    }
+    if (have.has('identity_policy')) await adapter.exec(`UPDATE ${table} SET identity_policy = NULL WHERE identity_policy IS NOT NULL`);
+  }
+}
+
 async function bootstrap(adapter: HubDb): Promise<void> {
   await adapter.exec(SCHEMA_PG);
   await adapter.exec("DELETE FROM events WHERE type = 'tokens.logged'");
@@ -950,6 +1035,9 @@ async function bootstrap(adapter: HubDb): Promise<void> {
     ['airlock_learning_reports', 'upload_hits', 'upload_hits INTEGER NOT NULL DEFAULT 0'],
     // What the installation's import knew of a host (2026-11-02).
     ['airlock_learning_reports', 'context_json', 'context_json TEXT'],
+    // GH-433: actor_kind discriminator ('human' | 'automation' | 'factory').
+    ['events', 'actor_kind', "actor_kind TEXT NOT NULL DEFAULT 'human'"],
+    ['receipts', 'actor_kind', "actor_kind TEXT NOT NULL DEFAULT 'human'"],
   ] as const) {
     // Scope the probe to `public`. information_schema.columns spans every
     // schema the role can see, so an unrelated application's `users.name`
@@ -1002,21 +1090,7 @@ async function bootstrap(adapter: HubDb): Promise<void> {
   await adapter.exec("DROP INDEX IF EXISTS idx_events_org_child_time");
   await adapter.exec("CREATE INDEX IF NOT EXISTS idx_events_org_childnorm_time ON events(org_id, COALESCE(child_hub_id, ''), occurred_at)");
 
-  // child_hubs.identity_policy + org_settings.identity_policy — CGLAB-184.
-  // See the SQLite block: deployed hubs already have both tables, so the
-  // column only ever arrives through an ALTER.
-  const chCols = await adapter.all<{ column_name: string }>(
-    "SELECT column_name FROM information_schema.columns WHERE table_name = 'child_hubs'"
-  );
-  if (chCols.length > 0 && !new Set(chCols.map(c => c.column_name)).has('identity_policy')) {
-    await adapter.exec("ALTER TABLE child_hubs ADD COLUMN identity_policy TEXT");
-  }
-  const osCols = await adapter.all<{ column_name: string }>(
-    "SELECT column_name FROM information_schema.columns WHERE table_name = 'org_settings'"
-  );
-  if (osCols.length > 0 && !new Set(osCols.map(c => c.column_name)).has('identity_policy')) {
-    await adapter.exec("ALTER TABLE org_settings ADD COLUMN identity_policy TEXT");
-  }
+  await migrateIdentityCodingColumns(adapter);
 
   const rdCols = await adapter.all<{ column_name: string }>(
     `SELECT column_name FROM information_schema.columns WHERE table_name = 'rollups_daily'`
@@ -1039,18 +1113,12 @@ async function bootstrap(adapter: HubDb): Promise<void> {
   await adapter.exec("CREATE INDEX IF NOT EXISTS idx_rollups_org_day_user ON rollups_daily(org_id, day, user_key)");
 
   // BUG ab9b39d3: backs the Admin -> Flows lookup of the latest remote_url per
-  // project. CONCURRENTLY, and deliberately NOT inside SCHEMA_PG: that batch is
-  // one multi-statement simple query, so Postgres wraps it in an implicit
-  // transaction, and a plain CREATE INDEX there would hold a SHARE lock on the
-  // events ingestion table — blocking every insert — until the whole batch
-  // commits. Each standalone exec() is its own implicit transaction, where
-  // CONCURRENTLY is legal. A failed concurrent build leaves an INVALID index
-  // that is simply rebuilt on the next boot, so don't fail boot over it.
-  try {
-    await adapter.exec("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_org_project_time ON events(org_id, project_id, occurred_at)");
-  } catch (e) {
-    console.warn('[hub] idx_events_org_project_time build skipped:', (e as Error)?.message);
-  }
+  // project. GH-389 (BUG 0a4eb1d6): a card's steps and closes, by card, for the
+  // usage overview. Both on the events ingestion table, so built CONCURRENTLY:
+  // see ensureEventsIndexConcurrently.
+  await ensureEventsIndexConcurrently(adapter, 'idx_events_org_project_time', 'events(org_id, project_id, occurred_at)');
+  await ensureEventsIndexConcurrently(adapter, 'idx_events_org_item_type', 'events(org_id, item_id, type)');
+  await ensureEventsIndexConcurrently(adapter, 'idx_events_org_actor_kind', 'events(org_id, actor_kind, occurred_at)');
 
   // Canonicalise events.remote_url so the projects filter in the hub UI
   // doesn't show duplicates for repos expressed as ssh / https / with-or-
@@ -1135,6 +1203,15 @@ async function bootstrap(adapter: HubDb): Promise<void> {
     await adapter.exec("ALTER TABLE flows ADD COLUMN org_available INTEGER NOT NULL DEFAULT 0");
     // One-time backfill: the flow currently set as org default is implicitly available.
     await adapter.exec("UPDATE flows SET org_available = 1 WHERE id IN (SELECT flow_id FROM flow_assignments WHERE scope = 'org')");
+  }
+
+  // service_tokens.expires_at / last_used_at — tokens an admin manages (GH-432).
+  const stCols = await adapter.all<{ column_name: string }>(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='service_tokens'",
+  );
+  const stHave = new Set(stCols.map(c => c.column_name));
+  for (const col of ['expires_at', 'last_used_at']) {
+    if (!stHave.has(col)) await adapter.exec(`ALTER TABLE service_tokens ADD COLUMN ${col} TEXT`);
   }
 
   // repo_settings.producer_mode — RFC-002 Amendment 1 (GH #289). See the

@@ -86,6 +86,7 @@ function selector(raw: unknown): ModelSelector | null {
 function override(raw: unknown): AirlockProjectOverride | null {
   if (!isObject(raw)) return null;
   const out: AirlockProjectOverride = {};
+  if (raw.mode === 'enforce') out.mode = 'enforce';
   if (isObject(raw.hosts)) {
     const hosts = hostLists(raw.hosts);
     if (hasHosts(hosts)) out.hosts = hosts;
@@ -98,7 +99,7 @@ function override(raw: unknown): AirlockProjectOverride | null {
     if (Object.keys(rules).length) out.rules = rules;
   }
   if (isAirlockImageRef(raw.machineImage)) out.machineImage = raw.machineImage;
-  return out.hosts || out.rules || out.machineImage ? out : null;
+  return Object.keys(out).length ? out : null;
 }
 
 /** Two raw keys naming one repository merge: their lists unite, the later rules win. */
@@ -115,6 +116,7 @@ function projectOverrides(raw: unknown): Record<string, AirlockProjectOverride> 
 
 function applyOverride(base: AirlockProjectOverride, o: AirlockProjectOverride): AirlockProjectOverride {
   const out: AirlockProjectOverride = {};
+  if (base.mode || o.mode) out.mode = 'enforce';
   if (base.hosts || o.hosts) {
     out.hosts = mergeHostLists(base.hosts ?? {}, o.hosts ?? {});
   }
@@ -129,8 +131,9 @@ function applyOverride(base: AirlockProjectOverride, o: AirlockProjectOverride):
  * override applied, then its project:<id> one. Allow and deny lists add to the
  * org's - an override cannot remove an org deny, and evaluation ranks a deny
  * over an allow - and each rule set wins (loosen or tighten), as does a machine
- * image. Mode, models and the IOC list stay the org's, and no allow can reach a
- * built-in metadata host. The result carries no projects.
+ * image. An override may hold the project to enforce while the org observes, never
+ * loosen the org's mode nor turn on an org that is off. Models and the IOC list stay
+ * the org's, and no allow can reach a built-in metadata host. The result carries no projects.
  */
 export function effectivePolicyFor(
   policy: AirlockPolicy,
@@ -141,9 +144,11 @@ export function effectivePolicyFor(
   let hosts = org.hosts;
   let rules = org.rules;
   let machineImage = org.machineImage;
+  let mode = org.mode;
   for (const key of keys) {
     const o = key ? projects?.[key] : undefined;
     if (!o) continue;
+    if (o.mode === 'enforce' && mode === 'observe') mode = 'enforce';
     if (o.hosts) {
       const notBuiltin = (list?: HostPattern[]) => list?.filter((h) => !coversBuiltin(normalizeHost(h)));
       // Per pattern and direction: a project can widen an org block or allow, never narrow one.
@@ -157,7 +162,16 @@ export function effectivePolicyFor(
     if (o.rules) rules = { ...rules, ...o.rules };
     if (o.machineImage) machineImage = o.machineImage;
   }
-  return { ...org, hosts, rules, ...(machineImage ? { machineImage } : {}) };
+  return { ...org, mode, hosts, rules, ...(machineImage ? { machineImage } : {}) };
+}
+
+/**
+ * The policy of a launch that requires enforce (GH-432): the one given - its hosts and
+ * rules, the project's overrides applied - enforced, and for every model, so a session
+ * that switches to a model the org does not select stays held to it.
+ */
+export function enforcedAirlockPolicy(policy: AirlockPolicy): AirlockPolicy {
+  return { ...policy, mode: 'enforce', models: [], appliesWhenModelUnknown: true };
 }
 
 export function normalizeAirlockPolicy(raw: unknown): AirlockPolicy {
@@ -218,6 +232,7 @@ function projectsErrors(raw: unknown): string[] {
         for (const [k, allows] of HOST_LISTS) errors.push(...hostListErrors(`${field}.hosts.${k}`, o.hosts[k], allows));
       }
     }
+    if (o.mode !== undefined && o.mode !== 'enforce') errors.push(`${field}.mode can only be enforce: a project tightens the org's mode, never loosens it`);
     errors.push(...rulesErrors(`${field}.rules`, o.rules));
     errors.push(...imageErrors(`${field}.machineImage`, o.machineImage));
     if (o.homeAccess !== undefined) errors.push(`${field}.homeAccess: home access is set org-wide only`);

@@ -9,6 +9,8 @@ import {
   TokenEvent,
   TokenEventQuery,
   IngestionState,
+  SessionCardRow,
+  TranscriptClaimRow,
   AppSettings,
   TerminalSession,
   Pr,
@@ -102,6 +104,37 @@ export interface StorageProvider extends AgEnFKPlugin {
   updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>;
   getIngestionState(sourcePath: string): Promise<IngestionState | null>;
   setIngestionState(state: IngestionState): Promise<void>;
+  /**
+   * GH-389: append that a harness session is on a card from `at` (itemId null:
+   * on none, e.g. after the card closed).
+   */
+  recordSessionCard(row: SessionCardRow): Promise<void>;
+  /** The row in effect for a session at `ts` (the latest at or before it), or null. */
+  sessionCardAt(client: string, sessionId: string, ts: string): Promise<{ itemId: string | null; projectId?: string } | null>;
+  /** A card closed at `at`: every session whose latest row is that card is on none from then. */
+  endSessionCards(itemId: string, at: string): Promise<void>;
+  /** Every (client, session) that has a row on the card: whose logs to flush before counting its usage. */
+  sessionsForItem(itemId: string): Promise<Array<{ client: string; sessionId: string }>>;
+  /** GH-398: a transcript claimed a card at `at`; false when the same claim was already recorded. */
+  recordTranscriptClaim(row: TranscriptClaimRow): Promise<boolean>;
+  /**
+   * The transcript's latest claim at or before `ts`, or null when it has none
+   * yet. itemId is null when the card was closed after that claim, and, for
+   * the session's own transcript (agentId ''), when one of its subagents
+   * claimed the same card after it: the parent handed the card over.
+   */
+  transcriptCardAt(client: string, sessionId: string, agentId: string, ts: string): Promise<{ itemId: string | null; projectId?: string } | null>;
+  /** GH-398: the transcript's earliest claim, or null when it has made none. */
+  firstTranscriptClaim(client: string, sessionId: string, agentId: string): Promise<{ itemId: string; projectId?: string; at: string } | null>;
+  /** GH-398: the card closed at `at`; it ends every transcript claim made on it before then. */
+  recordCardClose(itemId: string, at: string): Promise<void>;
+  /** GH-398: charge a stored turn to another card, or to none (null). The project changes only when given. */
+  setTokenEventItem(id: string, itemId: string | null, projectId?: string | null): Promise<void>;
+  /** A value kept beside the ingestion epoch (one-off migration markers), or null. */
+  getIngestionMeta(key: string): Promise<string | null>;
+  setIngestionMeta(key: string, value: string): Promise<void>;
+  /** The time usage ingestion was first switched on: `now` the first time, the stored value after. */
+  ensureIngestionEpoch(now: string): Promise<string>;
 
   // Observability — agent runs (orchestrated worker transcripts per item)
   createAgentRun(run: AgentRun): Promise<AgentRun>;
@@ -181,10 +214,15 @@ export interface StorageProvider extends AgEnFKPlugin {
   recordAirlockHostObservations(observations: AirlockHostObservation[]): Promise<void>;
   /** Every learned host, most recently seen first. */
   listAirlockLearnedHosts(): Promise<AirlockLearnedHost[]>;
-  /** SX-1: record cards an Airlock sandbox touched; one already recorded keeps its first `since`. */
-  markAirlockCovered(itemIds: string[], since: string): Promise<void>;
+  /**
+   * SX-1: record cards an Airlock sandbox touched; one already recorded keeps its first `since`.
+   * `enforced`: the launch requires enforce (GH-432), remembered for good beside it.
+   */
+  markAirlockCovered(itemIds: string[], since: string, enforced?: boolean): Promise<void>;
   /** Which of `itemIds` are recorded as covered. */
   airlockCoveredAmong(itemIds: string[]): Promise<string[]>;
+  /** Which of `itemIds` a launch that requires enforce touched. */
+  airlockEnforcedAmong(itemIds: string[]): Promise<string[]>;
   /** When a card was first covered; null when it never was. */
   airlockCoveredSince(itemId: string): Promise<string | null>;
 }
@@ -318,6 +356,8 @@ export type HubEventType =
   | 'command.approved'
   | 'comment.added'
   | 'test.logged'
+  // A project's usage on no card for one local day, as a running total the hub replaces (GH-394).
+  | 'usage.no-card'
   // Legacy inbound-only event. Spokes no longer emit this, and Hub skips it
   // during ingest so token consumption is not stored.
   | LegacyHubEventType

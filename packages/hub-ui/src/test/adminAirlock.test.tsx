@@ -112,7 +112,7 @@ const renderPage = (tab?: 'policy' | 'network' | 'sandbox' | 'projects' | 'activ
 /** Opens another of the page's tabs. */
 const goTo = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
 
-beforeEach(() => { get.mockReset(); put.mockReset(); });
+beforeEach(() => { get.mockReset(); put.mockReset(); localStorage.clear(); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('Admin → Airlock', () => {
@@ -124,6 +124,34 @@ describe('Admin → Airlock', () => {
     const nav = screen.getByRole('navigation', { name: /admin sections/i });
     const group = within(nav).getByRole('group', { name: 'Fleet' });
     expect(within(group).getByRole('link', { name: /airlock/i })).toHaveAttribute('href', '/admin/airlock');
+  });
+
+  it('marks Airlock as Preview in the admin navigation (sidebar badge and mobile select)', () => {
+    const fleet = ADMIN_GROUPS.find(g => g.id === 'fleet')!;
+    const airlockSection = fleet.sections.find(s => s.to === 'airlock');
+    expect(airlockSection?.badge).toBe('Preview');
+    hubAnswers(NONE);
+    renderPage();
+    const nav = screen.getByRole('navigation', { name: /admin sections/i });
+    const group = within(nav).getByRole('group', { name: 'Fleet' });
+    const airlockLink = within(group).getByRole('link', { name: /airlock/i });
+    expect(within(airlockLink).getByText('Preview')).toBeInTheDocument();
+    const select = screen.getByRole('combobox', { name: /admin section/i });
+    expect(within(select).getByRole('option', { name: 'Airlock (Preview)' })).toHaveValue('airlock');
+  });
+
+  it('shows a Preview banner on the Airlock page that can be dismissed', async () => {
+    hubAnswers(NONE);
+    renderPage();
+    expect(await screen.findByText(/airlock is in preview/i)).toBeInTheDocument();
+    expect(screen.getByText(/early preview feature/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /dismiss preview notice/i }));
+    expect(screen.queryByText(/airlock is in preview/i)).not.toBeInTheDocument();
+
+    cleanup();
+    renderPage();
+    await screen.findByText(/no airlock policy yet/i);
+    expect(screen.queryByText(/airlock is in preview/i)).not.toBeInTheDocument();
   });
 
   it('says the org has no policy yet, and saves the first one at revision 0', async () => {
@@ -478,7 +506,7 @@ describe('Admin → Airlock', () => {
       const s = await section();
       const client = within(s).getByLabelText(/^client$/i) as HTMLSelectElement;
       expect(Array.from(client.options).map(o => [o.value, o.textContent])).toEqual(
-        [['', 'Any'], ['pi', 'pi'], ['opencode', 'opencode'], ['claude', 'Claude Code'], ['codex', 'Codex']],
+        [['', 'Any'], ['pi', 'pi'], ['omp', 'omp'], ['opencode', 'opencode'], ['claude', 'Claude Code'], ['codex', 'Codex'], ['agy', 'Antigravity CLI']],
       );
       fireEvent.change(client, { target: { value: 'claude' } });
       await waitFor(() => expect(get).toHaveBeenCalledWith('/v1/admin/airlock/decisions', { params: { client: 'claude' } }));
@@ -604,6 +632,32 @@ describe('Admin → Airlock: per-project overrides (PO-2)', () => {
     expect(put.mock.calls[0][1].policy.projects).toEqual({
       'acme/api': { hosts: { allow: ['x.example'], deny: [] } },
       'acme/web': { rules: { cloudMutation: 'deny' }, machineImage: 'ghcr.io/acme/web-airlock:1' },
+    });
+  });
+
+  it('holds one project to enforce, and names the installations too old to apply it (GH-432)', async () => {
+    const inst = (installationId: string, ignoresProjectMode: boolean, agenfkVersion: string | null) => ({ installationId, osUser: null, gitName: null, gitEmail: `${installationId}@acme.example`, lastSeen: null,
+      appliedRevision: 4, appliedIocRevision: 0, appliedAt: null, reportedAt: null, refusedRevision: null, refusedIocRevision: null, refusedError: null, refusedAt: null, behind: false, agenfkVersion, ignoresProjectMode });
+    hubAnswers({ ...STORED, policy: { ...STORED.policy, projects: { 'acme/api': { mode: 'enforce' }, 'acme/web': { rules: { cloudMutation: 'deny' } } } } },
+      { currentRevision: 4, currentIocRevision: 0, installations: [inst('old', true, '2.2.0-beta.12'), inst('new', false, '2.2.0-beta.13'), inst('silent', true, null)] });
+    put.mockResolvedValue({ data: { ...STORED, revision: 5 } });
+    renderPage('projects');
+    const card = await screen.findByRole('form', { name: 'Per-project overrides' });
+    const mode = (n: number) => within(card).getByLabelText(`Mode, override ${n}`) as HTMLSelectElement;
+    expect([mode(1).value, mode(2).value]).toEqual(['enforce', '']);
+    const notice = await within(card).findByTestId('airlock-project-mode-too-old');
+    expect(notice).toHaveTextContent('old@acme.example (2.2.0-beta.12)');
+    expect(notice).toHaveTextContent('silent@acme.example (version unknown)');
+    expect(notice).not.toHaveTextContent('new@acme.example');
+    fireEvent.change(mode(1), { target: { value: '' } });
+    expect(within(card).queryByTestId('airlock-project-mode-too-old')).toBeNull();
+    setHosts('Denied hosts, override 1', 'x.example', card);
+    fireEvent.change(mode(2), { target: { value: 'enforce' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save overrides' }));
+    await waitFor(() => expect(put).toHaveBeenCalled());
+    expect(put.mock.calls[0][1].policy.projects).toEqual({
+      'acme/api': { hosts: { allow: [], deny: ['x.example'] } },
+      'acme/web': { mode: 'enforce', rules: { cloudMutation: 'deny' } },
     });
   });
 

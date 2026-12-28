@@ -8,6 +8,7 @@ import { execFileSync, execSync, spawn } from 'child_process';
 import { getApiUrl, getInstallationId } from '@agenfk/telemetry';
 import { registerHubAdminCommands } from './hubAdmin';
 import { registerHubSkillCommands } from '../hubAdmin/skill';
+import { DEFAULT_SERVICE_TOKEN_ENV, runReadonlyHubSync } from './hubSyncReadonly';
 import { openUrlInBrowser } from '../openUrl';
 import {
   parseDeadletterLines,
@@ -1249,6 +1250,45 @@ export function registerHubCommands(program: Command): void {
         console.log(chalk.gray(`  ${result.alreadyQueued} were already in the outbox from an earlier run.`));
       }
       console.log(chalk.gray('  Run `agenfk hub flush` to send them now, or wait for the next flush.'));
+    });
+
+  hub
+    .command('sync')
+    .description('Sync org Airlock policy and Flow snapshot from the Hub (use --readonly for ephemeral workers)')
+    .option('--readonly', 'Read-only sync using a scoped service token; does not create a Hub installation record')
+    .option('--hub-url <url>', 'Hub base URL (default: AGENFK_HUB_URL)')
+    .option('--token-env <var>', `Environment variable holding the service token (default: ${DEFAULT_SERVICE_TOKEN_ENV})`, DEFAULT_SERVICE_TOKEN_ENV)
+    .option('--cache-dir <dir>', 'Directory for the local read-only sync cache (default: ~/.agenfk/airlock)')
+    .option('--repo <url>', 'Optional git remote URL to resolve the repo-scoped active flow')
+    .option('--json', 'Print the sync result as JSON')
+    .action(async (opts) => {
+      if (!opts.readonly) {
+        console.error(chalk.red('`agenfk hub sync` currently requires `--readonly`.'));
+        console.error(chalk.gray('For persistent installations, use `agenfk hub join` (the local server syncs automatically).'));
+        process.exit(1);
+        return;
+      }
+      try {
+        const result = await runReadonlyHubSync({
+          hubUrl: opts.hubUrl,
+          tokenEnv: opts.tokenEnv,
+          cacheDir: opts.cacheDir,
+          repo: opts.repo,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify(result, null, 2));
+          return;
+        }
+        if (result.status === 'not-modified') {
+          console.log(chalk.gray(`✓ Hub policy & flows unchanged (304 Not Modified, org=${result.orgId}, revision=${result.revision}, iocRevision=${result.iocRevision}).`));
+        } else {
+          console.log(chalk.green(`✓ Synced Hub policy & flows (org=${result.orgId}, airlock=${result.airlockMode}, revision=${result.revision}, iocRevision=${result.iocRevision}, flows=${result.flowCount}).`));
+          if (result.syncFile) console.log(chalk.gray(`  Cache: ${result.syncFile}`));
+        }
+      } catch (e: any) {
+        console.error(chalk.red(e?.message ?? String(e)));
+        process.exit(1);
+      }
     });
 
   hub

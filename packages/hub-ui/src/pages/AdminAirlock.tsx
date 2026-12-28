@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { X } from 'lucide-react';
 import { api } from '../api';
 import { apiErrorText } from '../apiError';
 import { Callout, QueryError, buttonClass, cardClass, controlClass, scrollClass } from '../components/ui';
@@ -62,6 +63,8 @@ const HOME_ACCESS: Array<{ value: HomeAccess; label: string }> = [
 
 /** Adds to the policy's host lists; each rule it sets wins over the org's. */
 interface ProjectOverride {
+  /** Holds the project to enforce while the org observes (GH-432). */
+  mode?: 'enforce';
   hosts?: AirlockHostListsDto;
   rules?: Partial<Record<RuleKey, RuleAction>>;
   machineImage?: string;
@@ -90,6 +93,9 @@ export interface AirlockInstallation {
   refusedError: string | null;
   refusedAt: string | null;
   behind: boolean;
+  agenfkVersion?: string | null;
+  /** Too old to apply a project override's mode. */
+  ignoresProjectMode?: boolean;
 }
 
 interface AirlockInstallations { currentRevision: number; currentIocRevision: number; installations: AirlockInstallation[] }
@@ -244,9 +250,20 @@ const TABS = [
 export type AirlockTab = typeof TABS[number]['id'];
 const POLICY_TABS: readonly AirlockTab[] = ['policy', 'network', 'sandbox'];
 
+const PREVIEW_DISMISSED_KEY = 'agenfk.airlock.previewDismissed';
+
+function readPreviewDismissed(): boolean {
+  try { return localStorage.getItem(PREVIEW_DISMISSED_KEY) === '1'; } catch { return false; }
+}
+
 export function AdminAirlock() {
   const airlock = useAirlock();
   const [params, setParams] = useSearchParams();
+  const [previewDismissed, setPreviewDismissed] = useState(readPreviewDismissed);
+  const dismissPreview = () => {
+    setPreviewDismissed(true);
+    try { localStorage.setItem(PREVIEW_DISMISSED_KEY, '1'); } catch { /* ignore storage errors */ }
+  };
   const tab: AirlockTab = TABS.find(t => t.id === params.get('tab'))?.id ?? 'policy';
   const choose = (t: AirlockTab) => setParams(p => { const n = new URLSearchParams(p); n.set('tab', t); return n; }, { replace: true });
   if (airlock.isError && !airlock.data) return <QueryError error={airlock.error} onRetry={() => airlock.refetch()} />;
@@ -255,6 +272,24 @@ export function AdminAirlock() {
   // Every tab's cards stay mounted, hidden when another is open: a card keeps its unsaved edits.
   return (
     <div className="space-y-4">
+      {!previewDismissed && (
+        <Callout
+          tone="warn"
+          title="Airlock is in Preview"
+          action={
+            <button
+              type="button"
+              aria-label="Dismiss preview notice"
+              onClick={dismissPreview}
+              className={buttonClass('ghost', 'sm', 'p-1')}
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          }
+        >
+          Airlock is an early preview feature. Policies, rules, and sandbox behaviour may change in upcoming releases.
+        </Callout>
+      )}
       <div role="tablist" aria-label="Airlock sections" className="inline-flex flex-wrap gap-0.5 p-1 rounded-xl border border-border-soft bg-surface">
         {TABS.map(t => (
           <button
@@ -506,11 +541,11 @@ function PolicyCard({ view, tab }: { view: AirlockView; tab: AirlockTab }) {
   );
 }
 
-interface OverrideDraft { key: string; allow: string; deny: string; rules: Partial<Record<RuleKey, RuleAction>>; image: string }
+interface OverrideDraft { key: string; mode: '' | 'enforce'; allow: string; deny: string; rules: Partial<Record<RuleKey, RuleAction>>; image: string }
 
 const overrideDraftsOf = (projects: Record<string, ProjectOverride> | undefined): OverrideDraft[] =>
   Object.entries(projects ?? {}).map(([key, o]) => ({
-    key, allow: allowTextOf(o.hosts), deny: denyTextOf(o.hosts), rules: { ...o.rules }, image: o.machineImage ?? '',
+    key, mode: o.mode ?? '', allow: allowTextOf(o.hosts), deny: denyTextOf(o.hosts), rules: { ...o.rules }, image: o.machineImage ?? '',
   }));
 
 /** The drafts as the policy holds them: hosts only when there are some, only the rules set, an image when named. */
@@ -521,6 +556,7 @@ export function projectsOf(drafts: OverrideDraft[]): Record<string, ProjectOverr
     const rules = { ...d.rules };
     const image = d.image.trim();
     out[d.key.trim()] = {
+      ...(d.mode ? { mode: d.mode } : {}),
       ...(hasHostEntries(hosts) ? { hosts } : {}),
       ...(Object.keys(rules).length ? { rules } : {}),
       ...(image ? { machineImage: image } : {}),
@@ -548,6 +584,19 @@ export function duplicateKeyProblem(keys: string[]): string | null {
 }
 
 const overrideDraftsOfView = (v: AirlockView) => overrideDraftsOf(v.policy?.projects);
+
+/** The installations that would keep to the org's mode in a project held to enforce. */
+function TooOldForProjectMode() {
+  const old = (useInstallations().data?.installations ?? []).filter(i => i.ignoresProjectMode);
+  if (!old.length) return null;
+  return (
+    <div data-testid="airlock-project-mode-too-old">
+      <Callout tone="warn" className="mt-3">
+        {`Too old to apply a project's own mode, so they keep to the org's until upgraded: ${old.map(i => `${whoOf(i)} (${i.agenfkVersion ?? 'version unknown'})`).join(', ')}.`}
+      </Callout>
+    </div>
+  );
+}
 
 function ProjectOverridesCard({ view }: { view: AirlockView }) {
   const qc = useQueryClient();
@@ -589,7 +638,8 @@ function ProjectOverridesCard({ view }: { view: AirlockView }) {
           <p className="mt-1 text-small text-ink-tertiary">
             For one repository (host/owner/repo, a git remote, or owner/repo on GitHub) or one project of a standalone
             installation (project:&lt;id&gt;). Its hosts are added to the policy&apos;s lists, and a host the policy denies stays
-            denied; each rule it sets replaces the org&apos;s, to loosen or tighten it. Saving makes a new policy revision.
+            denied; each rule it sets replaces the org&apos;s, to loosen or tighten it. It can enforce for that project while the
+            org observes; while the org is off, it stays off. Saving makes a new policy revision.
           </p>
           <p className="mt-1 text-small text-ink-tertiary">
             A repository is matched without its case, port or <span className="font-mono">.git</span> ending, so ssh and https
@@ -627,6 +677,16 @@ function ProjectOverridesCard({ view }: { view: AirlockView }) {
                     <HostListEditor label={`Denied hosts, override ${n}`} value={d.deny} blocking onChange={(v) => edit(i, { deny: v })} className="mt-1" />
                   </div>
                 </div>
+                <label className="mt-2 flex items-center justify-between gap-3 text-small text-ink">
+                  <span>This project&apos;s mode</span>
+                  <select
+                    aria-label={`Mode, override ${n}`} className={`${controlClass} max-w-[16rem]`}
+                    value={d.mode} onChange={(e) => edit(i, { mode: e.target.value as OverrideDraft['mode'] })}
+                  >
+                    <option value="">The org&apos;s mode</option>
+                    <option value="enforce">Enforce</option>
+                  </select>
+                </label>
                 <input
                   aria-label={`Machine image, override ${n}`} placeholder="machine image (the org's when empty)"
                   className={`${controlClass} mt-2 font-mono`} value={d.image} onChange={(e) => edit(i, { image: e.target.value })}
@@ -648,8 +708,9 @@ function ProjectOverridesCard({ view }: { view: AirlockView }) {
               </fieldset>
             );
           })}
+          {drafts.some(x => x.mode) && <TooOldForProjectMode />}
           <div className="mt-3 flex gap-2">
-            <button type="button" className={buttonClass('secondary')} onClick={() => change([...drafts, { key: '', allow: '', deny: '', rules: {}, image: '' }])}>
+            <button type="button" className={buttonClass('secondary')} onClick={() => change([...drafts, { key: '', mode: '', allow: '', deny: '', rules: {}, image: '' }])}>
               Add a project override
             </button>
             <button type="submit" className={buttonClass('primary')} disabled={save.isPending}>
@@ -920,8 +981,8 @@ function DecisionsCard() {
       </p>
       <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
         <DecisionFilter label="Client" value={filters.client} onChange={set('client')} options={[
-          { value: '', label: 'Any' }, { value: 'pi', label: 'pi' }, { value: 'opencode', label: 'opencode' },
-          { value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' },
+          { value: '', label: 'Any' }, { value: 'pi', label: 'pi' }, { value: 'omp', label: 'omp' }, { value: 'opencode', label: 'opencode' },
+          { value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' }, { value: 'agy', label: 'Antigravity CLI' },
         ]} />
         <DecisionFilter label="Installation" value={filters.installation} onChange={set('installation')} options={[
           { value: '', label: 'Any' },

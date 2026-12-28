@@ -14,6 +14,10 @@ import { repoSettingsAdminRouter, repoSettingsRouter } from './routes/repoSettin
 import { airlockAdminRouter, airlockRouter, AIRLOCK_ADMIN_BODY_LIMIT } from './routes/airlock.js';
 import { receiptsRouter } from './routes/receipts.js';
 import { ciRouter, ciTokensAdminRouter } from './routes/ci.js';
+import { readonlySyncRouter } from './routes/readonlySync.js';
+import { serviceTokensAdminRouter } from './routes/serviceTokens.js';
+import { serviceIngestRouter } from './routes/serviceIngest.js';
+import { parseServiceTokensEnv } from './auth/serviceToken.js';
 import { googleRouter } from './auth/google.js';
 import { entraRouter } from './auth/entra.js';
 import { ensureBootstrapToken } from './auth/bootstrapToken.js';
@@ -29,6 +33,8 @@ import { startFederationSync } from './services/federation/federationSync.js';
 import { migrateOsUserKeys } from './services/migrateOsUserKeys.js';
 import { migrateChildPeopleNames } from './services/migrateChildPeopleNames.js';
 import { backfillUserKeyAliases } from './services/backfillUserKeyAliases.js';
+import { canonicaliseEventTimes } from './services/canonicaliseEventTimes.js';
+import { clearUnfixedUsage } from './services/unfixedUsage.js';
 import * as fs from 'fs';
 import * as pathMod from 'path';
 
@@ -255,9 +261,12 @@ export async function createHubApp(
   mountRouter(app, '/v1', repoSettingsRouter(ctx));
   mountRouter(app, '/v1/admin/airlock', airlockAdminRouter(ctx));
   mountRouter(app, '/v1', airlockRouter(ctx));
+  mountRouter(app, '/v1', readonlySyncRouter(ctx));
+  mountRouter(app, '/v1', serviceIngestRouter(ctx));
   mountRouter(app, '/v1', receiptsRouter(ctx));
   mountRouter(app, '/v1/ci', ciRouter(ctx));
   mountRouter(app, '/v1/admin/ci-tokens', ciTokensAdminRouter(ctx));
+  mountRouter(app, '/v1/admin/service-tokens', serviceTokensAdminRouter(ctx));
   mountRouter(app, '/v1', eventsRouter(ctx));
   mountRouter(app, '/v1', flowsRouter(ctx));
   mountRouter(app, '/auth', authRouter(ctx));
@@ -279,7 +288,7 @@ export async function createHubApp(
   // than silent: it can SPLIT a key that two machines shared, which changes what
   // the dashboards show — deliberately, since those were never one person.
   // Never fatal: a hub that cannot migrate must still serve.
-  migrateOsUserKeys(db)
+  const osUserKeysMigrated = migrateOsUserKeys(db)
     .then((r) => {
       if (r.skipped || r.eventsRewritten === 0) return;
       console.log(
@@ -295,6 +304,29 @@ export async function createHubApp(
   migrateChildPeopleNames(db)
     .then((r) => { if (!r.skipped && r.named > 0) console.log(`[MIGRATION] Recorded names for ${r.named} forwarded event(s) from child hubs.`); })
     .catch((e) => console.error('[MIGRATION] child-hub names backfill failed:', (e as Error).message));
+
+  // Event times stored before ingest canonicalised them (GH-391): on SQLite they
+  // filter and sort as text, apart from the same instant in the stored form.
+  // Never fatal. After the osUser-key migration, never beside it: both rebuild
+  // rollups in per-day transactions on the one SQLite connection, and run
+  // together one's BEGIN lands inside the other's open transaction.
+  const eventTimesCanonicalised = osUserKeysMigrated
+    .then(() => canonicaliseEventTimes(db))
+    .then((r) => {
+      if (r.skipped || (r.eventsRewritten === 0 && r.unparseable === 0)) return;
+      console.log(
+        `[MIGRATION] Rewrote ${r.eventsRewritten} event time(s) to the stored UTC form`
+        + `${r.unparseable > 0 ? `; ${r.unparseable} could not be read and were kept as they are` : ''}.`,
+      );
+    })
+    .catch((e) => console.error('[MIGRATION] event time canonicalisation failed:', (e as Error).message));
+  eventTimesCanonicalised
+    .then(() => clearUnfixedUsage(db))
+    .then((r) => {
+      if (r.skipped || r.eventsCleared === 0) return;
+      console.log(`[MIGRATION] Cleared the usage of ${r.eventsCleared} event(s) sent by agenfk versions before the subagent attribution fix (GH-398); the events are kept.`);
+    })
+    .catch((e) => console.error('[MIGRATION] clearing unfixed usage failed:', (e as Error).message));
 
   // Merges made before user_key_aliases existed carry no alias, so the guarantee
   // that a machine waking after the liveness window cannot resurrect a retired
@@ -494,15 +526,17 @@ export function configFromEnv(): HubServerConfig & { backend?: HubBackend; pgUrl
   const rawBackend = process.env.AGENFK_HUB_DB?.trim().toLowerCase();
   const backend: HubBackend | undefined =
     rawBackend === 'sqlite' || rawBackend === 'postgres' ? rawBackend : undefined;
+  const defaultOrgId = process.env.AGENFK_HUB_ORG_ID || 'default';
   return {
     dbPath: process.env.AGENFK_HUB_DB_PATH || '/var/lib/agenfk-hub/hub.sqlite',
     secretKey,
     sessionSecret,
-    defaultOrgId: process.env.AGENFK_HUB_ORG_ID || 'default',
+    defaultOrgId,
     forcePasswordLogin: process.env.AGENFK_HUB_FORCE_PASSWORD_LOGIN === '1',
     resetAdminEmail: process.env.AGENFK_HUB_RESET_ADMIN_EMAIL?.trim() || undefined,
     trustProxy: parseTrustProxy(process.env.AGENFK_HUB_TRUST_PROXY),
     publicUrl: parsePublicUrl(process.env.AGENFK_HUB_PUBLIC_URL),
+    serviceTokens: parseServiceTokensEnv(process.env.AGENFK_HUB_SERVICE_TOKENS, defaultOrgId),
     backend,
     pgUrl: process.env.AGENFK_HUB_PG_URL,
   };

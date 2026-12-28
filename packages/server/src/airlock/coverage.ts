@@ -21,7 +21,7 @@
  * tree it was in; checking the whole tree means it covers the one it moves to.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { AIRLOCK_SESSION_HEADER, airlockMarkerProject, verifyAirlockSessionMarker, type StorageProvider } from '@agenfk/core';
+import { AIRLOCK_SESSION_HEADER, airlockMarkerProject, airlockMarkerRequiresEnforce, verifyAirlockSessionMarker, type StorageProvider } from '@agenfk/core';
 
 /** Set by the relay on a 401 for a marker that did not verify, so it can re-mint once (a token the server just replaced). */
 export const AIRLOCK_MARKER_STATUS_HEADER = 'x-agenfk-airlock-marker';
@@ -52,7 +52,10 @@ const PROJECT_ROOT_MESSAGE = 'An Airlock session cannot change a project\'s root
  * it does not keep AgEnFK projects apart. What it touches is covered all the
  * same, so that card's commands run sandboxed under its own project's policy.
  */
-const coveredRequest = new AsyncLocalStorage<{ since: string }>();
+const coveredRequest = new AsyncLocalStorage<Coverage>();
+
+/** When a covered request came, and whether its launch requires enforce (GH-432). */
+interface Coverage { since: string; enforced: boolean }
 
 export interface AirlockCoverageDeps {
   storage: () => StorageProvider;
@@ -96,7 +99,7 @@ async function rootOf(storage: StorageProvider, itemId: string): Promise<string 
 }
 
 /** Record the cards among `ids` that exist, and their roots. A name that is no card (`bulk`) is not recorded. */
-async function cover(storage: StorageProvider, ids: Array<string | null | undefined>, since: string): Promise<void> {
+async function cover(storage: StorageProvider, ids: Array<string | null | undefined>, ctx: Coverage): Promise<void> {
   const all = new Set<string>();
   for (const id of new Set(ids)) {
     if (typeof id !== 'string' || !id) continue;
@@ -105,7 +108,7 @@ async function cover(storage: StorageProvider, ids: Array<string | null | undefi
     all.add(id);
     all.add(root);
   }
-  if (all.size) await storage.markAirlockCovered([...all], since);
+  if (all.size) await storage.markAirlockCovered([...all], ctx.since, ctx.enforced);
 }
 
 /**
@@ -121,11 +124,11 @@ export function coverWritesIn<S extends StorageProvider>(storage: S): S {
     if (ctx) {
       // Recorded BEFORE the card is written: a record that fails leaves no
       // uncovered card behind (a record for a card that never got written is harmless).
-      await cover(storage, [item.parentId], ctx.since);
-      if (typeof item.id === 'string' && item.id) await storage.markAirlockCovered([item.id], ctx.since);
+      await cover(storage, [item.parentId], ctx);
+      if (typeof item.id === 'string' && item.id) await storage.markAirlockCovered([item.id], ctx.since, ctx.enforced);
     }
     const made = await create(item);
-    if (ctx && made.id !== item.id) await cover(storage, [made.id], ctx.since);
+    if (ctx && made.id !== item.id) await cover(storage, [made.id], ctx);
     return made;
   };
   const updateProject = storage.updateProject.bind(storage);
@@ -138,10 +141,10 @@ export function coverWritesIn<S extends StorageProvider>(storage: S): S {
   storage.updateItem = async (id, updates) => {
     const ctx = coveredRequest.getStore();
     if (ctx) {
-      await cover(storage, [id], ctx.since);
+      await cover(storage, [id], ctx);
     }
     const updated = await update(id, updates);
-    if (ctx) await cover(storage, [updated.id, updated.parentId], ctx.since);
+    if (ctx) await cover(storage, [updated.id, updated.parentId], ctx);
     return updated;
   };
   return storage;
@@ -173,12 +176,12 @@ export function airlockCoverageMiddleware(deps: AirlockCoverageDeps) {
     if (project === undefined) {
       return res.status(409).json({
         error: AIRLOCK_LAUNCH_OUTDATED,
-        message: 'This Airlock session was launched by an agenfk older than this server, which does not say which project it is for. Exit it and launch it again (agenfk airlock pi|opencode|claude|codex).',
+        message: 'This Airlock session was launched by an agenfk older than this server, which does not say which project it is for. Exit it and launch it again (agenfk airlock pi|omp|opencode|claude|codex).',
       });
     }
     req.airlockSession = nonce;
     req.airlockProject = project;
-    const ctx = { since: new Date(now()).toISOString() };
+    const ctx: Coverage = { since: new Date(now()).toISOString(), enforced: airlockMarkerRequiresEnforce(nonce) };
     try {
       const storage = deps.storage();
       // The host's terminals (BUG 794bb674): herdr panes take text and keys typed into shells
@@ -216,7 +219,7 @@ export function airlockCoverageMiddleware(deps: AirlockCoverageDeps) {
         const found: any = await storage.getAgentRun(decodeURIComponentSafe(run[1]));
         if (found?.itemId) ids.push(found.itemId);
       }
-      await cover(storage, ids, ctx.since);
+      await cover(storage, ids, ctx);
     } catch (e) {
       return next(e);
     }
@@ -250,8 +253,17 @@ async function treeOf(storage: StorageProvider, itemId: string): Promise<string[
   return tree;
 }
 
+/**
+ * Did an Airlock sandbox touch any card in `itemId`'s tree, and was one of them a launch that
+ * requires enforce? That one's commands stay enforced whatever the org's mode (GH-432).
+ */
+export async function airlockTreeCoverage(storage: StorageProvider, itemId: string): Promise<{ covered: boolean; enforced: boolean }> {
+  const tree = await treeOf(storage, itemId);
+  if (!tree.length || !(await storage.airlockCoveredAmong(tree)).length) return { covered: false, enforced: false };
+  return { covered: true, enforced: (await storage.airlockEnforcedAmong(tree)).length > 0 };
+}
+
 /** Is any card in `itemId`'s tree recorded as touched by an Airlock sandbox? */
 export async function airlockTreeCovered(storage: StorageProvider, itemId: string): Promise<boolean> {
-  const tree = await treeOf(storage, itemId);
-  return tree.length > 0 && (await storage.airlockCoveredAmong(tree)).length > 0;
+  return (await airlockTreeCoverage(storage, itemId)).covered;
 }

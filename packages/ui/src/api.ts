@@ -1,5 +1,6 @@
 import axios from 'axios';
-import { AgEnFKItem, ItemType, Status, Flow, RegistryFlow, ActiveRunOutput, VerifyRunEntry } from './types'; // We need to copy types or import from core if possible, but symlinking in Vite monorepo can be tricky without proper setup.
+import type { PricesData } from '@agenfk/flow-editor';
+import { AgEnFKItem, ItemType, Status, Flow, RegistryFlow, ActiveRunOutput, VerifyRunEntry, TokenEvent, NoCardUsage, ItemUsage } from './types'; // We need to copy types or import from core if possible, but symlinking in Vite monorepo can be tricky without proper setup.
 import { API_URL } from './apiUrl';
 import type { AirlockHostListsDto } from './airlockHostText';
 
@@ -114,7 +115,7 @@ export interface SettingsRuntimeDto { cpus: number; automaticSuiteRuns: number; 
 export type AirlockModeDto = 'off' | 'observe' | 'enforce';
 export type AirlockRuleActionDto = 'deny' | 'needs-human-approval' | 'off';
 /** The clients Airlock launches and judges (core's AIRLOCK_CLIENTS). */
-export type AirlockClientDto = 'pi' | 'opencode' | 'claude' | 'codex';
+export type AirlockClientDto = 'pi' | 'omp' | 'opencode' | 'claude' | 'codex' | 'agy';
 export interface AirlockModelSelectorDto { client?: AirlockClientDto | '*'; provider?: string; model?: string }
 export interface AirlockPolicyDto {
   schemaVersion: 1;
@@ -133,6 +134,8 @@ export interface AirlockPolicyDto {
 }
 /** Adds to the policy's host lists; each rule it sets wins over the policy's. */
 export interface AirlockProjectOverrideDto {
+  /** Holds the project to enforce while the policy observes (GH-432). */
+  mode?: 'enforce';
   hosts?: AirlockHostListsDto;
   rules?: Partial<AirlockPolicyDto['rules']>;
   /** The project's own machine image, over the policy's. */
@@ -290,6 +293,26 @@ export const api = {
   getVerifyRuns: async (): Promise<VerifyRunEntry[]> => {
     const { data } = await axios.get(`${API_URL}/verify-runs`);
     return Array.isArray(data) ? data : [];
+  },
+  /** GH-389: turns ingested for a card, e.g. those of the step it is in now. */
+  /** GH-394: a project's usage on no card over its last `days` local days, from this installation. */
+  getNoCardUsage: async (projectId: string, days = 30): Promise<NoCardUsage> => {
+    const { data } = await axios.get(`${API_URL}/usage/no-card`, { params: { projectId, days } });
+    return data;
+  },
+  /** GH-397: the price table the local server prices turns with, for older usage it holds no price for. */
+  getPriceTable: async (): Promise<PricesData | null> => {
+    const { data } = await axios.get(`${API_URL}/usage/prices`);
+    return data && Array.isArray(data.prices) && data.prices.length ? data : null;
+  },
+  getTokenEvents: async (params: { itemId: string; since?: string }): Promise<TokenEvent[]> => {
+    const { data } = await axios.get(`${API_URL}/token-events`, { params });
+    return Array.isArray(data) ? data : [];
+  },
+  /** GH-411: a card's usage so far with its sub-cards', closed or not. */
+  getItemUsage: async (id: string): Promise<ItemUsage> => {
+    const { data } = await axios.get(`${API_URL}/items/${id}/usage`);
+    return data;
   },
   getItem: async (id: string) => {
     try {

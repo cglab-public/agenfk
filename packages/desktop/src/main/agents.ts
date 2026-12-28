@@ -331,6 +331,22 @@ const AGENTS: ReadonlyArray<AgentEntry> = [
       resume: id => ['--session-id', id],
     },
   },
+  // omp (Oh My Pi), a pi fork: AgEnFK's pi extension, loaded from ~/.omp (GH-455).
+  // Every argv here was run against omp 19.8.6, not read off its help:
+  // `--session-id` creates the session and then carries it on, and `--` keeps a
+  // prompt that starts with a dash from being read as an option, with --print too.
+  {
+    id: 'omp',
+    label: 'Oh My Pi',
+    command: { file: 'omp', args: [] },
+    printArgs: prompt => ['--print', '--', prompt],
+    promptArgs: prompt => ['--', prompt],
+    autoApproveArgs: ['--auto-approve'],
+    session: {
+      fresh: id => ['--session-id', id],
+      resume: id => ['--session-id', id],
+    },
+  },
   // No `session` descriptor, and that is a statement rather than an omission:
   // gemini was not installed on the machine where the others were verified with
   // `--help`, so claiming resume support would be guessing about a command line

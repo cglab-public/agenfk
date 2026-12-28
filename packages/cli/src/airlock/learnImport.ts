@@ -38,6 +38,7 @@ export const MAX_IMPORT_BATCH = 1000;
 export const MAX_LINE_BYTES = 1024 * 1024;
 
 export const defaultPiSessionsDir = (): string => path.join(os.homedir(), '.pi', 'agent', 'sessions');
+export const defaultOmpSessionsDir = (): string => path.join(os.homedir(), '.omp', 'agent', 'sessions');
 
 /**
  * Does a host, as written in the log, carry a secret? The server's own
@@ -167,7 +168,7 @@ export async function collectPiSessionHosts(dir: string, opts: CollectOptions = 
 }
 
 export interface ImportBatch {
-  client: 'pi';
+  client: 'pi' | 'omp';
   hosts: Array<{ host: string; hits: number; uploads: number; firstSeen: string | null; lastSeen: string | null; context: AirlockHostContext }>;
 }
 
@@ -179,9 +180,9 @@ export interface ImportBatch {
  * limit long before the count).
  */
 export function* importBatches(
-  tally: Map<string, AirlockImportTally>, maxBytes: number = AIRLOCK_IMPORT_MAX_BYTES, contexts: ReadonlyMap<string, AirlockHostContext> = new Map(),
+  tally: Map<string, AirlockImportTally>, maxBytes: number = AIRLOCK_IMPORT_MAX_BYTES, contexts: ReadonlyMap<string, AirlockHostContext> = new Map(), client: ImportBatch['client'] = 'pi',
 ): Generator<ImportBatch> {
-  const envelope = Buffer.byteLength(JSON.stringify({ client: 'pi', hosts: [] }));
+  const envelope = Buffer.byteLength(JSON.stringify({ client, hosts: [] }));
   let hosts: ImportBatch['hosts'] = [];
   let bytes = envelope;
   for (const [host, t] of tally) {
@@ -189,14 +190,14 @@ export function* importBatches(
     const entry = { host, hits: t.hits, uploads: t.uploads ?? 0, firstSeen: t.firstSeen, lastSeen: t.lastSeen, context };
     const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
     if (hosts.length && (hosts.length === MAX_IMPORT_BATCH || bytes + size > maxBytes)) {
-      yield { client: 'pi', hosts };
+      yield { client, hosts };
       hosts = [];
       bytes = envelope;
     }
     hosts.push(entry);
     bytes += size;
   }
-  if (hosts.length) yield { client: 'pi', hosts };
+  if (hosts.length) yield { client, hosts };
 }
 
 const tooLarge = (e: unknown): boolean => (e as { response?: { status?: number } } | null)?.response?.status === 413;
@@ -289,13 +290,16 @@ export interface LearnImportOptions extends CollectOptions {
   /** Who writes a hint per host (--hints); none without it. */
   hints?: HintProvider;
   hintsModel?: string;
+  /** Whose sessions they are (default pi); omp's logs hold their commands the same way. */
+  client?: ImportBatch['client'];
 }
 
 export async function runLearnImport(opts: LearnImportOptions, deps: LearnImportDeps): Promise<LearnImportResult> {
-  const dir = opts.dir ?? defaultPiSessionsDir();
+  const client = opts.client ?? 'pi';
+  const dir = opts.dir ?? (client === 'omp' ? defaultOmpSessionsDir() : defaultPiSessionsDir());
   const env = opts.env ?? deps.env ?? process.env;
   const { files, hosts, longLines, droppedHosts, unreadableLines, context } = await collectPiSessionHosts(dir, { ...opts, env, examples: !!opts.hints });
-  deps.log(`Read ${files} pi session log${files === 1 ? '' : 's'} under ${dir}: ${hosts.size} host${hosts.size === 1 ? '' : 's'}.`);
+  deps.log(`Read ${files} ${client} session log${files === 1 ? '' : 's'} under ${dir}: ${hosts.size} host${hosts.size === 1 ? '' : 's'}.`);
   if (longLines) deps.log(`Skipped ${longLines} line${longLines === 1 ? '' : 's'} longer than ${MAX_LINE_BYTES} bytes.`);
   if (unreadableLines) deps.log(`Skipped ${unreadableLines} line${unreadableLines === 1 ? '' : 's'} that could not be read.`);
   if (droppedHosts) deps.log(`Left out ${droppedHosts} sighting${droppedHosts === 1 ? '' : 's'} of hosts past the ${opts.maxHosts ?? MAX_IMPORT_HOSTS}-host limit.`);
@@ -344,8 +348,8 @@ export async function runLearnImport(opts: LearnImportOptions, deps: LearnImport
     } catch (e) {
       if (!tooLarge(e) || batch.hosts.length < 2) throw e;
       const half = Math.ceil(batch.hosts.length / 2);
-      await send({ client: 'pi', hosts: batch.hosts.slice(0, half) });
-      await send({ client: 'pi', hosts: batch.hosts.slice(half) });
+      await send({ client: batch.client, hosts: batch.hosts.slice(0, half) });
+      await send({ client: batch.client, hosts: batch.hosts.slice(half) });
       return;
     }
     recorded += data?.recorded ?? 0;
@@ -353,6 +357,6 @@ export async function runLearnImport(opts: LearnImportOptions, deps: LearnImport
     excluded += data?.excluded ?? 0;
     hubJoined ||= data?.hubJoined === true;
   };
-  for (const batch of importBatches(hosts, undefined, contexts)) await send(batch);
+  for (const batch of importBatches(hosts, undefined, contexts, client)) await send(batch);
   return { files, hosts: hosts.size, recorded, invalid, excluded, longLines, droppedHosts, unreadableLines, hubJoined, ...(hintStats ? { hints: hintStats } : {}) };
 }
