@@ -77,7 +77,7 @@ describe('Flusher reports that the hub refused its key', () => {
     await storage.init({ path: dbPath });
     storage.hubOutboxAppend('e1', new Date().toISOString(), JSON.stringify({ eventId: 'e1', orgId: 'acme', type: 'item.created' }));
   });
-  afterEach(async () => { await storage.close?.(); removeTestDb(dbPath); });
+  afterEach(async () => { await removeTestDb(dbPath, () => storage.shutdown()); });
 
   const refusedBy = async (error: any) => {
     const { http } = makeHttp({ postImpl: async () => { throw error; } });

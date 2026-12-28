@@ -152,15 +152,14 @@ describe('hub login with no --url uses discovery', () => {
 
   it('replaces hub.json in one step, so a write that fails half way leaves the working one', async () => {
     fs.writeFileSync(HUB_CONFIG, JSON.stringify({ url: DISCOVERED, token: 'tok-old', orgId: 'acme' }), { mode: 0o600 });
-    const before = fs.openSync(HUB_CONFIG, 'r');
+    // Another file under the same name, not the old one rewritten. Compared by its
+    // number, since Windows refuses to replace a file the test holds open.
+    const before = fs.statSync(HUB_CONFIG, { bigint: true }).ino;
     mockDiscover.mockResolvedValue({ url: DISCOVERED, source: 'user', reasons: [] });
     routeGets();
     routeDeviceFlow();
-    try {
-      await run(['hub', 'login', '--no-open']);
-      // The old file was never written to: whoever has it open still reads it whole.
-      expect(JSON.parse(fs.readFileSync(before, 'utf8')).token).toBe('tok-old');
-    } finally { fs.closeSync(before); }
+    await run(['hub', 'login', '--no-open']);
+    expect(fs.statSync(HUB_CONFIG, { bigint: true }).ino).not.toBe(before);
     expect(JSON.parse(fs.readFileSync(HUB_CONFIG, 'utf8')).token).toBe('tok-dev');
   });
 
