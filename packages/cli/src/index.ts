@@ -4160,7 +4160,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.opened hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4193,7 +4193,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.updated hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -5226,7 +5226,7 @@ prCmd
   .option('--draft', 'Create as a draft PR')
   .option('--base <branch>', 'Target branch of the PR (passed to gh pr create --base). Defaults to gh\'s own detection. Use this when the item branch was cut from a non-default base, e.g. beta.')
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (e.g. claude-opus-4-8, glm-5.2) — recorded on the pr.opened hub event. Never copy an example; report your own model.')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, omp, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (itemId, options) => {
     if (!checkGhCli()) {

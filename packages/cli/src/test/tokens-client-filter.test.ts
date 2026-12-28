@@ -69,7 +69,7 @@ describe('agenfk tokens --client enum (GH-413)', () => {
 
   it('exports canonical TOKEN_CLIENTS from @agenfk/core including agy and pi', () => {
     expect(TOKEN_CLIENTS).toBeDefined();
-    expect(TOKEN_CLIENTS).toEqual(expect.arrayContaining(['claude-code', 'codex', 'gemini', 'cursor', 'opencode', 'pi', 'agy']));
+    expect(TOKEN_CLIENTS).toEqual(expect.arrayContaining(['claude-code', 'codex', 'gemini', 'cursor', 'opencode', 'pi', 'omp', 'agy']));
   });
 
   it('registers TOKEN_CLIENTS choices on the tokens --client option', () => {

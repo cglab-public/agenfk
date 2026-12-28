@@ -568,7 +568,7 @@ describe('activate(): PR-open reminder via tool_result', () => {
       ctxWithModel('anthropic', 'claude-opus-4-8'),
     );
 
-    expect(deps.prReminder).toHaveBeenCalledWith('gh pr create --fill');
+    expect(deps.prReminder).toHaveBeenCalledWith('gh pr create --fill', 'pi');
     expect(sent).toHaveLength(1);
     expect(sent[0].options.deliverAs).toBe('steer');
     expect(sent[0].message.customType).toBe('agenfk-pr');

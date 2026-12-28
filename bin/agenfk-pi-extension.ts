@@ -81,12 +81,26 @@ interface PiApi {
 interface BlockVerdict { decision?: string; reason?: string }
 interface ReminderResult { message?: string }
 
+/** The two programs that load this file: pi, and its fork omp (Oh My Pi). */
+export type HostHarness = 'pi' | 'omp';
+
+/**
+ * Which of the two is running this extension (GH-455). omp's extension API object also
+ * carries the libraries it bundles, which pi's does not (read from omp 19.8.6 and pi 1.4.0);
+ * omp's standalone binary is the second sign. Anything else is pi.
+ */
+export function hostHarness(api: unknown, execPath: string | undefined = process.execPath): HostHarness {
+  if (api && typeof api === 'object' && 'arktype' in api && 'zod' in api) return 'omp';
+  const binary = (execPath ?? '').split(/[\\/]/).pop() ?? '';
+  return /^omp(\.exe)?$/i.test(binary) ? 'omp' : 'pi';
+}
+
 export interface PiExtensionDeps {
   gatekeeperVerdict: (filePath: string | undefined) => BlockVerdict | null;
   enforcerVerdict: (command: string | undefined) => BlockVerdict | null;
   /** The enforcer's word on pi's `read` tool: the database files stay closed (BUG ec325925). */
   readVerdict: (filePath: string | undefined) => BlockVerdict | null;
-  prReminder: (command: string | undefined) => ReminderResult | null;
+  prReminder: (command: string | undefined, harness: HostHarness) => ReminderResult | null;
   // pi's STARTUP model from ~/.pi/agent/settings.json. LAST resort: it carries no
   // provider and goes stale on a model switch, so the sources below outrank it.
   readDefaultModel: () => string | null;
@@ -642,15 +656,15 @@ export function resolveModelSource(sources: {
 
 /**
  * Append the deterministically-detected model to a PR reminder so the agent
- * reports the real model id + harness=pi instead of guessing. No-ops cleanly
+ * reports the real model id + harness instead of guessing. No-ops cleanly
  * when the model is unknown.
  */
-export function composeReminder(baseMessage: string, model: string | null): string {
+export function composeReminder(baseMessage: string, model: string | null, harness: HostHarness = 'pi'): string {
   if (!model) return baseMessage;
   return (
     `${baseMessage}\n\n[agenfk] Your model is deterministically detected as "${model}". ` +
-    `When you call register_pr/update_pr_sizing, pass model = "${model}" and harness = "pi" ` +
-    `(CLI: \`agenfk pr-register … --model ${model} --harness pi\`). Do not guess the model.`
+    `When you call register_pr/update_pr_sizing, pass model = "${model}" and harness = "${harness}" ` +
+    `(CLI: \`agenfk pr-register … --model ${model} --harness ${harness}\`). Do not guess the model.`
   );
 }
 
@@ -668,7 +682,7 @@ export function composeReminder(baseMessage: string, model: string | null): stri
  */
 export function preferredModelArg(command: string, model: string | null): string | null {
   if (!command || !model) return null;
-  const reported = reportedModelArg(command);
+  const reported = reportedArg(command, '--model');
   if (reported && modelSuffix(reported) === modelSuffix(model)) return null;
   return model;
 }
@@ -685,13 +699,13 @@ function modelSuffix(id: string): string {
 }
 
 /**
- * The value of the last top-level `--model` in a command, or null when it has none.
+ * The value of the last top-level `flag` in a command, or null when it has none.
  * Scans only OUTSIDE quotes (a `--model` inside a `--body` is prose, not a flag) and
- * only up to the first top-level shell operator (a `--model` in a later pipeline
+ * only up to the first top-level shell operator (a flag in a later pipeline
  * stage belongs to that stage). The value is read as ONE shell word, so a quoted
  * value containing a space is taken whole.
  */
-function reportedModelArg(command: string): string | null {
+function reportedArg(command: string, flag: '--model' | '--harness'): string | null {
   const chars = [...command];
   const cut = topLevelOperator(command);
   let reported: string | null = null;
@@ -708,8 +722,8 @@ function reportedModelArg(command: string): string | null {
     }
     if (ch === '\\') { i += 2; continue; }
     if (ch === '"' || ch === "'") { quote = ch; i += 1; continue; }
-    if (isFlagAt(chars, i, cut, '--model')) {
-      const [value, end] = readShellWord(chars, i + '--model'.length, cut);
+    if (isFlagAt(chars, i, cut, flag)) {
+      const [value, end] = readShellWord(chars, i + flag.length, cut);
       reported = value.trim() || null; // last occurrence wins (commander semantics)
       i = end;
       continue;
@@ -790,22 +804,23 @@ function topLevelOperator(command: string): number {
  * `pr-register` / `pr-resize` command BEFORE it runs, so the agent cannot
  * misreport its model (weak harnesses guess wrong — e.g. pi/GLM reported
  * "claude-sonnet-4-5" while actually running glm-5.2). We append
- * `--model <model> --harness pi` as the LAST args of the agenfk command, so
+ * `--model <model> --harness <pi|omp>` as the LAST args of the agenfk command, so
  * commander's last-one-wins overrides any value the agent supplied. The flags
  * are inserted before the first top-level (unquoted) shell operator so a trailing
  * `| head` / `2>&1` still works, and `--body` text is never rewritten.
  *
- * No-ops (returns the command unchanged) when the model is unknown, or when the
+ * With the model unknown or already right, only a wrong `--harness` is corrected.
+ * No-ops (returns the command unchanged) when neither needs it, or when the
  * command is not a leading `agenfk pr (create|-register|-resize)` invocation.
  */
-export function injectDeterministicModel(command: string, model: string | null): string {
-  if (!command || !model) return command;
+export function injectDeterministicModel(command: string, model: string | null, harness: HostHarness = 'pi'): string {
+  if (!command) return command;
   // The model is spliced UNQUOTED into a command pi runs through a real shell, and
   // it now comes from a free-form file (~/.pi/agent/settings.json). Allowlist the
   // characters a legitimate model id uses (e.g. "@cf/zai-org/glm-5.2",
   // "claude-opus-4-8") and refuse anything else, so shell metacharacters
   // (; | & $ ` > < (), whitespace, quotes) can never reach the rewritten command.
-  if (!/^[\w.@:/-]+$/.test(model)) return command;
+  const safeModel = model && /^[\w.@:/-]+$/.test(model) ? model : null;
   // Must be the leading command (not piped-into / embedded / echoed).
   if (!/^\s*agenfk\s+pr(\s+create|-register|-resize)\b/.test(command)) return command;
 
@@ -818,9 +833,9 @@ export function injectDeterministicModel(command: string, model: string | null):
   const head = command.slice(0, cut).replace(/\s+$/, '');
   const tail = command.slice(cut); // shell operator + rest (or '')
   // Do not append a duplicate when the agent already reported this model.
-  const toInject = preferredModelArg(command, model);
-  if (!toInject) return command;
-  const injected = `${head} --model ${toInject} --harness pi`;
+  const toInject = preferredModelArg(command, safeModel);
+  if (!toInject && [null, harness].includes(reportedArg(command, '--harness'))) return command;
+  const injected = `${head}${toInject ? ` --model ${toInject}` : ''} --harness ${harness}`;
   return tail ? `${injected} ${tail.replace(/^\s+/, '')}` : injected;
 }
 
@@ -896,9 +911,9 @@ export function defaultDeps(): PiExtensionDeps {
       filePath
         ? runHookScript('agenfk-mcp-enforcer.mjs', ['--client', 'pi'], { tool: 'Read', tool_input: { file_path: filePath } })
         : null,
-    prReminder: (command) =>
+    prReminder: (command, harness) =>
       command
-        ? runHookScript('agenfk-pr-hook.mjs', ['--client', 'pi'], { args: { command } })
+        ? runHookScript('agenfk-pr-hook.mjs', ['--client', harness], { args: { command } })
         : null,
     readDefaultModel,
     readTranscriptModel,
@@ -914,6 +929,7 @@ export function defaultDeps(): PiExtensionDeps {
 // ── Extension entry point ────────────────────────────────────────────────────
 
 export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps()): void {
+  const harness = hostHarness(pi);
   // Cache the most recent model_select id. resolveModelSource prefers the live
   // per-command env, then ctx.getModel(), then this cache, then the transcript,
   // and only then ~/.pi/agent/settings.json (deps.readDefaultModel).
@@ -1061,7 +1077,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try {
       const model = modelFor(ctx);
       const suffix = model ? ` — model: ${model}` : '';
-      ctx?.ui?.notify?.(`[agenfk] extension active (pi)${suffix}`, 'info');
+      ctx?.ui?.notify?.(`[agenfk] extension active (${harness})${suffix}`, 'info');
     } catch { /* never break the host */ }
   });
 
@@ -1105,7 +1121,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
           // so the pr.opened/pr.updated event can't carry a guessed model. Mutate
           // the key that holds the command (pi's supported way to modify tool
           // arguments), never a blank sibling the tool does not run.
-          const rewritten = injectDeterministicModel(command, modelFor(ctx));
+          const rewritten = injectDeterministicModel(command, modelFor(ctx), harness);
           if (rewritten !== command) input[commandKey] = rewritten;
           const v = deps.enforcerVerdict(command);
           if (v && v.decision === 'block') return { block: true, reason: v.reason };
@@ -1130,11 +1146,11 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try {
       if (event?.toolName !== 'bash') return;
       const command = event?.input?.command ?? event?.input?.cmd;
-      const r = deps.prReminder(command);
+      const r = deps.prReminder(command, harness);
       if (r && r.message) {
         const model = modelFor(ctx);
         pi.sendMessage(
-          { customType: 'agenfk-pr', content: composeReminder(r.message, model), display: true },
+          { customType: 'agenfk-pr', content: composeReminder(r.message, model, harness), display: true },
           { deliverAs: 'steer', triggerTurn: false },
         );
       }

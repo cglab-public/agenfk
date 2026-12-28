@@ -29,6 +29,7 @@ export const TOKEN_CLIENTS = [
   'cursor',
   'opencode',
   'pi',
+  'omp',
   'agy',
 ] as const;
 
