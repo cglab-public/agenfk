@@ -7,8 +7,8 @@
  */
 
 export type AirlockMode = 'off' | 'observe' | 'enforce';
-/** The clients Airlock launches and judges (GH-356 added Claude Code and Codex, with no launch gate). */
-export const AIRLOCK_CLIENTS = Object.freeze(['pi', 'opencode', 'claude', 'codex'] as const);
+/** The clients Airlock launches and judges (GH-356 added Claude Code and Codex; GH-429 added Antigravity CLI). */
+export const AIRLOCK_CLIENTS = Object.freeze(['pi', 'omp', 'opencode', 'claude', 'codex', 'agy'] as const);
 export type AirlockClient = (typeof AIRLOCK_CLIENTS)[number];
 
 /** What makes a decision an alert (TEL-2). Here, not in alerts.ts, so interfaces.ts stays free of node imports. */
@@ -90,8 +90,13 @@ export interface AirlockPolicy {
 export const AIRLOCK_HOME_ACCESS = Object.freeze(['protect-credentials', 'home-read-only', 'home-read-write'] as const);
 export type AirlockHomeAccess = (typeof AIRLOCK_HOME_ACCESS)[number];
 
+/** The first agenfk that applies an override's `mode` (GH-432); an older one drops it, and stays in the org's mode. */
+export const AIRLOCK_PROJECT_MODE_SINCE = '2.2.0-beta.13';
+
 /** Adds to the org's host lists (a deny always outranks an allow); each rule set, and a machine image, wins over the org's. */
 export interface AirlockProjectOverride {
+  /** Holds the project to enforce while the org observes (GH-432). Never loosens, and an org that is off stays off. */
+  mode?: 'enforce';
   hosts?: AirlockHostLists;
   rules?: Partial<AirlockRules>;
   /** The project's own machine image, over the org's. */

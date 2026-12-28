@@ -2292,19 +2292,27 @@ export class SQLiteStorageProvider implements StorageProvider {
         item_id TEXT PRIMARY KEY,
         since TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS airlock_enforced_items (
+        item_id TEXT PRIMARY KEY,
+        since TEXT NOT NULL
+      );
     `);
   }
 
   /** Ids per IN (...) query: well under SQLite's bound-parameter limit. */
   static readonly AIRLOCK_COVERAGE_BATCH = 500;
 
-  async markAirlockCovered(itemIds: string[], since: string): Promise<void> {
+  async markAirlockCovered(itemIds: string[], since: string, enforced = false): Promise<void> {
     const ids = [...new Set(itemIds.filter((id) => typeof id === 'string' && id))];
     if (!ids.length) return;
     const insert = this.database.prepare('INSERT OR IGNORE INTO airlock_covered_items (item_id, since) VALUES (?, ?)');
+    const enforce = this.database.prepare('INSERT OR IGNORE INTO airlock_enforced_items (item_id, since) VALUES (?, ?)');
     this.database.exec('BEGIN');
     try {
-      for (const id of ids) insert.run(id, since);
+      for (const id of ids) {
+        insert.run(id, since);
+        if (enforced) enforce.run(id, since);
+      }
       this.database.exec('COMMIT');
     } catch (e) {
       this.database.exec('ROLLBACK');
@@ -2313,12 +2321,20 @@ export class SQLiteStorageProvider implements StorageProvider {
   }
 
   async airlockCoveredAmong(itemIds: string[]): Promise<string[]> {
+    return this.airlockRecordedAmong('airlock_covered_items', itemIds);
+  }
+
+  async airlockEnforcedAmong(itemIds: string[]): Promise<string[]> {
+    return this.airlockRecordedAmong('airlock_enforced_items', itemIds);
+  }
+
+  private airlockRecordedAmong(table: 'airlock_covered_items' | 'airlock_enforced_items', itemIds: string[]): string[] {
     const ids = [...new Set(itemIds)];
     const found: string[] = [];
     for (let i = 0; i < ids.length; i += SQLiteStorageProvider.AIRLOCK_COVERAGE_BATCH) {
       const batch = ids.slice(i, i + SQLiteStorageProvider.AIRLOCK_COVERAGE_BATCH);
       const rows = this.database
-        .prepare(`SELECT item_id FROM airlock_covered_items WHERE item_id IN (${batch.map(() => '?').join(',')})`)
+        .prepare(`SELECT item_id FROM ${table} WHERE item_id IN (${batch.map(() => '?').join(',')})`)
         .all(...batch) as { item_id: string }[];
       found.push(...rows.map((r) => r.item_id));
     }

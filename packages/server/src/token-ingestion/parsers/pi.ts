@@ -27,7 +27,17 @@ interface PiState {
  * The header is only at the top of the file, so it is saved in `ctx.state`
  * for passes that start further down.
  */
-export const parsePiJsonl: SessionLogParser = (text, sourcePath, baseOffset, ctx) => {
+export const parsePiJsonl: SessionLogParser = (...args) => parseSession('pi', ...args);
+
+/**
+ * The same for omp, pi's fork (GH-455). Three differences: reasoning tokens are
+ * `reasoningTokens`; calls outside the conversation (titles, compaction, judges)
+ * are `model_usage` records of their own; and a fork keeps each entry's id and
+ * the message's own time, which identify a turn that has no response id.
+ */
+export const parseOmpJsonl: SessionLogParser = (...args) => parseSession('omp', ...args);
+
+function parseSession(client: 'pi' | 'omp', ...[text, sourcePath, baseOffset, ctx]: Parameters<SessionLogParser>): TokenEvent[] {
   const events: TokenEvent[] = [];
   const saved = (ctx?.state ?? null) as PiState | null;
   let sessionId = saved?.sessionId ?? '';
@@ -46,9 +56,10 @@ export const parsePiJsonl: SessionLogParser = (text, sourcePath, baseOffset, ctx
       if (typeof obj.cwd === 'string') cwd = obj.cwd;
       continue;
     }
-    if (obj?.type !== 'message') continue;
-    const msg = obj.message;
-    if (msg?.role !== 'assistant') continue;
+    const sideCall = client === 'omp' && obj?.type === 'model_usage';
+    if (obj?.type !== 'message' && !sideCall) continue;
+    const msg = sideCall ? obj : obj.message;
+    if (!sideCall && msg?.role !== 'assistant') continue;
     const usage = msg.usage;
     if (!usage || typeof usage !== 'object') continue;
 
@@ -56,19 +67,20 @@ export const parsePiJsonl: SessionLogParser = (text, sourcePath, baseOffset, ctx
     const output = numberOr(usage.output, 0);
     const cacheRead = numberOr(usage.cacheRead, 0);
     const cacheWrite = numberOr(usage.cacheWrite, 0);
-    const reasoning = numberOr(usage.reasoning, 0);
+    const reasoning = numberOr(usage.reasoning ?? usage.reasoningTokens, 0);
     const total = numberOr(usage.totalTokens, input + output + cacheRead + cacheWrite);
     if (input + output + cacheRead + cacheWrite + total === 0) continue;
 
     const responseId = typeof msg.responseId === 'string' && msg.responseId ? msg.responseId : undefined;
     const recordId = typeof obj.id === 'string' ? obj.id : undefined;
-    const dedupKey = responseId ?? (recordId ? `${sessionId}:${recordId}` : undefined);
+    const origin = client === 'omp' ? msg.timestamp ?? obj.timestamp : sessionId;
+    const dedupKey = responseId ?? (recordId ? `${origin}:${recordId}` : undefined);
     const cost = usage.cost && typeof usage.cost === 'object' ? usage.cost.total : undefined;
 
     events.push({
       id: randomUUID(),
       ts: String(obj.timestamp ?? new Date().toISOString()),
-      client: 'pi',
+      client,
       sessionId,
       turnId: recordId,
       model: String(msg.model ?? 'unknown'),
@@ -89,5 +101,5 @@ export const parsePiJsonl: SessionLogParser = (text, sourcePath, baseOffset, ctx
 
   if (ctx) ctx.state = { sessionId, cwd } satisfies PiState;
   return events;
-};
+}
 

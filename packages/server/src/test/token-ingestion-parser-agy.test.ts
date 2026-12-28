@@ -5,7 +5,8 @@ import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { DatabaseSync } from 'node:sqlite';
 import type { TokenEvent, IngestionState } from '@agenfk/core';
-import { parseAgyJsonl, resolveAgyCwd } from '../token-ingestion/parsers/agy';
+import { parseAgyJsonl } from '../token-ingestion/parsers/agy';
+import { resolveAgyCwd } from '../token-ingestion/agyConversations';
 import { ingestOnce, processFile, type ParserContext } from '../token-ingestion/watcher';
 import { defaultIngestionSources } from '../token-ingestion/service';
 

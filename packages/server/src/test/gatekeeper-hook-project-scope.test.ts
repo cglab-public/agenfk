@@ -65,7 +65,7 @@ fs.writeFileSync(path.join(worktreeTop, '.git'), `gitdir: ${path.join(home, 'rep
 fs.writeFileSync(path.join(worktreeTop, '.agenfk', 'project.json'), JSON.stringify({ verifyCommand: 'npm test' }));
 
 // A linked worktree of a checkout this machine has not linked either: no id anywhere.
-const unlinkedMain = path.join(home, 'repo-unlinked-main');
+const unlinkedMain = path.join(home, 'repo unlinked main');
 const unlinkedWorktree = path.join(home, 'repo-unlinked-feature');
 const fileInUnlinkedWorktree = path.join(unlinkedWorktree, 'src', 'app.ts');
 fs.mkdirSync(path.join(unlinkedMain, '.agenfk'), { recursive: true });
@@ -199,7 +199,8 @@ describe('gatekeeper hook — project scope', () => {
     items = activeInA;
     const reason = await hookReason(fileInUnlinkedWorktree);
     expect(reason).toContain(`this is a git worktree of ${unlinkedMain}, which is not linked`);
-    expect(reason).toContain(`cd ${unlinkedMain} && agenfk init --project <id>`);
+    // Run verbatim by an agent, so a folder with a space has to survive the shell.
+    expect(reason).toContain(`cd "${unlinkedMain}" && agenfk init --project <id>`);
     expect(requested).toEqual([]);
   });
 

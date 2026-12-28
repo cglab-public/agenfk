@@ -284,6 +284,26 @@ describe('CardDetailModal', () => {
     expect(screen.queryByRole('button', { name: /^Usage/ })).toBeNull();
   });
 
+  it('GH-411: a parent with no usage of its own has a Usage tab once something under it has', () => {
+    const { usageByStep, ...epic } = mockItem as any;
+    const story = { ...epic, id: 'story', parentId: epic.id };
+    const task = { ...epic, id: 'task', parentId: 'story' };
+    const modal = (allItems: any[]) => (
+      <CardDetailModal
+        item={epic}
+        allItems={allItems}
+        onClose={() => {}}
+        onSelectItem={() => {}}
+        onAddItem={async () => {}}
+        onDeleteItem={async () => {}}
+      />
+    );
+    const { rerender } = render(modal([epic, story, task]), { wrapper });
+    expect(screen.queryByRole('button', { name: /^Usage/ })).toBeNull();
+    rerender(modal([epic, story, { ...task, usageByStep }]));
+    expect(screen.getByRole('button', { name: /^Usage/ })).toBeDefined();
+  });
+
   it('should render subitems for stories', async () => {
     const subitem = { id: 'sub1', parentId: 'i1', title: 'Sub Task', type: ItemType.TASK, status: Status.DONE };
     render(

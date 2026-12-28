@@ -169,40 +169,52 @@ export function checkClaudeCodeEnforcement(
   };
 }
 
+/** What the native extension actually calls. Absent, pi and omp fail open. */
+export const PI_DELEGATES = ['agenfk-gatekeeper.mjs', 'agenfk-mcp-enforcer.mjs'] as const;
+/** omp loads the same extension (GH-455), so it calls the same scripts. */
+export const OMP_DELEGATES = PI_DELEGATES;
+
 /**
- * pi's extension, which is mechanical parity with the Claude Code hooks rather
- * than instructional rules — so its absence is the same class of problem, and
- * health never looked for it at all.
+ * The native extension, which is mechanical parity with the Claude Code hooks
+ * rather than instructional rules — so its absence is the same class of
+ * problem, and health never looked for it at all.
+ *
+ * The extension is a delegator, not the enforcement itself: every decision goes
+ * to ~/.agenfk/bin/*.mjs, and its runner returns null on a spawn failure so as
+ * never to break the host. Extension present + scripts gone means every edit is
+ * allowed, silently — the same half-installed state the Claude check catches,
+ * which this one used to report as healthy.
  */
+function checkNativeExtension(
+  extensionPath: string,
+  fix: string,
+  extensionExists: boolean,
+  scriptExists: (script: string) => boolean,
+): EnforcementResult {
+  const missing = extensionExists ? [] : [extensionPath];
+  const missingBinaries = extensionExists ? PI_DELEGATES.filter(script => !scriptExists(script)) : [];
+  const ok = missing.length === 0 && missingBinaries.length === 0;
+  return { ok, missing, missingBinaries, hint: ok ? undefined : fix };
+}
+
 export function checkPiEnforcement(
   extensionExists: boolean,
   scriptExists: (script: string) => boolean,
 ): EnforcementResult {
-  const missing = extensionExists ? [] : ['~/.pi/agent/extensions/agenfk.ts'];
-  /*
-   * The extension is a delegator, not the enforcement itself: every decision
-   * goes to ~/.agenfk/bin/*.mjs, and its runner returns null on a spawn
-   * failure so as never to break the host. Extension present + scripts gone
-   * means every edit is allowed, silently — the same half-installed state the
-   * Claude check catches, which this one used to report as healthy.
-   */
-  const missingBinaries = extensionExists
-    ? PI_DELEGATES.filter(script => !scriptExists(script))
-    : [];
-  return {
-    ok: missing.length === 0 && missingBinaries.length === 0,
-    missing,
-    missingBinaries,
-    /*
-     * NOT `agenfk integration install pi`. That command does not exist — pi is
-     * in neither alias list and the CLI exits with "Unknown integration: pi".
-     * Only a full, un-scoped installer run ships the extension.
-     */
-    hint: missing.length === 0 && missingBinaries.length === 0
-      ? undefined
-      : 'npx agenfk@latest    (pi is not a scoped integration; it ships with a full install)',
-  };
+  return checkNativeExtension(
+    '~/.pi/agent/extensions/agenfk.ts',
+    'npx agenfk@latest    (a full install ships the extension and the scripts it calls)',
+    extensionExists, scriptExists,
+  );
 }
 
-/** What the pi extension actually calls. Absent, pi fails open. */
-export const PI_DELEGATES = ['agenfk-gatekeeper.mjs', 'agenfk-mcp-enforcer.mjs'] as const;
+/** omp (Oh My Pi) never reads ~/.pi, so a healthy pi says nothing about it. */
+export function checkOmpEnforcement(
+  extensionExists: boolean,
+  scriptExists: (script: string) => boolean,
+): EnforcementResult {
+  // A scoped install writes the scripts as well as the extension, so it fixes both.
+  return checkNativeExtension(
+    '~/.omp/agent/extensions/agenfk.ts', 'agenfk integration install omp', extensionExists, scriptExists,
+  );
+}

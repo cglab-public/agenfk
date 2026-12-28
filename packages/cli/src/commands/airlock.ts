@@ -8,9 +8,17 @@ import { execFileSync, spawnSync } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { getApiUrl } from '@agenfk/telemetry';
-import { resolveProjectIdentity, linkedWorktreeOf, AIRLOCK_CLIENTS, type AirlockClient } from '@agenfk/core';
+import { type AirlockPolicy, effectivePolicyFor,
+  resolveProjectIdentity,
+  linkedWorktreeOf,
+  AIRLOCK_CLIENTS,
+  ompSessionRoots,
+  readReadonlySyncCache,
+  readonlyCacheToPolicyView,
+  type AirlockClient,
+} from '@agenfk/core';
 import { resolveDashboardUrl } from '../uiUrl.js';
-import { runAirlockLaunch, AirlockLaunchError, workspaceOf, type LaunchDeps, type LaunchOptions } from '../airlock/launch.js';
+import { runAirlockLaunch, AirlockLaunchError, MAX_POLICY_AGE_HOURS, workspaceOf, type LaunchDeps, type LaunchOptions } from '../airlock/launch.js';
 import { runAirlockExec, scopedCommandEnv, EXEC_CANNOT_SANDBOX, type ExecDeps } from '../airlock/exec.js';
 import { SmolvmRuntime, runAirlockReset } from '../airlock/smolvm.js';
 import { readJsonFile, readRegularFile } from '../airlock/safeRead.js';
@@ -172,6 +180,49 @@ export function ensureProjectRootVia(
 const policyUrl = (apiUrl: string, projectId?: string | null): string =>
   `${apiUrl}/airlock/policy${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`;
 
+/**
+ * The cached org policy for a project, where one of its overrides could enforce while the org
+ * observes (GH-432). The repository is the one the server pinned (repoPins.ts), which no sandbox can
+ * write; the checkout's own remote it could change. Not knowing it, nothing says the project may observe.
+ */
+function offlinePolicyFor(policy: AirlockPolicy, projectId: string | null, pinsFile: string): AirlockPolicy {
+  if (policy.mode !== 'observe' || !projectId || !Object.values(policy.projects ?? {}).some((o) => o.mode)) return policy;
+  let url: unknown;
+  try { url = JSON.parse(fs.readFileSync(pinsFile, 'utf8'))?.[projectId]?.url; } catch { /* none */ }
+  if (typeof url !== 'string') {
+    throw new Error(`no AgEnFK server answers, and the repository of project ${projectId} is not known without it, so whether the policy enforces for it cannot be told: start it (agenfk up)`);
+  }
+  return effectivePolicyFor(policy, { repo: url, projectId });
+}
+
+/**
+ * Fetch Airlock policy from the local AgEnFK server, falling back to the local
+ * read-only Hub sync cache (`agenfk hub sync --readonly`) when the local server
+ * is not running (e.g. ephemeral workers without `agenfk hub join`).
+ */
+export async function fetchAirlockPolicyWithFallback(
+  url: string,
+  get: (url: string, opts?: any) => Promise<{ data: any }> = axios.get,
+  opts?: object,
+  cacheDir?: string,
+  pinsFile: string = path.join(os.homedir(), '.agenfk', 'airlock', 'repo-pins.json'),
+): Promise<any> {
+  try {
+    const res = opts !== undefined ? await get(url, opts) : await get(url);
+    return res.data;
+  } catch (e: any) {
+    // Only fall back on transport/connection failure (no HTTP response from a running server).
+    if (!e?.response) {
+      const cached = readReadonlySyncCache(cacheDir);
+      if (cached) {
+        const view = readonlyCacheToPolicyView(cached);
+        return { ...view, effective: offlinePolicyFor(view.effective, new URL(url).searchParams.get('projectId'), pinsFile) };
+      }
+    }
+    throw e;
+  }
+}
+
 /** The real launcher's dependencies: this machine, this server, smolvm. */
 export function defaultLaunchDeps(): LaunchDeps {
   const home = os.homedir();
@@ -179,7 +230,7 @@ export function defaultLaunchDeps(): LaunchDeps {
   const agenfkVersion = () => (typeof __AGENFK_VERSION__ === 'string' ? __AGENFK_VERSION__
     : JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8')).version);
   return {
-    fetchPolicy: async (projectId) => (await axios.get(policyUrl(getApiUrl(), projectId), { timeout: 5000 })).data,
+    fetchPolicy: async (projectId) => fetchAirlockPolicyWithFallback(policyUrl(getApiUrl(), projectId), axios.get, { timeout: 5000 }),
     projectId: () => { try { return resolveProjectIdentity(process.cwd())?.projectId ?? null; } catch { return null; } },
     projectRoot: () => {
       try {
@@ -248,7 +299,7 @@ export function defaultLaunchDeps(): LaunchDeps {
 declare const __AGENFK_VERSION__: string | undefined;
 
 type Launch = (client: AirlockClient, args: string[], opts: LaunchOptions) => Promise<number>;
-type Exec = (command: string, opts: { cwd: string; processGroup: boolean; projectId?: string }) => Promise<number>;
+type Exec = (command: string, opts: { cwd: string; processGroup: boolean; projectId?: string; requireEnforce?: boolean }) => Promise<number>;
 
 /**
  * The real exec's dependencies (SX-2): the launcher's, as a command needs them,
@@ -265,7 +316,7 @@ export function defaultExecDeps(apiUrl: string, get: (url: string, opts: object)
     directServerPort = undefined;
   }
   return {
-    fetchPolicy: async (projectId) => (await get(policyUrl(apiUrl, projectId), { timeout: 5000 })).data as any,
+    fetchPolicy: async (projectId) => fetchAirlockPolicyWithFallback(policyUrl(apiUrl, projectId), get, { timeout: 5000 }),
     runtime: l.runtime, home: l.home, tmpDir: l.tmpDir, installDirs: l.installDirs,
     runtimePackageDir: l.runtimePackageDir, directServerPort, listDir: l.listDir, realpath: l.realpath,
     isDirectory: l.isDirectory, exists: l.exists, platform: l.platform, ensurePrivateDir: l.ensurePrivateDir,
@@ -276,16 +327,20 @@ export function defaultExecDeps(apiUrl: string, get: (url: string, opts: object)
 }
 
 /** The launcher's own options that take a value: they come before the client's name. */
-const LAUNCHER_OPTIONS = ['--key-env', '--login'];
+const LAUNCHER_OPTIONS = ['--key-env', '--login', '--max-policy-age'];
+/** GH-432: its own option without a value. */
+const REQUIRE_ENFORCE = '--require-enforce';
 const launcherOption = (tok: string) => LAUNCHER_OPTIONS.find((o) => tok === o || tok.startsWith(`${o}=`));
 
 /**
  * Where the client's name is in `argv` (what follows `airlock`), when it is a launch: only the
- * launcher's own options (--key-env NAME, --login MODE, or their =VALUE forms) come before it. Else null.
+ * launcher's own options (--key-env NAME, --login MODE, --max-policy-age HOURS, or their =VALUE
+ * forms, and --require-enforce) come before it. Else null.
  */
 function clientIndexOf(argv: readonly string[]): number | null {
   for (let i = 0; i < argv.length; i++) {
     if ((AIRLOCK_CLIENTS as readonly string[]).includes(argv[i])) return i;
+    if (argv[i] === REQUIRE_ENFORCE) continue;
     const o = launcherOption(argv[i]);
     if (!o) return null;
     if (argv[i] === o && i + 1 < argv.length) i++;
@@ -297,18 +352,35 @@ function clientIndexOf(argv: readonly string[]): number | null {
  * `agenfk airlock [--key-env NAME].. <client> <args..>` as typed: the launcher's own options
  * before the client's name, and every argument after it the client's, verbatim (user decision).
  */
-export function clientArgsOf(raw: readonly string[], client: string): { keyEnv: string[]; login?: 'host-held' | 'mount'; args: string[] } {
+export function clientArgsOf(raw: readonly string[], client: string): LaunchOptions & { args: string[] } {
   const keyEnv: string[] = [];
   let login: string | undefined;
+  let requireEnforce = false;
+  let maxAge: string | undefined;
   for (let i = raw.indexOf('airlock') + 1; i > 0 && i < raw.length; i++) {
     const tok = raw[i];
-    if (tok === client) return { keyEnv, ...(login !== undefined ? { login: login as 'host-held' | 'mount' } : {}), args: raw.slice(i + 1) };
+    if (tok === client) {
+      const hours = Number(maxAge);
+      if (maxAge !== undefined && !(maxAge.trim() && Number.isFinite(hours) && hours > 0)) {
+        throw new AirlockLaunchError(`--max-policy-age ${maxAge}: not a number of hours above 0. Nothing was launched.`);
+      }
+      return {
+        keyEnv,
+        ...(login !== undefined ? { login: login as 'host-held' | 'mount' } : {}),
+        ...(requireEnforce ? { requireEnforce } : {}),
+        ...(maxAge !== undefined ? { maxPolicyAgeHours: hours } : {}),
+        args: raw.slice(i + 1),
+      };
+    }
     if (tok === '--key-env' && i + 1 < raw.length) keyEnv.push(raw[++i]);
     else if (tok.startsWith('--key-env=')) keyEnv.push(tok.slice('--key-env='.length));
     // GH-356: how a claude or codex session logs in; the launcher refuses a value it does not know.
     else if (tok === '--login' && i + 1 < raw.length) login = raw[++i];
     else if (tok.startsWith('--login=')) login = tok.slice('--login='.length);
-    else throw new AirlockLaunchError(`${tok}: not an option of agenfk airlock ${client}. Its own options (--key-env NAME, --login host-held|mount) go before "${client}"; ${client}'s go after it.`);
+    else if (tok === REQUIRE_ENFORCE) requireEnforce = true;
+    else if (tok === '--max-policy-age' && i + 1 < raw.length) maxAge = raw[++i];
+    else if (tok.startsWith('--max-policy-age=')) maxAge = tok.slice('--max-policy-age='.length);
+    else throw new AirlockLaunchError(`${tok}: not an option of agenfk airlock ${client}. Its own options (--key-env NAME, --login host-held|mount, --require-enforce, --max-policy-age HOURS) go before "${client}"; ${client}'s go after it.`);
   }
   throw new AirlockLaunchError(`Could not find "${client}" on the command line.`);
 }
@@ -331,7 +403,7 @@ export function registerAirlockCommands(
   const install = overrides.install ?? ((opts: { ifEnabled: boolean }) => runAirlockInstall(opts, {
     ...installDeps(os.homedir()),
     log: (m) => console.log(m),
-    fetchPolicy: async () => (await axios.get(`${getApiUrl()}/airlock/policy`, { timeout: 5000 })).data,
+    fetchPolicy: async () => fetchAirlockPolicyWithFallback(`${getApiUrl()}/airlock/policy`, axios.get, { timeout: 5000 }),
   }));
   const reset = overrides.reset ?? ((workspace: string) => {
     const l = defaultLaunchDeps();
@@ -343,15 +415,21 @@ export function registerAirlockCommands(
   });
   const airlock = program
     .command('airlock')
-    .description('Airlock: the per-tool-call policy for pi, OpenCode, Claude Code and Codex sessions (read-only here; change it on the board)');
+    .description('Airlock: the per-tool-call policy for pi, omp, OpenCode, Claude Code and Codex sessions (read-only here; change it on the board)');
 
   airlock
     .command('status')
     .description('Show the Airlock policy in force: mode, coverage, source (hub or local) and revision. MCP: airlock_status.')
     .option('--json', 'Print the server answer as JSON')
+    .option('--cache-dir <dir>', 'Read-only Hub sync cache directory (fallback when local server is not running)')
     .action(async (options) => {
       try {
-        const { data } = await axios.get(`${getApiUrl()}/airlock/policy`);
+        const data = await fetchAirlockPolicyWithFallback(
+          `${getApiUrl()}/airlock/policy`,
+          axios.get,
+          undefined,
+          options.cacheDir,
+        );
         if (options.json) {
           console.log(JSON.stringify(data, null, 2));
           return;
@@ -416,15 +494,18 @@ export function registerAirlockCommands(
 
   airlock
     .command('learn')
-    .description('Learning mode: add to the proposed allowlist. --import-pi-sessions reads the pi session logs on this machine and sends host names, counts, the projects that reached each host and an address\'s reverse DNS name - never a command. With --hints, a model you pick writes one sentence per host from a few of its commands (secrets removed); the commands go to that model only. A person accepts the proposal on the board, or on the hub for a hub-joined installation. Writes no policy.')
+    .description('Learning mode: add to the proposed allowlist. --import-pi-sessions (or --import-omp-sessions) reads the pi (or omp) session logs on this machine and sends host names, counts, the projects that reached each host and an address\'s reverse DNS name - never a command. With --hints, a model you pick writes one sentence per host from a few of its commands (secrets removed); the commands go to that model only. A person accepts the proposal on the board, or on the hub for a hub-joined installation. Writes no policy.')
     .option('--import-pi-sessions', 'Import the hosts existing pi sessions reached')
-    .option('--dir <dir>', 'Where the pi session logs are (default ~/.pi/agent/sessions)')
+    .option('--import-omp-sessions', 'Import the hosts existing omp sessions reached')
+    .option('--dir <dir>', 'Where the session logs are (default ~/.pi/agent/sessions, or ~/.omp/agent/sessions for omp)')
     .option('--hints <provider>', 'Who writes a hint per host: claude, codex or pi (your own CLI and login), or the http(s) URL of an OpenAI-compatible server (key in AGENFK_HINTS_API_KEY)')
     .option('--hints-model <id>', 'The model --hints asks (default: the provider\'s own)')
     .option('--json', 'Print the result as JSON')
     .action(async (options) => {
-      if (!options.importPiSessions) {
-        console.error(chalk.red('Nothing to do: pass --import-pi-sessions.'));
+      if (!options.importPiSessions === !options.importOmpSessions) {
+        console.error(chalk.red(options.importPiSessions
+          ? 'Import one client at a time: --import-pi-sessions or --import-omp-sessions.'
+          : 'Nothing to do: pass --import-pi-sessions or --import-omp-sessions.'));
         exit(1);
         return;
       }
@@ -437,7 +518,7 @@ export function registerAirlockCommands(
         return;
       }
       try {
-        const result = await runLearnImport({ dir: options.dir, hints, hintsModel: options.hintsModel }, {
+        const result = await runLearnImport({ client: options.importOmpSessions ? 'omp' : 'pi', dir: options.dir, hints, hintsModel: options.hintsModel }, {
           post: (url, body) => axios.post(url, body, { timeout: 30_000 }),
           apiUrl: getApiUrl(),
           log: (m) => { if (!options.json) console.log(chalk.gray(m)); },
@@ -463,7 +544,7 @@ export function registerAirlockCommands(
         if (!data?.joined) {
           console.log('Airlock dataset: off - this installation is not joined to a hub, so there is no dataset.');
         } else if (data.enabled) {
-          console.log(`Airlock dataset: ${chalk.bold('on')} - your organization's hub keeps this installation's Airlock-judged tool calls (pi, OpenCode, and Claude Code and Codex in Airlock), secrets removed.`);
+          console.log(`Airlock dataset: ${chalk.bold('on')} - your organization's hub keeps this installation's Airlock-judged tool calls (pi, omp, OpenCode, and Claude Code and Codex in Airlock), secrets removed.`);
         } else {
           console.log(`Airlock dataset: ${chalk.bold('off')} - an org admin switches it on (Admin -> Airlock -> Dataset).`);
         }
@@ -472,10 +553,12 @@ export function registerAirlockCommands(
 
   dataset
     .command('import')
-    .description('Send past pi and OpenCode sessions to the hub\'s Airlock dataset: every tool call, judged under the current policy and joined to its card, secrets removed here first. Only while this installation is joined to a hub whose dataset switch is on. Importing again adds nothing.')
+    .description('Send past pi, omp and OpenCode sessions to the hub\'s Airlock dataset: every tool call, judged under the current policy and joined to its card, secrets removed here first. Only while this installation is joined to a hub whose dataset switch is on. Importing again adds nothing.')
     .option('--pi-dir <dir>', 'Where pi\'s session logs are (default ~/.pi/agent/sessions)')
+    .option('--omp-dir <dir>', 'Where omp\'s session logs are (default: every omp profile\'s sessions folder)')
     .option('--opencode-db <path>', 'OpenCode\'s database, read-only (default ~/.local/share/opencode/opencode.db)')
     .option('--no-pi', 'Skip pi\'s sessions')
+    .option('--no-omp', 'Skip omp\'s sessions')
     .option('--no-opencode', 'Skip OpenCode\'s sessions')
     .option('--json', 'Print the result as JSON')
     .action(async (options) => {
@@ -483,6 +566,7 @@ export function registerAirlockCommands(
         const api = getApiUrl();
         const result = await runDatasetImport({
           piDir: options.pi === false ? null : (options.piDir ?? defaultPiSessionsDir()),
+          ompDirs: options.omp === false ? [] : (options.ompDir ? [options.ompDir] : ompSessionRoots(os.homedir())),
           openCodeDb: options.opencode === false ? null : (options.opencodeDb ?? defaultOpenCodeDb()),
         }, {
           status: async () => (await axios.get(`${api}/airlock/dataset`, { timeout: 10_000 })).data,
@@ -504,17 +588,20 @@ export function registerAirlockCommands(
     .requiredOption('--cwd <dir>', 'the directory to run it in (writable inside the sandbox)')
     .option('--project-id <id>', 'the AgEnFK project the command is for: its per-project Airlock overrides apply (the AgEnFK server passes the card\'s)')
     .option('--no-process-group', 'keep the command in exec\'s own process group (for a caller that kills that group whole, as the AgEnFK server does). A machine this exec starts runs in that group too: kill the group only to end the command, never to reap after it returned, or the machine stops and the next command boots it again')
+    .option('--require-enforce', 'hold the command to enforce though the policy observes (the AgEnFK server passes it for a card a launch with --require-enforce touched)')
     .argument('[command...]', 'the command, after --, as ONE argument, run with /bin/sh -c')
     .allowExcessArguments()
-    .action(async (words: string[], options: { cwd: string; processGroup: boolean; projectId?: string }) => {
+    .action(async (words: string[], options: { cwd: string; processGroup: boolean; projectId?: string; requireEnforce?: boolean }) => {
       // One argument, verbatim: joining several would lose their quoting (and could make shell operators of them).
       if ((words ?? []).length !== 1 || !words[0].trim()) {
         console.error(chalk.red('❌ agenfk airlock exec takes the command as one argument after --, e.g. agenfk airlock exec --cwd . -- \'npm test\'.'));
         return exit(EXEC_CANNOT_SANDBOX);
       }
       const command = words[0];
+      // airlock declares the option too (for a launch), and commander gives it to the parent wherever it stands.
+      const requireEnforce = options.requireEnforce || airlock.opts().requireEnforce;
       try {
-        exit(await exec(command, { cwd: options.cwd, processGroup: options.processGroup !== false, projectId: options.projectId }));
+        exit(await exec(command, { cwd: options.cwd, processGroup: options.processGroup !== false, projectId: options.projectId, ...(requireEnforce ? { requireEnforce: true } : {}) }));
       } catch (e) {
         console.error(chalk.red(`❌ ${(e as Error)?.message ?? String(e)}`));
         exit(EXEC_CANNOT_SANDBOX);
@@ -561,6 +648,9 @@ export function registerAirlockCommands(
   airlock.option('--key-env <name>', 'Before the client\'s name: an env var holding the model key, to mask (repeatable; the provider\'s usual one is masked already)');
   airlock.option('--login <mode>', 'For claude/codex, before the client\'s name: host-held (default; the guest gets a stand-in for a login the host holds) or mount (the machine gets its own copy of the login file)');
 
+  airlock.option(REQUIRE_ENFORCE, 'Before the client\'s name: hold this session to enforce though the organization observes, or do not start it (exit 125, and a last line of JSON on stderr: {"airlock":"refused","reason":...,"message":...}). Needs the AgEnFK server running');
+  airlock.option('--max-policy-age <hours>', `With --require-enforce: refuse rules from agenfk hub sync --readonly last checked longer ago than this (default ${MAX_POLICY_AGE_HOURS})`);
+
   // Commander's ancestors take their options from anywhere on the line (agenfk's -V, --toon, the
   // launcher's --key-env), so a launch is passed through them unparsed; the action reads the line.
   const rootParse = program.parseOptions.bind(program);
@@ -588,16 +678,21 @@ export function registerAirlockCommands(
       .helpOption(false);
     cmd.parseOptions = (argv: string[]) => ({ operands: [...argv], unknown: [] });
     cmd.action(async () => {
+      // Read off the command line as typed, which nothing above has parsed.
+      let root: Command = cmd;
+      while (root.parent) root = root.parent;
+      const raw = (root as Command & { rawArgs: string[] }).rawArgs;
       try {
-        // Read off the command line as typed, which nothing above has parsed.
-        let root: Command = cmd;
-        while (root.parent) root = root.parent;
-        const { keyEnv, login, args } = clientArgsOf((root as Command & { rawArgs: string[] }).rawArgs, client);
-        exit(await launch(client, args, { keyEnv, ...(login !== undefined ? { login } : {}) }));
+        const { args, ...opts } = clientArgsOf(raw, client);
+        exit(await launch(client, args, opts));
       } catch (e) {
-        const message = e instanceof AirlockLaunchError ? e.message : (e as Error)?.message ?? String(e);
+        const message = (e as Error)?.message ?? String(e);
         console.error(chalk.red(`❌ ${message}`));
-        exit(1);
+        const own = raw.slice(raw.indexOf('airlock') + 1);
+        if (!own.slice(0, own.indexOf(client)).includes(REQUIRE_ENFORCE)) return exit(1);
+        // GH-432: for the script that asked for enforce or nothing.
+        console.error(JSON.stringify({ airlock: 'refused', reason: e instanceof AirlockLaunchError ? e.reason : 'launch-refused', message }));
+        exit(EXEC_CANNOT_SANDBOX);
       }
     });
   }

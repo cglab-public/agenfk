@@ -58,7 +58,8 @@ const SCHEMA_PG = `
     external_id TEXT,
     reporting_version TEXT,
     payload TEXT NOT NULL,
-    child_hub_id TEXT
+    child_hub_id TEXT,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_events_org_time ON events(org_id, occurred_at);
   CREATE INDEX IF NOT EXISTS idx_events_user_time ON events(org_id, user_key, occurred_at);
@@ -766,7 +767,8 @@ const SCHEMA_PG = `
     not_reusable_reason TEXT,
     report_gz_b64 TEXT,
     report_bytes INTEGER,
-    received_at TEXT NOT NULL
+    received_at TEXT NOT NULL,
+    actor_kind TEXT NOT NULL DEFAULT 'human'
   );
   CREATE INDEX IF NOT EXISTS idx_receipts_repo
     ON receipts(org_id, remote_url, kind, content_tree);
@@ -788,6 +790,20 @@ const SCHEMA_PG = `
     revoked_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_ci_tokens_org ON ci_tokens(org_id);
+
+  -- Scoped service tokens (GH-432 / GH-433). Mirrors SQLite DDL above.
+  CREATE TABLE IF NOT EXISTS service_tokens (
+    token_hash TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    label TEXT,
+    created_at TEXT NOT NULL,
+    created_by_email TEXT,
+    revoked_at TEXT,
+    expires_at TEXT,
+    last_used_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_service_tokens_org ON service_tokens(org_id);
 `;
 
 /**
@@ -1019,6 +1035,9 @@ async function bootstrap(adapter: HubDb): Promise<void> {
     ['airlock_learning_reports', 'upload_hits', 'upload_hits INTEGER NOT NULL DEFAULT 0'],
     // What the installation's import knew of a host (2026-11-02).
     ['airlock_learning_reports', 'context_json', 'context_json TEXT'],
+    // GH-433: actor_kind discriminator ('human' | 'automation' | 'factory').
+    ['events', 'actor_kind', "actor_kind TEXT NOT NULL DEFAULT 'human'"],
+    ['receipts', 'actor_kind', "actor_kind TEXT NOT NULL DEFAULT 'human'"],
   ] as const) {
     // Scope the probe to `public`. information_schema.columns spans every
     // schema the role can see, so an unrelated application's `users.name`
@@ -1099,6 +1118,7 @@ async function bootstrap(adapter: HubDb): Promise<void> {
   // see ensureEventsIndexConcurrently.
   await ensureEventsIndexConcurrently(adapter, 'idx_events_org_project_time', 'events(org_id, project_id, occurred_at)');
   await ensureEventsIndexConcurrently(adapter, 'idx_events_org_item_type', 'events(org_id, item_id, type)');
+  await ensureEventsIndexConcurrently(adapter, 'idx_events_org_actor_kind', 'events(org_id, actor_kind, occurred_at)');
 
   // Canonicalise events.remote_url so the projects filter in the hub UI
   // doesn't show duplicates for repos expressed as ssh / https / with-or-
@@ -1183,6 +1203,15 @@ async function bootstrap(adapter: HubDb): Promise<void> {
     await adapter.exec("ALTER TABLE flows ADD COLUMN org_available INTEGER NOT NULL DEFAULT 0");
     // One-time backfill: the flow currently set as org default is implicitly available.
     await adapter.exec("UPDATE flows SET org_available = 1 WHERE id IN (SELECT flow_id FROM flow_assignments WHERE scope = 'org')");
+  }
+
+  // service_tokens.expires_at / last_used_at — tokens an admin manages (GH-432).
+  const stCols = await adapter.all<{ column_name: string }>(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='service_tokens'",
+  );
+  const stHave = new Set(stCols.map(c => c.column_name));
+  for (const col of ['expires_at', 'last_used_at']) {
+    if (!stHave.has(col)) await adapter.exec(`ALTER TABLE service_tokens ADD COLUMN ${col} TEXT`);
   }
 
   // repo_settings.producer_mode — RFC-002 Amendment 1 (GH #289). See the

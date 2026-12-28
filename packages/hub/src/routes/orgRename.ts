@@ -47,6 +47,7 @@ export const ORG_ID_CHILD_TABLES: readonly string[] = [
   'receipts',
   'repoint_campaigns',
   'rollups_daily',
+  'service_tokens',
   'upgrade_directives',
   'upgrade_dispatches',
   'upgrade_dispatch_fanout',

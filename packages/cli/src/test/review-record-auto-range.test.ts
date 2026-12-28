@@ -3,6 +3,8 @@
  * server, and a transcript refusal that lists the candidates.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as os from 'os';
+import * as path from 'path';
 
 const { mockExistsSync, mockReadFileSync } = vi.hoisted(() => ({
   mockExistsSync: vi.fn(),
@@ -44,8 +46,8 @@ vi.mock('child_process', () => ({
   default: { execSync: vi.fn(), spawn: vi.fn(), spawnSync: vi.fn() },
 }));
 const mockInquirerPrompt = vi.fn();
-const { mockSubagentTranscripts } = vi.hoisted(() => ({ mockSubagentTranscripts: vi.fn() }));
-vi.mock('../reviewTranscripts', () => ({ subagentTranscripts: mockSubagentTranscripts }));
+const { mockSubagentTranscripts, mockOmpSubagentTranscripts } = vi.hoisted(() => ({ mockSubagentTranscripts: vi.fn(), mockOmpSubagentTranscripts: vi.fn() }));
+vi.mock('../reviewTranscripts', () => ({ subagentTranscripts: mockSubagentTranscripts, ompSubagentTranscripts: mockOmpSubagentTranscripts }));
 vi.mock('inquirer', () => ({
   default: { prompt: mockInquirerPrompt },
 }));
@@ -130,6 +132,27 @@ describe('agenfk review record refused over its transcript (CGLAB-457)', () => {
     expect(out).toContain('agent-e.jsonl');
     expect(mockedAxios.post).toHaveBeenCalledTimes(1);
     expect(process.exit).toHaveBeenCalledWith(1);
+  });
+
+  it("lists an omp session's helpers, though Claude Code started omp (GH-455)", async () => {
+    const saved = { claude: process.env.CLAUDE_CODE_SESSION_ID, pi: process.env.PI_SESSION_FILE };
+    const own = path.join(os.homedir(), '.omp', 'agent', 'sessions', '-w', 't_sess-omp.jsonl');
+    Object.assign(process.env, { CLAUDE_CODE_SESSION_ID: 'outer', PI_SESSION_FILE: own });
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue('tok');
+    mockOmpSubagentTranscripts.mockReturnValue([{ path: '/h/CardReviewer.jsonl', prompt: 'Review the change', mtime: '2026-12-28T10:00:00.000Z' }]);
+    mockedAxios.post.mockRejectedValue({ response: { status: 400, data: { error: '/tmp/x.jsonl is not a transcript in a harness session folder' } } });
+    mockSubagentTranscripts.mockClear();
+    try {
+      await program.parseAsync(['node', 'agenfk', 'review', 'record', 'item-1', '--transcript', '/tmp/x.jsonl', '--findings', '[]']);
+    } finally {
+      for (const [k, v] of [['CLAUDE_CODE_SESSION_ID', saved.claude], ['PI_SESSION_FILE', saved.pi]] as const) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+    }
+    expect(mockOmpSubagentTranscripts).toHaveBeenCalledWith(own);
+    expect(mockSubagentTranscripts).not.toHaveBeenCalled();
+    expect(vi.mocked(console.error).mock.calls.flat().join('\n')).toContain('/h/CardReviewer.jsonl');
   });
 
   it('lists nothing on a refusal that is not about the transcript', async () => {

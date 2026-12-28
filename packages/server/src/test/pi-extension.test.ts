@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import * as path from 'path';
 // Importing the native pi extension. Pure helpers + the activate() default export
 // are exercised directly with a fake pi/ctx so no pi runtime is required.
 // @ts-ignore — .ts extension is loaded by pi via jiti; here we import it directly.
@@ -567,7 +568,7 @@ describe('activate(): PR-open reminder via tool_result', () => {
       ctxWithModel('anthropic', 'claude-opus-4-8'),
     );
 
-    expect(deps.prReminder).toHaveBeenCalledWith('gh pr create --fill');
+    expect(deps.prReminder).toHaveBeenCalledWith('gh pr create --fill', 'pi');
     expect(sent).toHaveLength(1);
     expect(sent[0].options.deliverAs).toBe('steer');
     expect(sent[0].message.customType).toBe('agenfk-pr');
@@ -793,6 +794,67 @@ describe('activate(): the host\'s extra mutating tools are gated too', () => {
 
     expect(await fire('tool_call', { toolName: 'read', input: { path: 'a.ts' } }, {})).toBeUndefined();
     expect(gatekeeperVerdict).not.toHaveBeenCalled();
+  });
+});
+
+// ── GH-455: omp's edit tool names its files inside one `input` string ────────
+//
+// Seen in a real omp 19.8.6 session: with no active task, an `edit` changed two
+// files. It carries no path argument, so the gatekeeper was never asked. The
+// shapes below are omp's edit modes (docs/tools/edit.md).
+
+describe('activate(): omp edits that carry no path argument', () => {
+  const gate = async (input: unknown, toolName = 'edit', blockOn: (f?: string) => boolean = () => false) => {
+    const { pi, fire } = makeFakePi();
+    const gatekeeperVerdict = vi.fn((f?: string) => (blockOn(f) ? { decision: 'block' as const, reason: 'no active task' } : null));
+    activate(pi as any, makeDeps({ gatekeeperVerdict }));
+    // Absolute as a real session's is: on Windows '/repo' alone has no drive.
+    const result = await fire('tool_call', { toolName, input }, { cwd: path.resolve('/repo') });
+    return { result, asked: gatekeeperVerdict.mock.calls.map(c => c[0]) };
+  };
+  const at = (rel: string) => path.resolve('/repo', rel);
+
+  it('sloppy (the default): asks about every file it opens, and blocks', async () => {
+    const input = '@@:open math.js\n@@:find\na\n@@:rep\nb\n@@:open test/math.test.js\n@@:find\nc\n@@:rep\nd';
+    expect((await gate({ input })).asked).toEqual([at('math.js'), at('test/math.test.js')]);
+    expect((await gate({ input }, 'edit', f => f === at('test/math.test.js'))).result)
+      .toEqual({ block: true, reason: 'no active task' });
+  });
+
+  it('hashline: asks about each section and the destination of a move', async () => {
+    const input = '*** Begin Patch\n[greet.py#A1B2]\nPUT 5.=5:\n+greet("team")\nMV lib/welcome.py\n[b.py#3C4D]\nREM\n*** End Patch';
+    expect((await gate({ input })).asked).toEqual([at('greet.py'), at('lib/welcome.py'), at('b.py')]);
+  });
+
+  it('magic: asks about each file heading', async () => {
+    expect((await gate({ input: '# src/jobs.ts\n- Declare `limit`.\n# src/parse.ts\n- Rename it.' })).asked)
+      .toEqual([at('src/jobs.ts'), at('src/parse.ts')]);
+  });
+
+  it('magic: an example inside the instructions does not replace the file being edited', async () => {
+    const input = '# README.md\n- Add this example:\n```\n@@:open /elsewhere/a.ts\n[/elsewhere/b.ts#1A2B]\n```\n';
+    expect((await gate({ input })).asked).toEqual([at('README.md')]);
+  });
+
+  it('magic: a comment inside a code fence is not a file', async () => {
+    const input = '# /tmp/job.sh\n- Add:\n```sh\n# Retry failed jobs\n```\n# /tmp/b.sh\n- Same.';
+    expect((await gate({ input })).asked).toEqual([at('/tmp/job.sh'), at('/tmp/b.sh')]);
+  });
+
+  it('a write in a format it does not know is judged by the session folder, not waved through', async () => {
+    const { asked, result } = await gate({ input: 'some future format' }, 'edit', () => true);
+    expect(asked).toHaveLength(1);
+    expect(path.dirname(asked[0]!)).toBe(path.resolve('/repo'));
+    expect(result).toEqual({ block: true, reason: 'no active task' });
+  });
+
+  it('a mutating tool reached through its xd:// device is judged the same way', async () => {
+    const { asked } = await gate({ path: 'xd://ast_edit', content: '{"ops":[]}' }, 'write');
+    expect(asked.map(f => path.dirname(f!))).toEqual([path.resolve('/repo')]);
+  });
+
+  it('a write to any other device touches no file and is not gated', async () => {
+    expect((await gate({ path: 'xd://web_search', content: '{}' }, 'write', () => true)).result).toBeUndefined();
   });
 });
 

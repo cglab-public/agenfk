@@ -1,6 +1,6 @@
 import axios from 'axios';
 import type { PricesData } from '@agenfk/flow-editor';
-import { AgEnFKItem, ItemType, Status, Flow, RegistryFlow, ActiveRunOutput, VerifyRunEntry, TokenEvent, NoCardUsage } from './types'; // We need to copy types or import from core if possible, but symlinking in Vite monorepo can be tricky without proper setup.
+import { AgEnFKItem, ItemType, Status, Flow, RegistryFlow, ActiveRunOutput, VerifyRunEntry, TokenEvent, NoCardUsage, ItemUsage } from './types'; // We need to copy types or import from core if possible, but symlinking in Vite monorepo can be tricky without proper setup.
 import { API_URL } from './apiUrl';
 import type { AirlockHostListsDto } from './airlockHostText';
 
@@ -115,7 +115,7 @@ export interface SettingsRuntimeDto { cpus: number; automaticSuiteRuns: number; 
 export type AirlockModeDto = 'off' | 'observe' | 'enforce';
 export type AirlockRuleActionDto = 'deny' | 'needs-human-approval' | 'off';
 /** The clients Airlock launches and judges (core's AIRLOCK_CLIENTS). */
-export type AirlockClientDto = 'pi' | 'opencode' | 'claude' | 'codex';
+export type AirlockClientDto = 'pi' | 'omp' | 'opencode' | 'claude' | 'codex' | 'agy';
 export interface AirlockModelSelectorDto { client?: AirlockClientDto | '*'; provider?: string; model?: string }
 export interface AirlockPolicyDto {
   schemaVersion: 1;
@@ -134,6 +134,8 @@ export interface AirlockPolicyDto {
 }
 /** Adds to the policy's host lists; each rule it sets wins over the policy's. */
 export interface AirlockProjectOverrideDto {
+  /** Holds the project to enforce while the policy observes (GH-432). */
+  mode?: 'enforce';
   hosts?: AirlockHostListsDto;
   rules?: Partial<AirlockPolicyDto['rules']>;
   /** The project's own machine image, over the policy's. */
@@ -306,6 +308,11 @@ export const api = {
   getTokenEvents: async (params: { itemId: string; since?: string }): Promise<TokenEvent[]> => {
     const { data } = await axios.get(`${API_URL}/token-events`, { params });
     return Array.isArray(data) ? data : [];
+  },
+  /** GH-411: a card's usage so far with its sub-cards', closed or not. */
+  getItemUsage: async (id: string): Promise<ItemUsage> => {
+    const { data } = await axios.get(`${API_URL}/items/${id}/usage`);
+    return data;
   },
   getItem: async (id: string) => {
     try {

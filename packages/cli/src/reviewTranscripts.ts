@@ -11,6 +11,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { ompParentSessionIds } from '@agenfk/core';
 
 export interface TranscriptCandidate {
   path: string;
@@ -71,4 +72,38 @@ export function subagentTranscripts(home: string, sessionId: string): Transcript
     }
   }
   return out.sort((a, b) => b.at - a.at).map(c => ({ path: c.path, prompt: c.prompt, mtime: c.mtime }));
+}
+
+/** The first prompt in an omp transcript, or null when the file is not one (omp's `changes.jsonl` beside them). */
+function ompPrompt(file: string): string | null {
+  let isSession = false;
+  for (const line of headOf(file).split('\n')) {
+    let r: any;
+    try { r = JSON.parse(line); } catch { continue; }
+    if (r?.type === 'session') isSession = true;
+    if (r?.type !== 'message' || r.message?.role !== 'user') continue;
+    const content = Array.isArray(r.message.content) ? r.message.content : [];
+    return content.map((c: any) => (c?.type === 'text' ? String(c.text ?? '') : '')).join(' ').replace(/\s+/g, ' ').trim().slice(0, PROMPT_CHARS);
+  }
+  return isSession ? '' : null;
+}
+
+/**
+ * GH-455: an omp session's helpers, newest first. omp keeps them in a folder named
+ * after the session's file, each under its task's name; a helper's own helpers are
+ * in that same folder, so for a helper it is the others beside it.
+ */
+export function ompSubagentTranscripts(sessionFile: string): TranscriptCandidate[] {
+  const dir = ompParentSessionIds(sessionFile).length ? path.dirname(sessionFile) : sessionFile.replace(/\.jsonl$/, '');
+  let names: string[];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const out: TranscriptCandidate[] = [];
+  for (const name of names) {
+    const file = path.join(dir, name);
+    if (!name.endsWith('.jsonl') || file === sessionFile) continue;
+    const prompt = ompPrompt(file);
+    if (prompt === null) continue;
+    try { out.push({ path: file, prompt, mtime: fs.statSync(file).mtime.toISOString() }); } catch { /* gone */ }
+  }
+  return out.sort((a, b) => b.mtime.localeCompare(a.mtime));
 }

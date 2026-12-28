@@ -71,6 +71,17 @@ export interface CardUsage {
   atStatus?: string;
 }
 
+/** GH-411: a card's usage so far with everything under it (GET /items/:id/usage). */
+export interface ItemUsage {
+  byModel: ModelUsage[];
+  total: UsageTotals;
+  /** The card plus its descendants. */
+  cards: number;
+  complete: boolean;
+  /** Each direct sub-card with everything under it. */
+  subCards: Array<{ id: string; title: string; total: UsageTotals }>;
+}
+
 /** One ingested model turn (GET /token-events). */
 export interface TokenEvent {
   id: string;

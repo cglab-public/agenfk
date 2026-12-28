@@ -123,6 +123,173 @@ describe('what the file may declare', () => {
     expect(value.settings.autoWorktree).toBeUndefined();
     expect(problems.join(' ')).toMatch(/autoWorktree/);
   });
+
+  describe('testReport in .agenfk/project.json', () => {
+    it('reads a full valid testReport configuration with all supported fields', () => {
+      const { value, problems } = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: 'pytest --junitxml=.agenfk/report.xml',
+          reportPath: '.agenfk/report.xml',
+          relatedCommand: 'pytest --testmon --junitxml=.agenfk/report.xml {files}',
+          relatedExtensions: ['py', '.TS', '.py'],
+          reuseIgnore: ['docs/**', '**/*.md'],
+          surface: ['tests/conftest.py', 'tests/fixtures'],
+          sandbox: true,
+        },
+      }));
+      expect(problems).toEqual([]);
+      expect(value.settings.testReport).toEqual({
+        format: 'junit-xml',
+        command: 'pytest --junitxml=.agenfk/report.xml',
+        reportPath: '.agenfk/report.xml',
+        relatedCommand: 'pytest --testmon --junitxml=.agenfk/report.xml {files}',
+        relatedExtensions: ['.py', '.ts'],
+        reuseIgnore: ['docs/**', '**/*.md'],
+        surface: ['tests/conftest.py', 'tests/fixtures'],
+        sandbox: true,
+      });
+    });
+
+    it('accepts vitest-json and multiple reportPath entries as string[]', () => {
+      const { value, problems } = readProjectFile(file({
+        testReport: {
+          format: 'vitest-json',
+          command: 'npx vitest run --reporter=json --outputFile=report.json',
+          reportPath: ['packages/a/report.json', 'packages/b/report.json'],
+          reuseIgnore: [],
+          sandbox: false,
+        },
+      }));
+      expect(problems).toEqual([]);
+      expect(value.settings.testReport).toEqual({
+        format: 'vitest-json',
+        command: 'npx vitest run --reporter=json --outputFile=report.json',
+        reportPath: ['packages/a/report.json', 'packages/b/report.json'],
+        reuseIgnore: [],
+        sandbox: false,
+      });
+    });
+
+    it('normalizes a single-element reportPath array to a string', () => {
+      const { value, problems } = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: 'pytest --junitxml=report.xml',
+          reportPath: ['report.xml'],
+        },
+      }));
+      expect(problems).toEqual([]);
+      expect(value.settings.testReport?.reportPath).toBe('report.xml');
+    });
+
+    it('ignores testReport when it is not an object and reports a problem', () => {
+      for (const bad of [null, 'junit-xml', ['a'], 42]) {
+        const { value, problems } = readProjectFile(file({ testReport: bad }));
+        expect(value.settings.testReport).toBeUndefined();
+        expect(problems.join(' ')).toMatch(/testReport.*object/i);
+      }
+    });
+
+    it('rejects testReport with invalid format or missing required fields without throwing', () => {
+      const { value, problems } = readProjectFile(file({
+        testReport: {
+          format: 'tap',
+          command: '',
+          reportPath: [],
+        },
+      }));
+      expect(value.settings.testReport).toBeUndefined();
+      expect(problems.join(' ')).toMatch(/testReport\.format/);
+      expect(problems.join(' ')).toMatch(/testReport\.command/);
+      expect(problems.join(' ')).toMatch(/testReport\.reportPath/);
+    });
+
+    it('refuses HOME_PATH in testReport.command and testReport.reportPath (string or array)', () => {
+      const badCmd = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: '/home/alice/.venv/bin/pytest --junitxml=report.xml',
+          reportPath: 'report.xml',
+        },
+      }));
+      expect(badCmd.value.settings.testReport).toBeUndefined();
+      expect(badCmd.problems.join(' ')).toMatch(/testReport\.command.*home/i);
+
+      const badPathStr = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: 'pytest --junitxml=report.xml',
+          reportPath: '~/reports/junit.xml',
+        },
+      }));
+      expect(badPathStr.value.settings.testReport).toBeUndefined();
+      expect(badPathStr.problems.join(' ')).toMatch(/testReport\.reportPath.*home/i);
+
+      const badPathArr = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: 'pytest --junitxml=report.xml',
+          reportPath: ['report.xml', '/Users/bob/other.xml'],
+        },
+      }));
+      expect(badPathArr.value.settings.testReport).toBeUndefined();
+      expect(badPathArr.problems.join(' ')).toMatch(/testReport\.reportPath.*home/i);
+    });
+
+    it('rejects relatedCommand missing {files} or containing HOME_PATH, keeping valid required fields', () => {
+      const missingPlaceholder = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: 'pytest --junitxml=report.xml',
+          reportPath: 'report.xml',
+          relatedCommand: 'pytest --testmon',
+        },
+      }));
+      expect(missingPlaceholder.value.settings.testReport).toEqual({
+        format: 'junit-xml',
+        command: 'pytest --junitxml=report.xml',
+        reportPath: 'report.xml',
+      });
+      expect(missingPlaceholder.problems.join(' ')).toMatch(/testReport\.relatedCommand.*\{files\}/i);
+
+      const homeRelated = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: 'pytest --junitxml=report.xml',
+          reportPath: 'report.xml',
+          relatedCommand: '/Users/alice/.venv/bin/pytest {files}',
+        },
+      }));
+      expect(homeRelated.value.settings.testReport?.relatedCommand).toBeUndefined();
+      expect(homeRelated.problems.join(' ')).toMatch(/testReport\.relatedCommand.*home/i);
+    });
+
+    it('rejects HOME_PATH in testReport.surface and invalid optional fields', () => {
+      const { value, problems } = readProjectFile(file({
+        testReport: {
+          format: 'junit-xml',
+          command: 'pytest --junitxml=report.xml',
+          reportPath: 'report.xml',
+          surface: ['tests/helpers', '/home/bob/fixtures'],
+          relatedExtensions: [],
+          reuseIgnore: [123],
+          sandbox: 'yes',
+          unknownField: true,
+        },
+      }));
+      expect(value.settings.testReport).toEqual({
+        format: 'junit-xml',
+        command: 'pytest --junitxml=report.xml',
+        reportPath: 'report.xml',
+      });
+      expect(problems.join(' ')).toMatch(/testReport\.surface.*home/i);
+      expect(problems.join(' ')).toMatch(/testReport\.relatedExtensions/);
+      expect(problems.join(' ')).toMatch(/testReport\.reuseIgnore/);
+      expect(problems.join(' ')).toMatch(/testReport\.sandbox/);
+      expect(problems.join(' ')).toMatch(/testReport\.unknownField/);
+    });
+  });
 });
 
 describe('who wins', () => {
@@ -158,5 +325,41 @@ describe('who wins', () => {
     const merged = mergeProjectSettings(null, stored);
     expect(merged.value).toEqual(stored);
     expect(merged.fromFile).toEqual([]);
+  });
+
+  it('uses the file testReport as the shared source over a stored SQLite testReport', () => {
+    const storedWithReport = {
+      ...stored,
+      testReport: {
+        format: 'vitest-json' as const,
+        command: 'npx vitest run',
+        reportPath: 'old.json',
+        relatedCommand: 'npx vitest related {files}',
+        sandbox: true,
+      },
+    };
+    const fileReport = {
+      format: 'junit-xml' as const,
+      command: 'pytest --junitxml=report.xml',
+      reportPath: 'report.xml',
+    };
+    const merged = mergeProjectSettings({ testReport: fileReport }, storedWithReport);
+    // File replaces testReport as a whole so stale local SQLite fields (e.g. vitest relatedCommand) do not leak.
+    expect(merged.value.testReport).toEqual(fileReport);
+    expect(merged.fromFile).toEqual(['testReport']);
+  });
+
+  it('keeps stored testReport when the file does not declare testReport', () => {
+    const storedWithReport = {
+      ...stored,
+      testReport: {
+        format: 'junit-xml' as const,
+        command: 'pytest --junitxml=report.xml',
+        reportPath: 'report.xml',
+      },
+    };
+    const merged = mergeProjectSettings({ autoWorktree: true, testReport: undefined }, storedWithReport);
+    expect(merged.value.testReport).toEqual(storedWithReport.testReport);
+    expect(merged.fromFile).toEqual(['autoWorktree']);
   });
 });

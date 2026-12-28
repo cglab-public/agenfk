@@ -11,7 +11,7 @@
  * with neither is estimated at today's prices, from the server's price table,
  * and said to be.
  */
-import type { AgEnFKItem, ModelUsage, TokenEvent, UsageTotals } from './types';
+import type { AgEnFKItem, ItemUsage, ModelUsage, TokenEvent, UsageTotals } from './types';
 
 export const zeroTotals = (): UsageTotals => ({
   turns: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, costUsd: 0, estimatedCostUsd: 0, unpricedTurns: 0,
@@ -98,7 +98,7 @@ export interface CardUsageSummary {
   steps: UsageRow[];
   byModel: ModelUsage[];
   total: UsageTotals;
-  /** Sub-cards the total includes (a closed parent's). */
+  /** Sub-cards the total includes. */
   subCards: number;
   /** False when not a single turn was recorded: "not measured", not zero. */
   measured: boolean;
@@ -118,11 +118,13 @@ export function closeTotalOf(item: Pick<AgEnFKItem, 'status' | 'cardUsage'>): Ag
 /**
  * The card's usage: its recorded steps, then the current step from `liveEvents`.
  * A closed card's total is the one recorded at close, which includes its
- * sub-cards; otherwise it is the steps plus the current one.
+ * sub-cards; an open parent's is `soFar`, its own and its sub-cards' turns up
+ * to now (GH-411); otherwise it is the steps plus the current one.
  */
 export function summarizeCardUsage(
   item: Pick<AgEnFKItem, 'status' | 'usageByStep' | 'cardUsage'> & Partial<Pick<AgEnFKItem, 'history' | 'createdAt'>>,
   liveEvents: TokenEvent[],
+  soFar?: ItemUsage | null,
 ): CardUsageSummary {
   const closed = closeTotalOf(item);
   const models = new ModelBuckets();
@@ -145,14 +147,15 @@ export function summarizeCardUsage(
   }
 
   const stepsComplete = steps.every((r) => r.complete);
-  if (closed) {
+  const whole = closed ?? soFar;
+  if (whole) {
     return {
       steps,
-      byModel: closed.byModel,
-      total: closed.total,
-      subCards: Math.max(0, closed.cards - 1),
-      measured: closed.total.turns > 0,
-      complete: closed.complete !== false && stepsComplete,
+      byModel: whole.byModel,
+      total: whole.total,
+      subCards: Math.max(0, whole.cards - 1),
+      measured: whole.total.turns > 0,
+      complete: whole.complete !== false && stepsComplete,
     };
   }
   return { steps, byModel: models.list(), total, subCards: 0, measured: total.turns > 0, complete: stepsComplete };

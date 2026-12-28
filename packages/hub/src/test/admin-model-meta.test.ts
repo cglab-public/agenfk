@@ -174,6 +174,9 @@ describe('admin model_meta', () => {
       await put('/v1/admin/models/meta', {
         model: 'agy', provider: 'Google', licenseClass: 'commercial', license: 'X',
       }).expect(400);
+      await put('/v1/admin/models/meta', {
+        model: 'omp', provider: 'Oh My Pi', licenseClass: 'open_weights', license: 'MIT',
+      }).expect(400);
     });
 
     it('rejects an over-long model id', async () => {
