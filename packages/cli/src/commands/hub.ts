@@ -9,7 +9,8 @@ import { getApiUrl, getInstallationId } from '@agenfk/telemetry';
 import { registerHubAdminCommands } from './hubAdmin';
 import { registerHubSkillCommands } from '../hubAdmin/skill';
 import { DEFAULT_SERVICE_TOKEN_ENV, runReadonlyHubSync } from './hubSyncReadonly';
-import { openUrlInBrowser } from '../openUrl';
+import { openUrlInBrowser, openUrlInBrowserChecked } from '../openUrl';
+import { confirmDiscoveredHub } from '../hub/confirmHub';
 import { canUseLoopbackBrowser, runLoopbackEnrollment } from '../hub/loopbackLogin';
 import {
   parseDeadletterLines,
@@ -24,6 +25,7 @@ import {
   type DeadletterIndicator,
   type RequeueFilters,
   type RequeueSummary,
+  writePrivateFileSync,
 } from '@agenfk/core';
 import { discoverHub, type HubSource } from '../hub/discovery';
 
@@ -430,10 +432,7 @@ function readHubConfig(): HubConfig | null {
 }
 
 function writeHubConfig(cfg: HubConfig): void {
-  fs.mkdirSync(path.dirname(hubConfigFile()), { recursive: true });
-  fs.writeFileSync(hubConfigFile(), JSON.stringify(cfg, null, 2), { mode: 0o600 });
-  // Re-apply mode in case the file already existed without 600 perms.
-  try { fs.chmodSync(hubConfigFile(), 0o600); } catch { /* ignore */ }
+  writePrivateFileSync(hubConfigFile(), JSON.stringify(cfg, null, 2));
 }
 
 function readVerifyToken(): string | null {
@@ -527,6 +526,11 @@ export function registerHubCommands(program: Command): void {
         source = found.source;
         discoveredOrg = found.orgId;
         console.log(chalk.gray(`Hub ${url} (source: ${source}).`));
+        if (source === 'dns' && !await confirmDiscoveredHub(url)) {
+          console.error(chalk.red('Not signed in: a Hub found in DNS is used only once you confirm it.'));
+          console.error(chalk.gray(`If that is your company's Hub: agenfk hub login --url ${url}`));
+          process.exit(1);
+        }
       }
 
       // Legacy path — explicit token + org, no browser.
@@ -599,11 +603,11 @@ export function registerHubCommands(program: Command): void {
           approved = await runLoopbackEnrollment({
             hubUrl: url,
             installation: identity,
-            onAuthorizeUrl: (authorizeUrl) => {
+            onAuthorizeUrl: async (authorizeUrl) => {
               console.log();
               console.log(chalk.gray('Opening your browser to sign in and connect this machine:'));
               console.log('  ' + chalk.underline(authorizeUrl));
-              if (!openUrlInBrowser(authorizeUrl)) {
+              if (!await openUrlInBrowserChecked(authorizeUrl)) {
                 browserOpened = false;
                 throw new Error('BROWSER_NOT_OPENED');
               }

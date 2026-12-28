@@ -14,14 +14,33 @@ import { execFile } from 'child_process';
  * Returns false (and opens nothing) for a URL it will not open; the caller has
  * already printed the URL, so the person can open it themselves.
  */
-export function openUrlInBrowser(url: string, platform: NodeJS.Platform = process.platform): boolean {
+function opener(url: string, platform: NodeJS.Platform): [string, string[]] | null {
   let parsed: URL;
-  try { parsed = new URL(url); } catch { return false; }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  try { parsed = new URL(url); } catch { return null; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   const href = parsed.href;
-  const [cmd, args] = platform === 'darwin' ? ['open', [href]]
+  return platform === 'darwin' ? ['open', [href]]
     : platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', href]]
     : ['xdg-open', [href]];
-  execFile(cmd, args, { windowsHide: true }, () => { /* best-effort: the URL is printed */ });
+}
+
+export function openUrlInBrowser(url: string, platform: NodeJS.Platform = process.platform): boolean {
+  const run = opener(url, platform);
+  if (!run) return false;
+  execFile(run[0], run[1], { windowsHide: true }, () => { /* best-effort: the URL is printed */ });
   return true;
+}
+
+/**
+ * The same, for a caller with another way in: false when the opener is missing or
+ * fails. One still running after `waitMs` counts as opened, since xdg-open can stay
+ * for as long as the browser does.
+ */
+export function openUrlInBrowserChecked(url: string, platform: NodeJS.Platform = process.platform, waitMs = 3000): Promise<boolean> {
+  const run = opener(url, platform);
+  if (!run) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(true), waitMs);
+    execFile(run[0], run[1], { windowsHide: true }, (err) => { clearTimeout(timer); resolve(!err); });
+  });
 }

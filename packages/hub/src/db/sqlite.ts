@@ -122,6 +122,10 @@ const SCHEMA_SQLITE = `
     -- BOUND when it is issued at approve time. Without it the device flow
     -- produced an unbound key, and an unbound key is never handed a fleet
     -- directive — the install went permanently invisible. (BUG 159360db.)
+    -- approved_by is who approved; consumed_at is set by the one poll that
+    -- collects the approval and mints the key, whichever hub process answers it.
+    approved_by TEXT,
+    consumed_at TEXT,
     installation_id TEXT,
     os_user TEXT,
     git_name TEXT,
@@ -1197,6 +1201,8 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
     if (!dcHave.has('os_user'))         raw.exec("ALTER TABLE device_codes ADD COLUMN os_user TEXT");
     if (!dcHave.has('git_name'))        raw.exec("ALTER TABLE device_codes ADD COLUMN git_name TEXT");
     if (!dcHave.has('git_email'))       raw.exec("ALTER TABLE device_codes ADD COLUMN git_email TEXT");
+    if (!dcHave.has('approved_by'))     raw.exec("ALTER TABLE device_codes ADD COLUMN approved_by TEXT");
+    if (!dcHave.has('consumed_at'))     raw.exec("ALTER TABLE device_codes ADD COLUMN consumed_at TEXT");
   }
 
   // repo_settings.producer_mode — RFC-002 Amendment 1 (GH #289). Who may

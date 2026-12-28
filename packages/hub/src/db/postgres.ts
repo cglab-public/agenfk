@@ -113,6 +113,10 @@ const SCHEMA_PG = `
     -- BOUND when it is issued at approve time. Without it the device flow
     -- produced an unbound key, and an unbound key is never handed a fleet
     -- directive — the install went permanently invisible. (BUG 159360db.)
+    -- approved_by is who approved; consumed_at is set by the one poll that
+    -- collects the approval and mints the key, whichever hub process answers it.
+    approved_by TEXT,
+    consumed_at TIMESTAMPTZ,
     installation_id TEXT,
     os_user TEXT,
     git_name TEXT,
@@ -1217,6 +1221,8 @@ async function migrate(adapter: HubDb): Promise<void> {
     if (!dcHave.has('os_user'))         await adapter.exec("ALTER TABLE device_codes ADD COLUMN os_user TEXT");
     if (!dcHave.has('git_name'))        await adapter.exec("ALTER TABLE device_codes ADD COLUMN git_name TEXT");
     if (!dcHave.has('git_email'))       await adapter.exec("ALTER TABLE device_codes ADD COLUMN git_email TEXT");
+    if (!dcHave.has('approved_by'))     await adapter.exec("ALTER TABLE device_codes ADD COLUMN IF NOT EXISTS approved_by TEXT");
+    if (!dcHave.has('consumed_at'))     await adapter.exec("ALTER TABLE device_codes ADD COLUMN IF NOT EXISTS consumed_at TIMESTAMPTZ");
   }
 
   if (!akHave.has('installation_id')) await adapter.exec("ALTER TABLE api_keys ADD COLUMN installation_id TEXT");

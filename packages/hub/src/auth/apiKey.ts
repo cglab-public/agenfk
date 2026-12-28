@@ -18,6 +18,8 @@ export interface ApiKeyContext {
   installationId?: string | null;
   /** Member who owns this key (Phase 2 self-enrollment). NULL for legacy/admin-issued keys. */
   userId?: string | null;
+  /** That member's role now; null for a key no member owns. */
+  memberRole?: string | null;
   /** Canonical lowercased email of the owning member when userId is set. */
   memberEmail?: string | null;
 }
@@ -49,18 +51,19 @@ export function requireApiKey(db: DB) {
         user_id: string | null;
         expires_at: string | Date | null;
         member_email: string | null;
+        member_role: string | null;
         member_active: number | null;
         member_org_id: string | null;
       }>(
         `SELECT k.org_id, k.revoked_at, k.installation_id, k.user_id, k.expires_at,
-                u.email AS member_email, u.active AS member_active, u.org_id AS member_org_id
+                u.email AS member_email, u.role AS member_role, u.active AS member_active, u.org_id AS member_org_id
            FROM api_keys k
            LEFT JOIN users u ON u.id = k.user_id
           WHERE k.token_hash = ?`,
         [tokenHash],
       );
       if (!row || row.revoked_at) {
-        res.status(401).json({ error: 'Invalid or revoked token' });
+        res.status(401).json({ error: 'Invalid or revoked token', code: 'token_invalid' });
         return;
       }
       if (row.expires_at) {
@@ -75,7 +78,7 @@ export function requireApiKey(db: DB) {
       }
       if (row.user_id) {
         if (!row.member_email || !Number(row.member_active) || row.member_org_id !== row.org_id) {
-          res.status(401).json({ error: 'Member account is inactive or removed; token rejected' });
+          res.status(401).json({ error: 'Member account is inactive or removed; token rejected', code: 'member_inactive' });
           return;
         }
       }
@@ -84,6 +87,7 @@ export function requireApiKey(db: DB) {
         tokenHash,
         installationId: row.installation_id ?? null,
         userId: row.user_id ?? null,
+        memberRole: row.member_role ?? null,
         memberEmail: row.member_email ? row.member_email.trim().toLowerCase() : null,
       };
       next();

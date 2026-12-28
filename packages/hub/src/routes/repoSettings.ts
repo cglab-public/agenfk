@@ -115,6 +115,11 @@ export function repoSettingsRouter(ctx: HubServerContext): Router {
     if (!installationId) {
       return res.status(403).json({ error: 'This call needs an api key bound to an installation', code: 'installation_key_required' });
     }
+    // Other machines run this command. A machine a member connected without an
+    // admin does not get to choose it; one an admin approved still does.
+    if (req.hubApiKey!.userId && req.hubApiKey!.memberRole !== 'admin') {
+      return res.status(403).json({ error: "An admin sets a repository's first verify command (Admin → Repositories)", code: 'admin_required' });
+    }
     let result;
     try {
       result = await initRepoCommand(ctx.db, orgId, req.body?.repo, req.body?.verifyCommand, installationId);

@@ -50,9 +50,9 @@ export function canUseLoopbackBrowser(
   if (platform === 'darwin' || platform === 'win32') {
     return !env.SSH_CONNECTION && !env.SSH_TTY;
   }
-  // WSL can launch the host Windows browser via cmd.exe / wslview even without X11.
-  if (env.WSL_DISTRO_NAME || env.WSL_INTEROP) return true;
   if (env.SSH_CONNECTION || env.SSH_TTY) return false;
+  // WSL can launch the host Windows browser even without X11.
+  if (env.WSL_DISTRO_NAME || env.WSL_INTEROP) return true;
   return Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
 }
 

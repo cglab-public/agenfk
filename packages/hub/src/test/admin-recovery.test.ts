@@ -21,6 +21,7 @@ import { randomUUID } from 'crypto';
 import supertest from 'supertest';
 import { createHubApp, configFromEnv } from '../server';
 import { createPasswordUser } from '../auth/password';
+import { issueApiKey } from '../auth/apiKey';
 import { drainApp } from './helpers/drainApp';
 
 const TEST_DB = path.join(os.tmpdir(), `agenfk-hub-recovery-${process.pid}.sqlite`);
@@ -90,6 +91,18 @@ describe('AGENFK_HUB_RESET_ADMIN_EMAIL', () => {
     const again = await recover(token);
     expect(again.status).toBe(401);
     expect(again.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('revokes the machine keys bound to the recovered account, and no others', async () => {
+    await ssoAdmin();
+    await boot({ resetAdminEmail: 'sso-admin@x' });
+    const { id } = await ctx.db.get("SELECT id FROM users WHERE email = 'sso-admin@x'", []);
+    const own = await issueApiKey(ctx.db, 'org', 'own', { installationId: 'i1', userId: id });
+    const other = await issueApiKey(ctx.db, 'org', 'fleet', { installationId: 'i2' });
+    const ping = async (t: string) => (await supertest(server).get('/v1/ping').set('Authorization', `Bearer ${t}`)).status;
+    expect([await ping(own), await ping(other)]).toEqual([200, 200]);
+    expect((await recover(printedToken())).status).toBe(200);
+    expect([await ping(own), await ping(other)]).toEqual([401, 200]);
   });
 
   it('expires', async () => {

@@ -70,6 +70,7 @@ export async function redeemAdminRecoveryToken(db: DB, orgId: string, token: unk
     if (consumed.changes !== 1) return;   // another request spent it first
     // The subject goes too, so the next SSO sign-in binds the row again.
     await db.run("UPDATE users SET password_hash = ?, provider = 'password', provider_subject = NULL WHERE id = ?", [hashPassword(password), user!.id]);
+    await db.run("UPDATE api_keys SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL", [user!.id]);
     spent = true;
   });
   return spent ? { user: user! } : refused;

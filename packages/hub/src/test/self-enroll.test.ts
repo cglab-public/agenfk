@@ -326,6 +326,75 @@ function backendSuite(name: string, makeApp: () => Promise<Awaited<ReturnType<ty
       });
     });
 
+    describe('what a Hub offers and what a member key may do', () => {
+      const approveDevice = async (cookie: string, inst: Record<string, unknown> = ALICE_INST) => {
+        const start = await supertest(server).post('/hub/device/start').send({ installation: inst });
+        const approve = await supertest(server).post('/hub/device/approve').set('Cookie', cookie).send({ userCode: start.body.userCode });
+        expect(approve.status, JSON.stringify(approve.body)).toBe(200);
+        return start.body.deviceCode as string;
+      };
+      const poll = (deviceCode: string) => supertest(server).post('/hub/device/poll').send({ deviceCode });
+
+      it('advertises the loopback login only while join mode is auto, so a developer on an invite-only Hub gets a code an admin can approve', async () => {
+        expect((await supertest(server).get('/auth/providers')).body.loopbackEnroll).toBe(true);
+        await ctx.db.run("UPDATE auth_config SET join_mode = 'off' WHERE org_id = 'org'");
+        expect((await supertest(server).get('/auth/providers')).body.loopbackEnroll).toBe(false);
+      });
+
+      it('hands over a device key whichever Hub process answers the poll: nothing waits in memory', async () => {
+        const deviceCode = await approveDevice(aliceCookie);
+        delete ctx._deviceTokens; // what another process, or this one restarted, has
+        const r = await poll(deviceCode);
+        expect(r.status, JSON.stringify(r.body)).toBe(200);
+        expect(r.body.status).toBe('approved');
+        expect((await supertest(server).get('/v1/ping').set('Authorization', `Bearer ${r.body.token}`)).status).toBe(200);
+      });
+
+      it('issues one key when several polls collect the same approval at once', async () => {
+        const deviceCode = await approveDevice(aliceCookie);
+        const rs = await Promise.all([1, 2, 3, 4].map(() => poll(deviceCode)));
+        expect(rs.map(r => r.status).sort()).toEqual([200, 410, 410, 410]);
+        expect(await ctx.db.all('SELECT token_hash FROM api_keys')).toHaveLength(1);
+      });
+
+      it('gives nothing to a poll when the approving member was deactivated since', async () => {
+        const deviceCode = await approveDevice(aliceCookie);
+        await ctx.db.run('UPDATE users SET active = 0 WHERE id = ?', [aliceId]);
+        expect((await poll(deviceCode)).status).toBe(403);
+        expect(await ctx.db.all('SELECT token_hash FROM api_keys')).toHaveLength(0);
+      });
+
+      it('keeps a device key an admin approved without an expiry', async () => {
+        const r = await poll(await approveDevice(adminCookie));
+        expect(r.body.expiresAt).toBeUndefined();
+        const row = await ctx.db.get<any>('SELECT user_id, expires_at FROM api_keys WHERE token_hash = ?', [hashToken(r.body.token)]);
+        expect([row.user_id ?? null, row.expires_at ?? null]).toEqual([null, null]);
+      });
+
+      it("refuses a viewer's key the first command of a repository, which other machines would run", async () => {
+        const init = (token: string, repo: string) => supertest(server).post('/v1/repo-settings/init')
+          .set('Authorization', `Bearer ${token}`).send({ repo, verifyCommand: 'npm test' });
+        const viewer = (await poll(await approveDevice(aliceCookie))).body.token;
+        const refused = await init(viewer, 'https://github.com/acme/one.git');
+        expect(refused.status).toBe(403);
+        expect(refused.body.code).toBe('admin_required');
+        expect(await ctx.db.all('SELECT remote_url FROM repo_settings')).toHaveLength(0);
+        // An installation an admin approved keeps the claim it has today.
+        const approved = (await poll(await approveDevice(adminCookie, { installationId: 'inst-admin-1' }))).body.token;
+        expect((await init(approved, 'https://github.com/acme/one.git')).status).toBe(201);
+      });
+
+      it('says with a code why a key is refused, so a client can tell it from a proxy', async () => {
+        const ping = (t: string) => supertest(server).get('/v1/ping').set('Authorization', `Bearer ${t}`);
+        const unknown = await ping('agk_nope');
+        expect([unknown.status, unknown.body.code]).toEqual([401, 'token_invalid']);
+        const token = (await poll(await approveDevice(aliceCookie))).body.token;
+        await ctx.db.run('UPDATE users SET active = 0 WHERE id = ?', [aliceId]);
+        const inactive = await ping(token);
+        expect([inactive.status, inactive.body.code]).toEqual([401, 'member_inactive']);
+      });
+    });
+
     describe('re-sign-in window, expiry, and revocation on user deactivate/delete', () => {
       it('exposes and validates selfEnrollTtlDays in auth-config and uses it when issuing keys', async () => {
         const initial = await supertest(server).get('/v1/admin/auth-config').set('Cookie', adminCookie);

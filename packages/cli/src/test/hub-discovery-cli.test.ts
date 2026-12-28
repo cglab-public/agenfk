@@ -20,7 +20,8 @@ const { sandboxHome } = vi.hoisted(() => {
   const path = require('path');
   return { sandboxHome: fs.mkdtempSync(path.join(os.tmpdir(), 'agenfk-hub-discovery-cli-')) };
 });
-const { mockGet, mockPost, mockDiscover } = vi.hoisted(() => ({
+const { mockGet, mockPost, mockDiscover, mockConfirm } = vi.hoisted(() => ({
+  mockConfirm: vi.fn(),
   mockGet: vi.fn(),
   mockPost: vi.fn(),
   mockDiscover: vi.fn(),
@@ -35,6 +36,7 @@ vi.mock('os', async (importOriginal) => {
   return { ...actual, default: actual, homedir: () => sandboxHome };
 });
 vi.mock('../hub/discovery', () => ({ discoverHub: mockDiscover }));
+vi.mock('../hub/confirmHub', () => ({ confirmDiscoveredHub: mockConfirm }));
 
 import { registerHubCommands } from '../commands/hub';
 
@@ -92,7 +94,7 @@ beforeEach(() => {
   fs.mkdirSync(AGENFK_DIR, { recursive: true });
   try { fs.unlinkSync(HUB_CONFIG); } catch { /* */ }
   fs.writeFileSync(VERIFY_TOKEN, 'verifytok');
-  mockGet.mockReset(); mockPost.mockReset(); mockDiscover.mockReset();
+  mockGet.mockReset(); mockPost.mockReset(); mockDiscover.mockReset(); mockConfirm.mockReset().mockResolvedValue(true);
   savedHubUrl = process.env.AGENFK_HUB_URL;
   delete process.env.AGENFK_HUB_URL;
   exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Error(`exit ${code}`); }) as any);
@@ -122,6 +124,44 @@ describe('hub login with no --url uses discovery', () => {
     expect(started).toEqual([`${DISCOVERED}/hub/device/start`]);
     const cfg = JSON.parse(fs.readFileSync(HUB_CONFIG, 'utf8'));
     expect(cfg).toEqual({ url: DISCOVERED, token: 'tok-dev', orgId: 'acme', source: 'dns' });
+  });
+
+  it.each([
+    ['the person says no', false],
+    ['there is no terminal to ask on', null],
+  ])('a Hub found in DNS is not contacted when %s', async (_n, answer) => {
+    mockConfirm.mockResolvedValue(answer);
+    mockDiscover.mockResolvedValue({ url: DISCOVERED, source: 'dns', orgId: 'acme', reasons: [] });
+    routeGets();
+    routeDeviceFlow();
+    await expect(run(['hub', 'login', '--no-open', '--token', 'tok'])).rejects.toThrow('exit 1');
+    expect(mockConfirm).toHaveBeenCalledWith(DISCOVERED);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(mockPost).not.toHaveBeenCalled();
+    expect(out(errSpy)).toContain(`agenfk hub login --url ${DISCOVERED}`);
+    expect(fs.existsSync(HUB_CONFIG)).toBe(false);
+  });
+
+  it.each(['managed', 'user', 'env'])('a Hub from %s is not asked about', async (source) => {
+    mockDiscover.mockResolvedValue({ url: DISCOVERED, source, reasons: [] });
+    routeGets();
+    routeDeviceFlow();
+    await run(['hub', 'login', '--no-open']);
+    expect(mockConfirm).not.toHaveBeenCalled();
+  });
+
+  it('replaces hub.json in one step, so a write that fails half way leaves the working one', async () => {
+    fs.writeFileSync(HUB_CONFIG, JSON.stringify({ url: DISCOVERED, token: 'tok-old', orgId: 'acme' }), { mode: 0o600 });
+    const before = fs.openSync(HUB_CONFIG, 'r');
+    mockDiscover.mockResolvedValue({ url: DISCOVERED, source: 'user', reasons: [] });
+    routeGets();
+    routeDeviceFlow();
+    try {
+      await run(['hub', 'login', '--no-open']);
+      // The old file was never written to: whoever has it open still reads it whole.
+      expect(JSON.parse(fs.readFileSync(before, 'utf8')).token).toBe('tok-old');
+    } finally { fs.closeSync(before); }
+    expect(JSON.parse(fs.readFileSync(HUB_CONFIG, 'utf8')).token).toBe('tok-dev');
   });
 
   it('says where the URL came from before signing in', async () => {

@@ -210,6 +210,40 @@ async function assertMemberCanEnrollInstallation(
   return null;
 }
 
+/**
+ * The key for an approved device code. The approver is read as they are now: an
+ * admin's approval gives the machine a key no member owns, without an expiry; a
+ * member's gives one bound to them, held to the same rules as when they approved.
+ */
+async function issueDeviceKey(
+  db: DB,
+  orgId: string,
+  approverId: string,
+  row: { user_code: string; installation_id: string | null; os_user: string | null; git_name: string | null; git_email: string | null },
+): Promise<{ token: string; expiresAt?: string } | { status: number; error: string }> {
+  const user = await db.get<{ role: string; active: number; org_id: string }>('SELECT role, active, org_id FROM users WHERE id = ?', [approverId]);
+  if (!user || !Number(user.active) || user.org_id !== orgId) return { status: 403, error: 'The account that approved this device is no longer active.' };
+  let member: { userId?: string; expiresAt?: string } = {};
+  if (user.role !== 'admin') {
+    const policy = await readSelfEnrollPolicy(db, orgId);
+    if (policy.joinMode !== 'auto' || !row.installation_id) return { status: 403, error: 'Admin role required' };
+    const denied = await assertMemberCanEnrollInstallation(db, orgId, approverId, row.installation_id);
+    if (denied) return denied;
+    member = { userId: approverId, expiresAt: isoPlus(policy.ttlDays * 86400) };
+  }
+  const id = { installationId: row.installation_id, osUser: row.os_user, gitName: row.git_name, gitEmail: row.git_email };
+  // Older CLIs send no identity: the label keeps its previous device:<code> form.
+  const label = id.installationId || id.gitEmail || id.osUser ? identityLabel('device', id, row.user_code) : `device:${row.user_code}`;
+  const token = await db.transaction(async () => {
+    // The machine now gets its key: record the installation, so an admin can
+    // manage it before its first event (GH-256). Not at approve time - a code
+    // nobody collects would leave a row that every fleet upgrade then targets.
+    if (id.installationId) await upsertInstallation(db, orgId, { ...id, installationId: id.installationId });
+    return issueApiKey(db, orgId, label, { ...id, ...member });
+  });
+  return { token, ...(member.expiresAt ? { expiresAt: member.expiresAt } : {}) };
+}
+
 export function connectRouter(ctx: HubServerContext): Router {
   const router = Router();
   const ipv6Bucket = (req: Request) => ipKeyGenerator(clientIp(req), 64);
@@ -446,16 +480,7 @@ export function connectRouter(ctx: HubServerContext): Router {
     const nowIso = new Date().toISOString();
     // Prune expired rows so the table self-cleans, then refuse if the pending
     // backlog is already saturated (cheap DoS guard). (bug 72f8da10.)
-    const expired = await ctx.db.all<{ device_code: string }>(
-      'SELECT device_code FROM device_codes WHERE expires_at < ?', [nowIso],
-    );
     await ctx.db.run('DELETE FROM device_codes WHERE expires_at < ?', [nowIso]);
-    // The plaintext bearer is held in memory until /device/poll collects it, and
-    // was deleted ONLY on a successful collection — so an approved code nobody
-    // polled left a live token in the process for the lifetime of the server,
-    // long after its row had been pruned. The map follows the rows.
-    const held: Map<string, string> | undefined = (ctx as any)._deviceTokens;
-    if (held) for (const row of expired) held.delete(row.device_code);
     const pending = await ctx.db.get<{ n: number }>(
       'SELECT COUNT(*) AS n FROM device_codes WHERE approved_at IS NULL AND expires_at > ?',
       [nowIso],
@@ -490,13 +515,15 @@ export function connectRouter(ctx: HubServerContext): Router {
     const { deviceCode } = req.body ?? {};
     if (typeof deviceCode !== 'string' || !deviceCode) { res.status(400).json({ error: 'deviceCode required' }); return; }
     const row = await ctx.db.get<{
-      org_id: string | null; token_hash: string | null; approved_at: string | null; expires_at: string;
-      installation_id: string | null; os_user: string | null; git_name: string | null; git_email: string | null;
+      user_code: string; org_id: string | null; approved_by: string | null; consumed_at: unknown; approved_at: unknown;
+      expires_at: string | Date; installation_id: string | null; os_user: string | null; git_name: string | null; git_email: string | null;
     }>(
-      'SELECT org_id, token_hash, approved_at, expires_at, installation_id, os_user, git_name, git_email FROM device_codes WHERE device_code = ?',
+      `SELECT user_code, org_id, approved_by, consumed_at, approved_at, expires_at, installation_id, os_user, git_name, git_email
+         FROM device_codes WHERE device_code = ?`,
       [deviceCode],
     );
     if (!row) { res.status(404).json({ error: 'unknown device code' }); return; }
+    if (row.consumed_at) { res.status(410).json({ error: 'token already retrieved' }); return; }
     if (new Date(row.expires_at).getTime() < Date.now()) {
       res.json({ status: 'expired' });
       return;
@@ -505,40 +532,35 @@ export function connectRouter(ctx: HubServerContext): Router {
       res.json({ status: 'pending' });
       return;
     }
-    // Approved: surface the issued token *exactly once*, then null it out so a
-    // replay of /poll can't re-leak the bearer.
-    const token = (ctx as any)._deviceTokens?.get(deviceCode);
-    if (!token) { res.status(410).json({ error: 'token already retrieved' }); return; }
-    (ctx as any)._deviceTokens.delete(deviceCode);
-    // The machine now holds its key: record the installation, so an admin can
-    // manage it (e.g. make it a producer) before its first event (GH-256).
-    // Not at approve time - a code nobody collects would leave a row that every
-    // fleet upgrade then targets.
-    // Taken out of the map first so a concurrent poll cannot collect it too; put
-    // back if the write fails, so a retry still gets the machine its key.
-    if (row.installation_id) {
-      try {
-        await upsertInstallation(ctx.db, row.org_id, {
-          installationId: row.installation_id, osUser: row.os_user, gitName: row.git_name, gitEmail: row.git_email,
-        });
-      } catch (err) {
-        (ctx as any)._deviceTokens.set(deviceCode, token);
-        throw err;
-      }
-    }
-    const keyMeta = await ctx.db.get<{ expires_at: string | Date | null }>(
-      'SELECT expires_at FROM api_keys WHERE token_hash = ?',
-      [hashToken(token)],
+    // Approved by a hub process from before approved_by existed, which kept the
+    // token in its own memory: only that process can hand it over.
+    if (!row.approved_by) { res.status(410).json({ error: 'token already retrieved' }); return; }
+    const orgId = row.org_id, approverId = row.approved_by;
+
+    // The key is minted by the one poll that claims the approval, as for the admin
+    // CLI below: any hub process can answer, and no plaintext waits anywhere.
+    const claim = await ctx.db.run(
+      'UPDATE device_codes SET consumed_at = ? WHERE device_code = ? AND consumed_at IS NULL',
+      [new Date().toISOString(), deviceCode],
     );
-    const expiresAt = keyMeta?.expires_at
-      ? (keyMeta.expires_at instanceof Date ? keyMeta.expires_at.toISOString() : String(keyMeta.expires_at))
-      : undefined;
+    if (claim.changes === 0) { res.status(410).json({ error: 'token already retrieved' }); return; }
+
+    let issued: { token: string; expiresAt?: string } | { status: number; error: string };
+    try {
+      issued = await issueDeviceKey(ctx.db, orgId, approverId, row);
+    } catch (err) {
+      // Nothing was issued: hand the approval back, so the next poll collects it.
+      try { await ctx.db.run('UPDATE device_codes SET consumed_at = NULL WHERE device_code = ?', [deviceCode]); }
+      catch { /* the CLI has to start again */ }
+      throw err;
+    }
+    if ('error' in issued) { res.status(issued.status).json({ error: issued.error }); return; }
     res.json({
       status: 'approved',
-      token,
-      orgId: row.org_id,
+      token: issued.token,
+      orgId,
       hubUrl: publicHubUrl(req),
-      ...(expiresAt ? { expiresAt } : {}),
+      ...(issued.expiresAt ? { expiresAt: issued.expiresAt } : {}),
     });
   }));
 
@@ -570,13 +592,9 @@ export function connectRouter(ctx: HubServerContext): Router {
     if (new Date(row.expires_at).getTime() < Date.now()) { res.status(410).json({ error: 'code expired' }); return; }
     if (row.approved_at) { res.status(409).json({ error: 'code already approved' }); return; }
 
-    let memberBind: { userId?: string; expiresAt?: string } = {};
-    if (!isAdmin) {
-      if (!row.installation_id) {
-        res.status(400).json({ error: 'Self-enrollment requires an installation id; upgrade your agenfk CLI and try again.' });
-        return;
-      }
-      memberBind = { userId, expiresAt: isoPlus(policy!.ttlDays * 86400) };
+    if (!isAdmin && !row.installation_id) {
+      res.status(400).json({ error: 'Self-enrollment requires an installation id; upgrade your agenfk CLI and try again.' });
+      return;
     }
     // The admin approval issues a key that is not member-bound, which is how an admin adopts a
     // machine that moved from another org (see the CGLAB-75 note in events.ts),
@@ -584,41 +602,32 @@ export function connectRouter(ctx: HubServerContext): Router {
     if (row.installation_id && !isAdmin) {
       const denied = await assertMemberCanEnrollInstallation(ctx.db, orgId, userId, row.installation_id, isAdmin);
       if (denied) { res.status(denied.status).json({ error: denied.error }); return; }
+      // Someone else's approval of this machine that is still to be collected owns it already.
+      const waiting = await ctx.db.get(
+        'SELECT 1 AS x FROM device_codes WHERE installation_id = ? AND approved_by IS NOT NULL AND approved_by <> ? AND consumed_at IS NULL AND expires_at > ? LIMIT 1',
+        [row.installation_id, userId, new Date().toISOString()],
+      );
+      if (waiting) { res.status(403).json({ error: 'This installation is already enrolled by another account or an admin; ask an admin.' }); return; }
     }
 
-    const bind = {
-      installationId: row.installation_id,
-      osUser: row.os_user,
-      gitName: row.git_name,
-      gitEmail: row.git_email,
-      ...memberBind,
-    };
-    // Older CLIs send no identity: bind stays all-null and the label keeps its
-    // previous device:<code> form, so an existing fleet is not disturbed.
-    const label = bind.installationId || bind.gitEmail || bind.osUser
-      ? identityLabel('device', bind, userCodeIn)
-      : `device:${userCodeIn}`;
-    const token = await issueApiKey(ctx.db, orgId, label, bind);
-    await ctx.db.run(
-      `UPDATE device_codes SET org_id = ?, token_hash = 'issued', approved_at = datetime('now') WHERE device_code = ?`,
-      [orgId, row.device_code],
+    // Records who approved; the poll that collects it mints the key. The condition
+    // makes two approvals at once a single winner.
+    const approved = await ctx.db.run(
+      "UPDATE device_codes SET org_id = ?, approved_by = ?, approved_at = datetime('now') WHERE device_code = ? AND approved_at IS NULL",
+      [orgId, userId, row.device_code],
     );
-
-    // Park the bearer in-memory keyed by device_code so /poll hands it over
-    // exactly once. It's never persisted to disk in plain form.
-    if (!(ctx as any)._deviceTokens) (ctx as any)._deviceTokens = new Map<string, string>();
-    (ctx as any)._deviceTokens.set(row.device_code, token);
+    if (approved.changes === 0) { res.status(409).json({ error: 'code already approved' }); return; }
 
     res.json({
       ok: true,
       orgId,
-      ...(memberBind.expiresAt ? { expiresAt: memberBind.expiresAt } : {}),
+      ...(policy ? { expiresAt: isoPlus(policy.ttlDays * 86400) } : {}),
       // Approving a bare code tells an admin nothing about what they let in.
       installation: {
-        installationId: bind.installationId,
-        osUser: bind.osUser,
-        gitName: bind.gitName,
-        gitEmail: bind.gitEmail,
+        installationId: row.installation_id,
+        osUser: row.os_user,
+        gitName: row.git_name,
+        gitEmail: row.git_email,
       },
     });
   }));

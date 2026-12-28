@@ -418,6 +418,13 @@ session the board's cookie carries, through a device flow:
   Entra or Google SSO), and exchanges the single-use code at
   `POST /hub/enroll/exchange` after approval at `POST /hub/enroll/authorize`.
   Headless or `--device`/`--no-open` sessions fall back to `/hub/device/{start,approve,poll}`.
+  With join mode off, `/auth/providers` answers `loopbackEnroll: false` and the
+  login uses a device code, whose link an admin can approve from any browser; that
+  key has no owner and no expiry. Approval records who approved (`approved_by`);
+  the key is minted by the one poll that claims it (`consumed_at`), so any hub
+  process can answer. A key owned by a non-admin member cannot claim a
+  repository's first verify command (`code: 'admin_required'`), which other
+  machines would run.
   Self-enrolled keys are bound to `(installation_id, user_id)` with
   `expires_at` governed by `auth_config.self_enroll_ttl_days` (default 30 days),
   revoked automatically if the member is deactivated or deleted. At ingest,
@@ -426,6 +433,13 @@ session the board's cookie carries, through a device flow:
   when the member's own installations already hold events keyed by it from
   before enrollment, and no other installation or person has used it; a
   matching domain is not enough.
+- **A refused sign-in stops the CLI.** When the hub answers 401 with
+  `token_expired`, `token_invalid` or `member_inactive`, the local server
+  remembers it and every `agenfk` command prints `Unauthenticated: …` on stderr
+  and exits 4 before doing anything. `hub`, `up`, `down`, `restart`, `upgrade`
+  and the other install commands still run. Events stay queued and are sent after
+  the next `agenfk hub login`. An unreachable hub, or a proxy's own 401, stops
+  nothing.
 
 Issuing a token to a developer:
 
@@ -1065,7 +1079,7 @@ is the guard.
 | GET | `/v1/ping` | api_key | Cheap "creds good?" check: `{ ok, orgId, installationId }`, where `installationId` is the installation a bound key belongs to (`null` for an org-wide key). |
 | POST | `/v1/events` | api_key | `{ events: HubEvent[] }`. Returns `{ ingested, skipped, rejected, installationId }`. Stamps the batch's `X-Agenfk-Version` onto each new event row's `reporting_version` and onto the installation row. |
 | GET | `/v1/upgrade-directive` | api_key | Oldest *pending* directive for this installation, or `204`. |
-| POST | `/v1/repo-settings/init` | installation key | Claim a repository's verify command; first writer wins (§13.2). |
+| POST | `/v1/repo-settings/init` | installation key | Claim a repository's verify command; first writer wins (§13.2). 403 `admin_required` for a key a non-admin member owns. |
 | POST | `/v1/receipts` | installation key | Publish a verification or review receipt, write-once (§13.4). |
 
 ### 8.4 Distribute (client → hub, read-mostly)

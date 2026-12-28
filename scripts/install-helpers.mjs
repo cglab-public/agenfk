@@ -558,7 +558,8 @@ export async function hubSignInStep({ argv = [], env = {}, isTTY = false, hubCon
   }
   if (!found?.url) return { action: 'skipped', reason: 'no hub discovered' };
   const where = `${found.url} (found via ${found.source ?? 'discovery'})`;
-  if (!isTTY) {
+  // CI can have a terminal with nobody at it.
+  if (!isTTY || env.CI) {
     print(`  A corporate Hub was found at ${where}. Sign in with: agenfk hub login`);
     return { action: 'printed' };
   }
@@ -568,7 +569,7 @@ export async function hubSignInStep({ argv = [], env = {}, isTTY = false, hubCon
       print('  Skipped. Sign in later with: agenfk hub login');
       return { action: 'skipped', reason: 'declined' };
     }
-    const code = await runLogin();
+    const code = await runLogin(found.url);
     if (code === 0) return { action: 'login' };
     print(`  Hub sign-in did not complete (exit ${code}). Retry with: agenfk hub login`);
     return { action: 'skipped', reason: `login exited ${code}` };
@@ -612,7 +613,7 @@ export async function offerHubSignIn({
       const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
       try { return await new Promise((resolve) => rl.question(question, resolve)); } finally { rl.close(); }
     }),
-    runLogin: async () => spawn(process.execPath, [path.join(cliDist, 'index.js'), 'hub', 'login'], { stdio: 'inherit' }).status ?? 1,
+    runLogin: async (url) => spawn(process.execPath, [path.join(cliDist, 'index.js'), 'hub', 'login', '--url', url], { stdio: 'inherit' }).status ?? 1,
     print,
   });
 }

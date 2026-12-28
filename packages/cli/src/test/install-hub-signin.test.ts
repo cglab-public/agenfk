@@ -55,6 +55,14 @@ describe('installer hub sign-in step', () => {
     expect(r).toMatchObject({ action: 'printed' });
   });
 
+  it('CI with a terminal prints the command: nobody is there to answer', async () => {
+    const d = deps({ isTTY: true, env: { CI: 'true' } });
+    const r = await hubSignInStep(d);
+    expect(d.ask).not.toHaveBeenCalled();
+    expect(d.runLogin).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ action: 'printed' });
+  });
+
   it('--no-hub skips the step before any discovery', async () => {
     const d = deps({ argv: ['node', 'install.mjs', '--no-hub'] });
     const r = await hubSignInStep(d);
@@ -176,7 +184,8 @@ describe('offerHubSignIn: the deps install.mjs wires into the step', () => {
     const r = await offerHubSignIn(b);
     expect(b.spawn).toHaveBeenCalledTimes(1);
     const args = b.spawn.mock.calls[0][1];
-    expect(args.slice(-2)).toEqual(['hub', 'login']);
+    // The address the person said yes to, not another discovery.
+    expect(args.slice(-4)).toEqual(['hub', 'login', '--url', FOUND.url]);
     expect(String(args[0])).toMatch(/packages[\\/]cli[\\/]dist[\\/]index\.js$/);
     expect(r).toEqual({ action: 'skipped', reason: 'login exited 3' });
   });

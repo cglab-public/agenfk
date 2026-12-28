@@ -34,7 +34,7 @@ import { toonEncode } from './toon.js';
 import { releaseHint } from './releaseHint.js';
 import { ensureLocalIgnored, stripLegacyProjectId, readLegacyProjectId, projectFileTracked, writeLocalProjectId, LOCAL_FILE_REL } from './localProject.js';
 import { upgradeExtractCommand, tarVersionText } from './tarFlags.js';
-import { hubBannerMessages } from './hubBanner.js';
+import { installHubAuthGate } from './hubAuthGate.js';
 
 const program = new Command();
 const API_URL = getApiUrl();
@@ -686,29 +686,25 @@ program.hook('preAction', (thisCommand, actionCommand) => {
     command: actionCommand.name(),
     version: CURRENT_VERSION,
   });
-  // Surface hub trouble in a line each: a flusher that has given up or is
-  // stuck, and events the hub refused that are still in the deadletter (#223).
-  // Synchronous, best-effort: no top-level await, swallow every error.
-  void warnAboutHub();
 });
 
-async function warnAboutHub(): Promise<void> {
+// A refused hub sign-in stops the command with exit 4; other hub trouble (a stuck
+// flusher, events the hub refused, #223) is a line on stderr. Best-effort: no
+// local server, no gate.
+installHubAuthGate(program, readHubStatus);
+
+function readHubStatus(): Promise<unknown> | null {
   try {
-    const hubConfigPath = path.join(os.homedir(), '.agenfk', 'hub.json');
-    // Refusals outlive a logout (#223): a deadletter alone is reason to ask.
-    const deadletterPath = path.join(os.homedir(), '.agenfk', 'hub-deadletter.jsonl');
-    if (!fs.existsSync(hubConfigPath) && !fs.existsSync(deadletterPath)) return;
-    const verifyTokenPath = path.join(os.homedir(), '.agenfk', 'verify-token');
-    if (!fs.existsSync(verifyTokenPath)) return;
-    const verifyToken = fs.readFileSync(verifyTokenPath, 'utf8').trim();
-    if (!verifyToken) return;
-    const { default: axiosLib } = await import('axios');
-    const { data } = await axiosLib.get(`${getApiUrl()}/internal/hub/status`, {
-      headers: { 'x-agenfk-internal': verifyToken }, timeout: 1500,
-    });
-    for (const message of hubBannerMessages(data)) console.error(message);
+    // The server is asked even with no hub.json: its hub can come from its own
+    // environment, and refused events outlive a logout (#223).
+    const tokenFile = path.join(os.homedir(), '.agenfk', 'verify-token');
+    if (!fs.existsSync(tokenFile)) return null;
+    const verifyToken = fs.readFileSync(tokenFile, 'utf8').trim();
+    if (!verifyToken) return null;
+    return fetch(`${getApiUrl()}/internal/hub/status`, { headers: { 'x-agenfk-internal': verifyToken }, signal: AbortSignal.timeout(1500) })
+      .then((r) => (r.ok ? r.json() : null)).catch(() => null);
   } catch {
-    // Local server not running, banner not relevant.
+    return null;
   }
 }
 
@@ -6065,6 +6061,6 @@ if (process.env.NODE_ENV !== 'test') {
   }
   (async () => {
     if (!rootArgs.includes('--headless')) await checkUpgradeTier();
-    program.parse(process.argv);
+    await program.parseAsync(process.argv);
   })();
 }

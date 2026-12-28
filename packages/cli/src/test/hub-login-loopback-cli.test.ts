@@ -44,6 +44,7 @@ vi.mock('../hub/loopbackLogin', () => ({
 }));
 vi.mock('../openUrl', () => ({
   openUrlInBrowser: (url: string) => { browser.opened.push(url); return browser.opens; },
+  openUrlInBrowserChecked: async (url: string) => { browser.opened.push(url); return browser.opens; },
 }));
 
 const HUB = 'https://hub.acme.com';
