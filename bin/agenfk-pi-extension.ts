@@ -569,7 +569,8 @@ export function readPiSessionModel(
         continue; // a truncated tail or malformed line must not lose the whole read
       }
       if (entry?.type === 'model_change') {
-        const found = joinModel(entry.provider, entry.modelId);
+        // omp writes one `model`, already `provider/id` (GH-455).
+        const found = joinModel(entry.provider, entry.modelId ?? entry.model);
         if (found) return found;
         continue;
       }
@@ -930,6 +931,8 @@ export function defaultDeps(): PiExtensionDeps {
 
 export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps()): void {
   const harness = hostHarness(pi);
+  // pi's settings file says nothing about omp, whose live model is always in ctx.model.
+  const readDefaultModel = () => (harness === 'omp' ? null : deps.readDefaultModel());
   // Cache the most recent model_select id. resolveModelSource prefers the live
   // per-command env, then ctx.getModel(), then this cache, then the transcript,
   // and only then ~/.pi/agent/settings.json (deps.readDefaultModel).
@@ -938,7 +941,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     resolveModelSource({
       ctx,
       lastSelected: lastSelectedModel,
-      readDefault: deps.readDefaultModel,
+      readDefault: readDefaultModel,
       readTranscript: deps.readTranscriptModel,
       env: deps.readEnvModel,
     });
@@ -986,7 +989,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try { const m = liveModel(ctx?.getModel?.()); if (m) return m; } catch { /* next */ }
     if (lastSelectedModel) return { provider: lastSelectedProvider, id: lastSelectedModel };
     try { const t = deps.readTranscriptModel(); if (t) return splitJoinedModel(t); } catch { /* next */ }
-    try { const d = deps.readDefaultModel(); if (d) return { provider: null, id: d.trim() }; } catch { /* next */ }
+    try { const d = readDefaultModel(); if (d) return { provider: null, id: d.trim() }; } catch { /* next */ }
     return null;
   };
 

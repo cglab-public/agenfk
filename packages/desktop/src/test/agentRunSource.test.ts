@@ -14,6 +14,10 @@ describe('where a run says its transcript will be', () => {
     expect(agentRunSourcePath('pi', 'abc-123')).toBe('~/.pi/agent/sessions/*/*_abc-123.jsonl');
   });
 
+  it('points omp at its own folder, with pi\'s file name', () => {
+    expect(agentRunSourcePath('omp', 'abc-123')).toBe('~/.omp/agent/sessions/*/*_abc-123.jsonl');
+  });
+
   it('points claude at its project transcript', () => {
     expect(agentRunSourcePath('claude-code', 'abc-123')).toBe('~/.claude/projects/*/abc-123.jsonl');
   });

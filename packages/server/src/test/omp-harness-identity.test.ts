@@ -35,10 +35,10 @@ const deps = {
   readEnvModel: () => null,
 };
 
-function run(kind: 'pi' | 'omp', command = 'agenfk pr create abc --title "T"', model: object | undefined = { provider: 'bridge', id: 'haiku' }) {
+function run(kind: 'pi' | 'omp', command = 'agenfk pr create abc --title "T"', model: object | null = { provider: 'bridge', id: 'haiku' }, d: object = deps) {
   const h = host(kind);
   asked.length = 0;
-  activate(h.api as any, deps as any);
+  activate(h.api as any, d as any);
   const notes: string[] = [];
   const ctx = { cwd: '/w', model, ui: { notify: (m: string) => notes.push(m) } };
   h.fire('session_start', {}, ctx);
@@ -71,6 +71,13 @@ describe('the extension names the harness that loaded it', () => {
     expect(r.notes[0]).toContain('(omp)');
   });
 
+  it('does not take pi\'s default model for omp\'s', () => {
+    const cmd = 'agenfk pr create abc --title "T"';
+    const settings = { ...deps, readDefaultModel: () => 'pi-default' };
+    expect(run('omp', cmd, null, settings).command).toBe(cmd);
+    expect(run('pi', cmd, null, settings).command).toBe(`${cmd} --model pi-default --harness pi`);
+  });
+
   it('still reports pi for a pi session', () => {
     const r = run('pi');
     expect(r.command).toBe('agenfk pr create abc --title "T" --model bridge/haiku --harness pi');
@@ -82,7 +89,7 @@ describe('the extension names the harness that loaded it', () => {
   it('corrects a wrong harness even when the model is already right, or unknown', () => {
     const cmd = 'agenfk pr create abc --model bridge/haiku --harness pi';
     expect(run('omp', cmd).command).toBe(`${cmd} --harness omp`);
-    expect(run('omp', `${cmd} | head`, undefined).command).toBe(`${cmd} --harness omp | head`);
+    expect(run('omp', `${cmd} | head`, null).command).toBe(`${cmd} --harness omp | head`);
     expect(run('omp', 'agenfk pr create abc --model bridge/haiku --harness omp').command)
       .toBe('agenfk pr create abc --model bridge/haiku --harness omp');
     expect(run('pi', cmd).command).toBe(cmd);

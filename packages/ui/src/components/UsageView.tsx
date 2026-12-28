@@ -116,7 +116,7 @@ export function UsageView({ itemId, item, prices }: {
       <div className="w-full max-w-md py-2">
         <div className="rounded-xl border border-border-soft bg-surface p-4 text-[12px] text-ink-tertiary">
           <p className="font-medium text-ink-secondary">No usage recorded for this card.</p>
-          <p className="mt-1">Usage is measured for Claude Code, Codex, pi and Antigravity sessions; other harnesses are not measured.</p>
+          <p className="mt-1">Usage is measured for Claude Code, Codex, pi, Oh My Pi and Antigravity sessions; other harnesses are not measured.</p>
           {!summary.complete && <p className="mt-2 text-status-warn-text">{INCOMPLETE}</p>}
         </div>
       </div>

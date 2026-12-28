@@ -7,6 +7,7 @@
  * - Claude Code: a sub-agent's transcript (`isSidechain`) carries the parent
  *   session and its own `agentId`; a separate session carries its own id.
  * - pi: the session header `{ type: 'session', id }`.
+ * - omp: the same header; a subagent's transcript carries an id of its own.
  * - Codex: the `session_meta` record's `payload.id`.
  *
  * Only files under those harnesses' session folders are read - through
@@ -15,6 +16,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { ompParentSessionIds, ompSessionRoots } from './ompSessions';
 
 export interface Identity {
   client: string;
@@ -49,6 +51,11 @@ export interface Finding {
   reason?: string;
 }
 
+/** Harness folders under the home directory. omp's are listed as they are now: it has one per profile. */
+const roots = (): Array<{ client: string; rel: string }> => [
+  ...ROOTS,
+  ...ompSessionRoots(os.homedir()).map((dir) => ({ client: 'omp', rel: path.relative(os.homedir(), dir) })),
+];
 const ROOTS: Array<{ client: string; rel: string }> = [
   { client: 'claude-code', rel: '.claude/projects' },
   { client: 'pi', rel: '.pi/agent/sessions' },
@@ -62,7 +69,7 @@ const realOr = (p: string) => { try { return fs.realpathSync(p); } catch { retur
 export function transcriptRoot(file: string): { client: string; root: string; rel: string } | null {
   const real = realOr(path.resolve(file));
   if (!real) return null;
-  for (const r of ROOTS) {
+  for (const r of roots()) {
     const root = realOr(path.join(os.homedir(), r.rel));
     if (!root) continue;
     const rel = path.relative(root, real);
@@ -102,10 +109,21 @@ function layoutError(where: { client: string; root: string; rel: string }, sessi
       ? null
       : `the Antigravity transcript's layout does not match its conversation ${sessionId} (<conversation-id>/.system_generated/logs/transcript.jsonl)`;
   }
+  // An omp subagent's transcript is named for its task and sits in its parent's session folder.
+  if (where.client === 'omp' && ompParentSessionIds(where.rel).length) return null;
   return base.includes(sessionId) ? null : `the transcript's name does not match its session ${sessionId}`;
 }
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'edit', 'write', 'apply_patch', 'edit_file', 'write_file']);
+
+/** The files an omp edit changed, from its result: the call names them inside an edit script. */
+function ompEditedFiles(rec: any): string[] {
+  const m = rec.type === 'message' ? rec.message : null;
+  if (m?.role !== 'toolResult' || m.isError || !EDIT_TOOLS.has(m.toolName)) return [];
+  const files = Array.isArray(m.details?.perFileResults) ? m.details.perFileResults.filter((r: any) => !r?.isError) : [m.details];
+  return files.map((r: any) => r?.path ?? r?.resolvedPath).filter((f: unknown): f is string => typeof f === 'string' && f.length > 0);
+}
+
 const SHELL_TOOLS = new Set(['Bash', 'bash', 'shell', 'exec_command', 'local_shell', 'run_command']);
 const ADVANCES = /\bagenfk\s+(verify\b|update\b[^\n]*--status\b)/;
 
@@ -173,7 +191,7 @@ const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 export function readTranscriptIdentity(file: string): TranscriptIdentity {
   if (typeof file !== 'string' || !file.trim()) throw new Error('transcript is required: the path of the reviewer\'s session log');
   const where = transcriptRoot(file);
-  if (!where) throw new Error(`${file} is not a transcript in a harness session folder (~/${ROOTS.map(r => r.rel).join(', ~/')})`);
+  if (!where) throw new Error(`${file} is not a transcript in a harness session folder (~/${roots().map(r => r.rel).join(', ~/')})`);
   // Built from the resolved harness folder and the path inside it, and
   // checked to stay inside it: the file read is the one transcriptRoot vetted.
   // transcriptRoot already refuses an escape, so the guard never fires today;
@@ -191,12 +209,14 @@ export function readTranscriptIdentity(file: string): TranscriptIdentity {
   let promptAt: string | null = null;
   let hasAntigravityRecord = false;
   const calls: Array<{ name: string; input: any }> = [];
+  const edited: string[] = [];
   for (const raw of fs.readFileSync(real, 'utf8').split('\n')) {
     if (!raw.trim()) continue;
     let rec: any;
     try { rec = JSON.parse(raw); } catch { continue; }
     if (!rec || typeof rec !== 'object') continue;
     toolCalls(rec, calls);
+    if (where.client === 'omp') edited.push(...ompEditedFiles(rec));
     if (!sessionId) {
       if (typeof rec.sessionId === 'string') sessionId = rec.sessionId;
       else if (rec.type === 'session' && typeof rec.id === 'string') sessionId = rec.id;
@@ -224,9 +244,9 @@ export function readTranscriptIdentity(file: string): TranscriptIdentity {
   if (!sessionId) throw new Error(`${file} names no session: it is not a transcript`);
   const layout = layoutError(where, sessionId, agentId);
   if (layout) throw new Error(`${file}: ${layout}`);
-  const edits = [...new Set(calls.filter(c => EDIT_TOOLS.has(c.name))
+  const edits = [...new Set([...edited, ...calls.filter(c => EDIT_TOOLS.has(c.name))
     .map(c => unwrapString(c.input?.file_path ?? c.input?.path ?? c.input?.notebook_path ?? c.input?.Path))
-    .filter((f): f is string => typeof f === 'string' && f.length > 0))];
+    .filter((f): f is string => typeof f === 'string' && f.length > 0)])];
   const commandOf = (c: { input: any }) => {
     if (Array.isArray(c.input?.command)) return c.input.command.join(' ');
     return unwrapString(c.input?.command ?? c.input?.CommandLine);

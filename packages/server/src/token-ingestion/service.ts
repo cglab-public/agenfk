@@ -1,11 +1,11 @@
 import * as path from 'path';
-import type { PricesData, StorageProvider } from '@agenfk/core';
+import { ompParentSessionIds, ompSessionRoots, type PricesData, type StorageProvider } from '@agenfk/core';
 import { ingestOnce, type IngestionSource } from './watcher';
 import { parseClaudeCodeJsonl, hasSubagents } from './parsers/claude-code';
 import { reattributeAgySubagents, reattributeNestedHelpers, reattributeSubagentUsage } from './reattribute';
 import { agyDescendants } from './agyConversations';
 import { parseCodexJsonl } from './parsers/codex';
-import { parsePiJsonl } from './parsers/pi';
+import { parseOmpJsonl, parsePiJsonl } from './parsers/pi';
 import { parseAgyJsonl } from './parsers/agy';
 
 const jsonl = (rel: string) => rel.endsWith('.jsonl');
@@ -31,6 +31,7 @@ export function defaultIngestionSources(
     { client: 'claude-code', rootDir: path.join(claudeDir, 'projects'), matches: jsonl, parser: parseClaudeCodeJsonl, ownClaims: hasSubagents },
     { client: 'codex', rootDir: path.join(codexDir, 'sessions'), matches: jsonl, parser: parseCodexJsonl },
     { client: 'pi', rootDir: path.join(home, '.pi', 'agent', 'sessions'), matches: jsonl, parser: parsePiJsonl },
+    ...ompSessionRoots(home, env).map((rootDir) => ({ client: 'omp', rootDir, matches: jsonl, parser: parseOmpJsonl })),
     { client: 'agy', rootDir: path.join(agyCliDir, 'brain'), matches: isAgyTranscript, parser: parseAgyJsonl, ownClaims: alwaysOwnClaims },
     { client: 'agy', rootDir: path.join(agyIdeDir, 'brain'), matches: isAgyTranscript, parser: parseAgyJsonl, ownClaims: alwaysOwnClaims },
   ];
@@ -122,7 +123,9 @@ export function createUsageIngestion(opts: {
       const wanted = sessions.flatMap((s) => (s.client === 'agy'
         ? [s, ...agyDirs.flatMap((dir) => agyDescendants(dir, s.sessionId)).map((sessionId) => ({ client: 'agy', sessionId }))]
         : [s]));
-      return pass((client, _abs, rel) => wanted.some((s) => s.client === client && rel.includes(s.sessionId)));
+      return pass((client, _abs, rel) => wanted.some((s) => s.client === client
+        // An omp subagent's file name does not carry its id, so all of those are read.
+        && (rel.includes(s.sessionId) || (client === 'omp' && ompParentSessionIds(rel).length > 0))));
     },
     start: () => {
       if (!stopped) return;
