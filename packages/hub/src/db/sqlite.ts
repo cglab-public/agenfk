@@ -924,7 +924,9 @@ const SCHEMA_SQLITE = `
     label TEXT,
     created_at TEXT NOT NULL,
     created_by_email TEXT,
-    revoked_at TEXT
+    revoked_at TEXT,
+    expires_at TEXT,
+    last_used_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_service_tokens_org ON service_tokens(org_id);
 `;
@@ -1282,6 +1284,12 @@ export async function openSqliteDb(dbPath: string): Promise<HubDb> {
   // adherence. NOT NULL DEFAULT 0 so existing rows stay out of both sides.
   if (!rdHave.has('transitions_judged')) raw.exec("ALTER TABLE rollups_daily ADD COLUMN transitions_judged INTEGER NOT NULL DEFAULT 0");
   if (!rdHave.has('transitions_compliant')) raw.exec("ALTER TABLE rollups_daily ADD COLUMN transitions_compliant INTEGER NOT NULL DEFAULT 0");
+
+  // service_tokens.expires_at / last_used_at — tokens an admin manages (GH-432).
+  const stHave = new Set((raw.prepare("PRAGMA table_info(service_tokens)").all() as Array<{ name: string }>).map(c => c.name));
+  for (const col of ['expires_at', 'last_used_at']) {
+    if (!stHave.has(col)) raw.exec(`ALTER TABLE service_tokens ADD COLUMN ${col} TEXT`);
+  }
 
   // flows.org_available — org-available flag.
   const flowCols = raw.prepare("PRAGMA table_info(flows)").all() as Array<{ name: string }>;
