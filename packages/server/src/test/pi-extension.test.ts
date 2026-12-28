@@ -808,7 +808,8 @@ describe('activate(): omp edits that carry no path argument', () => {
     const { pi, fire } = makeFakePi();
     const gatekeeperVerdict = vi.fn((f?: string) => (blockOn(f) ? { decision: 'block' as const, reason: 'no active task' } : null));
     activate(pi as any, makeDeps({ gatekeeperVerdict }));
-    const result = await fire('tool_call', { toolName, input }, { cwd: '/repo' });
+    // Absolute as a real session's is: on Windows '/repo' alone has no drive.
+    const result = await fire('tool_call', { toolName, input }, { cwd: path.resolve('/repo') });
     return { result, asked: gatekeeperVerdict.mock.calls.map(c => c[0]) };
   };
   const at = (rel: string) => path.resolve('/repo', rel);
