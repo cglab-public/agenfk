@@ -58,7 +58,8 @@ function structuredOutput(data: unknown): string {
  */
 async function resolveItemIdOrExit(id: string): Promise<string | null> {
   if (!isItemIdPrefix(id)) return id;
-  const { data: allItems } = await axios.get(`${API_URL}/items`);
+  // Archived cards too: their full ids work, and one can make a prefix ambiguous.
+  const { data: allItems } = await axios.get(`${API_URL}/items`, { params: { includeArchived: 'true' } });
   const resolved = resolveItemIdPrefix(allItems, id);
   if (!resolved.ok) { console.error(chalk.red(resolved.error)); process.exit(1); return null; }
   return resolved.id;

@@ -49,6 +49,7 @@ vi.mock('fs', async (importOriginal) => {
 
 import { program } from '../index';
 import axios from 'axios';
+import { execSync } from 'child_process';
 
 const mockedAxios = vi.mocked(axios, true);
 const API = 'http://localhost:3000';
@@ -61,6 +62,7 @@ const ITEMS = [
   { id: TWIN_A, title: 'First twin' },
   { id: TWIN_B, title: 'Second twin' },
 ];
+const ARCHIVED = 'a7c41e90-3d52-4b8f-8f0e-5b1d2c3e4f60';
 
 /** process.exit stops the action here, as it would for real. */
 class Exit extends Error {
@@ -82,17 +84,24 @@ beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {});
   errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
   exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => { throw new Exit(code); }) as any);
-  mockedAxios.get.mockImplementation(async (url: string) => {
-    if (url === `${API}/items`) return { data: ITEMS };
+  mockedAxios.get.mockImplementation(async (url: string, config?: any) => {
+    // The server leaves archived cards out unless it is asked for them.
+    if (url === `${API}/items`) {
+      return { data: config?.params?.includeArchived === 'true' ? [...ITEMS, { id: ARCHIVED, title: 'Archived' }] : ITEMS };
+    }
     if (url === `${API}/token-events`) return { data: [] };
     const id = url.slice(`${API}/items/`.length).split(/[/?]/)[0];
-    if (!ITEMS.some(i => i.id === id)) {
+    if (id !== ARCHIVED && !ITEMS.some(i => i.id === id)) {
       throw Object.assign(new Error('Request failed with status code 404'), { response: { data: { error: 'Item not found' } } });
     }
     if (url.endsWith('/worktree')) return { data: { path: '/tmp/wt', branchName: 'b', exists: true } };
+    if (/\/(gate-events|custom-checks|warnings|disabled-checks)$/.test(url)) return { data: [] };
     if (url.endsWith('/review-brief')) return { data: { text: 'brief' } };
     return { data: { id, title: 'T', type: 'TASK', branchName: 'feature/x', prNumber: 7 } };
   });
+  // What `pr status` and `pr check` read from gh.
+  vi.mocked(execSync).mockImplementation(((cmd: string) =>
+    (cmd.startsWith('gh pr view') ? JSON.stringify({ state: 'merged', title: 'T', url: 'https://example.test/pr/7' }) : '')) as any);
   mockedAxios.post.mockResolvedValue({ data: { id: 'snap', status: 'IN_PROGRESS', created: true, path: '/tmp/wt', branchName: 'b', findings: [] } });
   mockedAxios.put.mockResolvedValue({ data: {} });
   mockedAxios.delete.mockResolvedValue({ data: { removed: true } });
@@ -138,12 +147,21 @@ describe.each(commands)('agenfk %s <itemId>', (_name, argv) => {
 
     expect(itemUrls().length).toBeGreaterThan(0);
     for (const u of itemUrls()) expect(u.startsWith(`${API}/items/${FULL}`)).toBe(true);
+    // Asking for the right card is not enough: the command has to succeed. A real process ends at its first exit.
+    expect(exitSpy.mock.calls[0]?.[0] ?? 0).toBe(0);
+  });
+
+  it('resolves the short id of an archived card', async () => {
+    await run(argv(ARCHIVED.slice(0, 8)));
+
+    expect(itemUrls().length).toBeGreaterThan(0);
+    for (const u of itemUrls()) expect(u.startsWith(`${API}/items/${ARCHIVED}`)).toBe(true);
   });
 
   it('takes a full id as-is, without listing the items', async () => {
     await run(argv(FULL));
 
-    expect(mockedAxios.get).not.toHaveBeenCalledWith(`${API}/items`);
+    expect(urls()).not.toContain(`${API}/items`);
     expect(itemUrls().length).toBeGreaterThan(0);
   });
 
@@ -177,10 +195,16 @@ describe('agenfk tokens --item <id>', () => {
     expect(tokenParams()).toEqual([{ itemId: FULL }]);
   });
 
+  it('resolves the short id of an archived card', async () => {
+    await run(['tokens', '--item', ARCHIVED.slice(0, 8)]);
+
+    expect(tokenParams()).toEqual([{ itemId: ARCHIVED }]);
+  });
+
   it('takes a full id as-is, without listing the items', async () => {
     await run(['tokens', '--item', FULL]);
 
-    expect(mockedAxios.get).not.toHaveBeenCalledWith(`${API}/items`);
+    expect(urls()).not.toContain(`${API}/items`);
     expect(tokenParams()).toEqual([{ itemId: FULL }]);
   });
 
@@ -204,7 +228,7 @@ describe('agenfk tokens --item <id>', () => {
   it('leaves the query unfiltered by item when --item is absent', async () => {
     await run(['tokens']);
 
-    expect(mockedAxios.get).not.toHaveBeenCalledWith(`${API}/items`);
+    expect(urls()).not.toContain(`${API}/items`);
     expect(tokenParams()).toEqual([{}]);
   });
 });
