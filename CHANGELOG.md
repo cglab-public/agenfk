@@ -2,6 +2,48 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.14] — 2026-12-28
+
+Beta, cumulative over 2.2.0-beta.13: everything in 2.2.0-beta.1 to 2.2.0-beta.13, plus the changes below.
+
+**Check these when you upgrade**
+
+- **An active card only unlocks edits in its own project (#259, by Henrique Futema).** One active card used to
+  unlock edits in every repository on the machine. Work across two repositories now needs an active card in each.
+- **Edits in a repository not linked on this machine are refused.** Link a fresh clone with
+  `agenfk init --project <id>` (`agenfk list-projects` lists the ids). `agenfk gatekeeper` refuses there too. When the
+  repository names a project this machine's server does not have, the message says so and how to link it.
+- **An Airlock policy that names only `pi` no longer covers Oh My Pi (omp).** omp is now its own client: add `omp` to
+  the policy, or leave the client out, to keep it covered.
+
+**Oh My Pi (omp) support (#455, #472)**
+
+- **omp is a supported platform.** `agenfk integration install omp` installs the extension, and the installer finds omp
+  by itself. Usage, model, reviews and PRs are recorded as `omp`, no longer as `pi`, and a subagent's usage goes to the
+  card of the session that started it.
+- **`agenfk airlock omp` runs omp in the sandbox.** Its stored logins stay on the host, so a provider signed in to with
+  `/login` needs its key as an environment variable there. The session cannot change the extension that gates it.
+- **The Airlock image includes omp 19.8.6.** The image is about 330 MB larger.
+- **A refused `agenfk review record` lists the omp session's helper logs,** so the reviewer's is easy to find.
+- **The Airlock filters on the board and the hub list omp and Antigravity CLI.** The hub needs this version.
+
+**CLI (by Eduardo Pin)**
+
+- **`agenfk delete` and `agenfk move` refuse an ambiguous short id (#387).** They acted on the first match. Both now
+  list the matching items, change nothing and exit 1. A short id that matches nothing also exits 1.
+- **More commands take the 8-character id (#388):** `pause-work`, `worktree`, `branch`, `pr`, `review` and
+  `tokens --item`, archived cards included.
+
+**Desktop (by Eduardo Pin)**
+
+- **The app looks for its server on the configured port (#359).** It reads `AGENFK_PORT`, then `PORT`, and checks 16
+  ports from there. It does not start a second server when it cannot tell whether a running one uses its database.
+
+**Tests (by Eduardo Pin)**
+
+- Git in the tests no longer reads the developer's own configuration (#408), and the dependency guard covers the
+  advisories of `cross-spawn`, `engine.io`, `ws` and `node-forge` (#426).
+
 ## [2.2.0-beta.13] — 2026-12-27
 
 Beta, cumulative over 2.2.0-beta.12: everything in 2.2.0-beta.1 to 2.2.0-beta.12, plus the changes below.
@@ -296,20 +338,6 @@ Beta, cumulative over 2.1.0-beta.20: everything in 2.1.0-beta.20, plus the chang
 
 - **The hub's new `events` index does not block event ingest on Postgres.** It is built `CONCURRENTLY`, and an
   index left INVALID by a failed build is rebuilt on the next boot.
-
-**Fixes**
-
-- **`agenfk delete` and `agenfk move` refuse an ambiguous id prefix instead of acting on its first match.** A short
-  id that started more than one item's id deleted (or moved, with all its children) whichever came first in the list.
-  Both now fail with exit 1, list the matching items and change nothing, like `get` and `update`. A prefix nothing
-  starts with now also exits 1 (it printed an error and exited 0). Every command that resolves a short id through
-  the shared resolver (`run start`, `run list --item`) lists the candidates of an ambiguous prefix too.
-- **`pause-work`, `worktree create|status|remove`, `branch create|push|status|link`, `pr create|status|check`,
-  `review record|brief` and `tokens --item` accept the 8-character id the board and `list` print.** They sent the
-  value straight to routes that match the exact id, so a short id answered "Item not found" (and `tokens --item`
-  returned nothing). They now resolve it like `get`; an ambiguous or unknown prefix exits 1 with the candidates
-  listed, before any request that names the item. A value no UUID can start with (anything but hex digits and
-  dashes) skips the list lookup and goes to the exact-match route as given.
 
 ## [2.1.0-beta.18] — 2026-11-15
 
