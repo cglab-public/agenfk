@@ -7,7 +7,7 @@ import { findUpdateNotice } from './updateNotice.js';
 import { recordActiveWork, gatekeeperSessionId, reportSessionCard } from './activeWork.js';
 import { resolveItemIdPrefix } from './resolveItemId.js';
 import { TelemetryClient, getApiUrl, readServerPort, DEFAULT_API_PORT, setTelemetryEnabled } from '@agenfk/telemetry';
-import { checkClaudeCodeEnforcement, checkPiEnforcement } from './enforcement.js';
+import { checkClaudeCodeEnforcement, checkOmpEnforcement, checkPiEnforcement } from './enforcement.js';
 import { execSync, execFileSync, spawn, spawnSync } from 'child_process';
 import { runTool } from './runTool.js';
 import { claudeMcpServerCommand, installedAgenfkBin } from './mcpCommand.js';
@@ -56,6 +56,8 @@ const INTEGRATION_ALIASES: Record<string, string> = {
   gemini: 'gemini',
   'gemini-cli': 'gemini',
   pi: 'pi',
+  omp: 'omp',
+  'oh-my-pi': 'omp',
   agy: 'agy',
   antigravity: 'agy',
 };
@@ -79,6 +81,7 @@ const INTEGRATION_LABELS: Record<string, string> = {
    * from the installer so the next divergence fails instead of misleading.
    */
   pi: 'Pi',
+  omp: 'Oh My Pi',
   agy: 'Antigravity CLI',
 };
 
@@ -2703,31 +2706,34 @@ program
       console.log('Checking Claude Code enforcement... ' + chalk.gray('N/A (Claude Code not detected)'));
     }
 
-    const piDir = path.join(os.homedir(), '.pi');
-    if (fs.existsSync(piDir)) {
-      process.stdout.write('Checking pi enforcement... ');
-      const result = checkPiEnforcement(
-        fs.existsSync(path.join(piDir, 'agent', 'extensions', 'agenfk.ts')),
-        // The extension delegates every decision to these, and its runner
-        // swallows a spawn failure rather than break the host — so missing
-        // scripts mean pi allows every edit, silently.
-        script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
-      );
-      if (result.ok) {
-        console.log(chalk.green('OK'));
+    // pi and its fork omp (GH-455) carry the same extension, each in its own folder.
+    for (const [client, check] of [['pi', checkPiEnforcement], ['omp', checkOmpEnforcement]] as const) {
+      const clientDir = path.join(os.homedir(), `.${client}`);
+      if (fs.existsSync(clientDir)) {
+        process.stdout.write(`Checking ${client} enforcement... `);
+        const result = check(
+          fs.existsSync(path.join(clientDir, 'agent', 'extensions', 'agenfk.ts')),
+          // The extension delegates every decision to these, and its runner
+          // swallows a spawn failure rather than break the host — so missing
+          // scripts mean it allows every edit, silently.
+          script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
+        );
+        if (result.ok) {
+          console.log(chalk.green('OK'));
+        } else {
+          console.log(chalk.red('INCOMPLETE'));
+          if (result.missing.length) {
+            console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
+          }
+          if (result.missingBinaries.length) {
+            console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
+          }
+          console.log(chalk.gray(`   - Fix: ${result.hint}`));
+          issues++;
+        }
       } else {
-        console.log(chalk.red('INCOMPLETE'));
-        if (result.missing.length) {
-          console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
-        }
-        if (result.missingBinaries.length) {
-          console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
-        }
-        console.log(chalk.gray(`   - Fix: ${result.hint}`));
-        issues++;
+        console.log(`Checking ${client} enforcement... ` + chalk.gray(`N/A (${client} not detected)`));
       }
-    } else {
-      console.log('Checking pi enforcement... ' + chalk.gray('N/A (pi not detected)'));
     }
 
     // 4. Skills Check

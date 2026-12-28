@@ -424,6 +424,45 @@ export function toolPatch(input: Record<string, unknown> | undefined | null): st
   return undefined;
 }
 
+// omp's edit modes that name their files inside one `input` string (its
+// docs/tools/edit.md): sloppy, the default ('@@:open a.ts'), hashline
+// ('[a.ts#1A2B]', and 'MV b.ts' for a move) and magic ('# a.ts').
+const SLOPPY_FILE = /^@@:open[ \t]+(.+)$/gm;
+const HASHLINE_FILE = /^(?:\[(.+)#[0-9A-Fa-f]{4}\]|MV[ \t]+(.+))[ \t]*$/gm;
+const MAGIC_FILE = /^# +(\S.*)$/gm;
+
+/** Every distinct file an omp edit script touches, or [] when its format is unknown. */
+export function editScriptTargets(input: Record<string, unknown> | undefined | null): string[] {
+  const text = input?.input;
+  if (typeof text !== 'string') return [];
+  // The first line says which format it is; the others' markers further down are content.
+  const first = text.split(/\r?\n/).find((line) => line.trim() && !PATCH_BEGIN.test(line)) ?? '';
+  const format = [SLOPPY_FILE, HASHLINE_FILE, MAGIC_FILE].find((f) => first.search(f) === 0);
+  if (!format) return [];
+  // In magic, a '# ' line inside a code fence is code, not the next file.
+  const script = format === MAGIC_FILE ? text.replace(/^\s*```[\s\S]*?(?:^\s*```.*$|$(?![\s\S]))/gm, '') : text;
+  return [...new Set([...script.matchAll(format)]
+    .map((m) => (m[1] ?? m[2]).trim().replace(/^(["'])(.*)\1$/, '$2'))
+    .filter(Boolean))];
+}
+
+/**
+ * The files to ask the gatekeeper about before a mutating tool runs. One that
+ * names no file we can read is judged by the session's folder: asking about
+ * nothing is an allow, and that is how omp's edits got through with no task
+ * (GH-455). A device that does not edit (`xd://web_search`) has no target.
+ */
+export function writeTargets(input: Record<string, unknown> | undefined | null, sessionDir: string | undefined): string[] {
+  const named = gateTargetPath(input);
+  if (named !== undefined) return [named];
+  const dir = sessionDir ?? process.cwd();
+  const files = editScriptTargets(input);
+  if (files.length) return files.map((file) => path.resolve(dir, file));
+  const device = typeof input?.path === 'string' ? /^\s*(\w+):\/\/([^/?#\s]*)/.exec(input.path) : null;
+  if (device && !(device[1] === 'xd' && GATED_WRITE_TOOLS.has(device[2]))) return [];
+  return [path.join(dir, 'unnamed-edit-target')];
+}
+
 /** The input key holding the command a tool is about to run, whatever the tool is called. */
 export function toolCommandKey(input: Record<string, unknown> | undefined | null): 'command' | 'cmd' | undefined {
   if (!input) return undefined;
@@ -1039,12 +1078,12 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
       const commandKey = toolCommandKey(input);
       const readPath = toolReadPath(input);
       const patch = toolPatch(input);
+      const sessionDir = typeof ctx?.cwd === 'string' && ctx.cwd ? ctx.cwd : undefined;
       if (patch !== undefined) {
         // A patch is gated by every file it touches, whatever the tool is called
         // (BUG 59d3ad7c): it names them in its text, not in a path argument.
         // An embedded session applies the patch in its own ctx.cwd, which need
         // not be this process's directory (where the hook would resolve it).
-        const sessionDir = typeof ctx?.cwd === 'string' && ctx.cwd ? ctx.cwd : undefined;
         for (const target of patchTargets(patch)) {
           const filePath = sessionDir ? path.resolve(sessionDir, target) : target;
           const v = deps.gatekeeperVerdict(filePath);
@@ -1052,8 +1091,8 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
         }
       }
       if (GATED_WRITE_TOOLS.has(String(name))) {
-        if (patch === undefined) {
-          const v = deps.gatekeeperVerdict(gateTargetPath(input as Record<string, unknown> | undefined));
+        for (const target of patch === undefined ? writeTargets(input, sessionDir) : []) {
+          const v = deps.gatekeeperVerdict(target);
           if (v && v.decision === 'block') return { block: true, reason: v.reason };
         }
       } else {

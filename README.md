@@ -94,13 +94,14 @@ This default flow is the main workflow, but AgEnFK is designed to adapt to how *
 |---|---|---|---|
 | **Claude Code** | Fully Supported | PreToolUse hooks (mechanical) | Automatic blocking of workflow violations; gatekeeper + mcp-enforcer hooks install even in CLI-only mode |
 | **[pi](https://pi.dev)** (0.79+) | Fully Supported | Native extension (mechanical) | `~/.pi/agent/extensions/agenfk.ts`, auto-loaded via jiti (no build, no `node_modules`). Full enforcement parity with Claude Code — pre-edit gatekeeper + bash mcp-enforcer + PR-sizing reminder, all delegating to the same `~/.agenfk/bin/*.mjs` scripts. Resolves the model deterministically — primarily from pi's `~/.pi/agent/settings.json` `defaultModel`, with `ctx.getModel()` when pi exposes it live — so PR events carry the real model id + `harness=pi` |
+| **[Oh My Pi](https://omp.sh)** (`omp`) | Fully Supported | Native extension (mechanical) | `~/.omp/agent/extensions/agenfk.ts`: the pi extension, loaded from omp's own folder, with the same gatekeeper, mcp-enforcer and PR-sizing reminder. For now omp sessions are reported as `pi`, their token usage is not read, and Airlock cannot run omp: where a policy enforces Airlock for pi, omp's tool calls are refused as well |
 | **Opencode** | Fully Supported | CLI + skill integration | Native slash commands and skill system; MCP optional (`--with-mcp`) |
 | **Google Gemini CLI** | Fully Supported | CLI + workflow rules | Native slash commands and skill system; MCP optional (`--with-mcp`) |
 | **Antigravity CLI** (`agy`) | Fully Supported | Plugin hooks (mechanical) | `~/.gemini/config/plugins/agenfk-plugin`: CLI-first rules, skills, and hooks that deny edits with no active task and the direct-DB / `curl localhost` routes; MCP optional (`--with-mcp`) |
 | **Cursor** | Experimental | Instructional (`.mdc` rules) | `alwaysApply: true` rule file |
 | **OpenAI Codex CLI** | Fully Supported | CLI + skills | Skills invoked via `$agenfk` (type `$` in Codex to browse); `AGENTS.md` workflow rules; MCP optional (`--with-mcp`) |
 
-> All platforms drive the workflow through the **`agenfk` CLI** by default — MCP is opt-in everywhere via `--with-mcp` (see [Installation & Setup](#installation--setup)). **Claude Code**, **[pi](https://pi.dev)** and **Antigravity CLI** are the clients with *mechanical* enforcement: Claude Code via PreToolUse hooks, pi via a native in-process extension, Antigravity via its plugin's PreToolUse hooks. All three block edits when no AgEnFK task is active and both block the direct-DB / `curl localhost` bypass routes. Cursor remains experimental because it relies on instructional rules without mechanical enforcement hooks. Codex CLI accesses skills with `$skill-name` (not `/`).
+> All platforms drive the workflow through the **`agenfk` CLI** by default — MCP is opt-in everywhere via `--with-mcp` (see [Installation & Setup](#installation--setup)). **Claude Code**, **[pi](https://pi.dev)**, **[Oh My Pi](https://omp.sh)** and **Antigravity CLI** are the clients with *mechanical* enforcement: Claude Code via PreToolUse hooks, pi and Oh My Pi via a native in-process extension, Antigravity via its plugin's PreToolUse hooks. All four block edits when no AgEnFK task is active and block the direct-DB / `curl localhost` bypass routes. Cursor remains experimental because it relies on instructional rules without mechanical enforcement hooks. Codex CLI accesses skills with `$skill-name` (not `/`).
 
 ## Installation & Setup
 
@@ -116,7 +117,7 @@ This will:
 *   Symlink the **`agenfk`** CLI to `~/.local/bin` for global access — this is the primary, fully server-enforced interface for the entire workflow.
 *   Install **workflow rules** into each detected platform (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.mdc` for Cursor).
 *   Install the **`/agenfk`** and **`/agenfk-release`** slash commands and the **Agent Skills** in your AI editors (including the universal skills at `~/.agents/skills/`, which [pi](https://pi.dev) loads natively).
-*   Install the **[pi](https://pi.dev) native extension** to `~/.pi/agent/extensions/agenfk.ts` when pi is detected — auto-loaded via jiti, giving pi the same mechanical enforcement as Claude Code.
+*   Install the **[pi](https://pi.dev) native extension** to `~/.pi/agent/extensions/agenfk.ts` when pi is detected — auto-loaded via jiti, giving pi the same mechanical enforcement as Claude Code. [Oh My Pi](https://omp.sh) gets the same extension at `~/.omp/agent/extensions/agenfk.ts` when `omp` is detected.
 *   Configure the **`start:services`** Node script to launch the API and Web UI.
 
 > **AgEnFK is CLI-only by default.** The `agenfk` MCP server is **not** registered on install. MCP is opt-in:
@@ -223,9 +224,9 @@ agenfk resume all --yes
 
 Paused integrations are tracked in `~/.agenfk/config.json` under `pausedIntegrations`. Resume respects your configured `rulesScope` (global or project) so rules are reinstalled in the correct location.
 
-> **Supported platform IDs:** `claude`, `opencode`, `cursor`, `codex`, `gemini`. You can also use the alias `claude-code` for `claude`.
+> **Supported platform IDs:** `claude`, `opencode`, `cursor`, `codex`, `gemini`, `pi`, `omp`, `agy`. You can also use the aliases `claude-code` for `claude`, `oh-my-pi` for `omp` and `antigravity` for `agy`.
 >
-> **Note on [pi](https://pi.dev):** pi's native extension is managed by the main installer (and removed by the uninstaller, `node ~/.agenfk-system/scripts/uninstall.mjs`), not by the `agenfk integration` / `pause` / `resume` commands. To remove just the pi extension, delete `~/.pi/agent/extensions/agenfk.ts`; re-run the installer to restore it.
+> **Note on [pi](https://pi.dev) and [Oh My Pi](https://omp.sh):** for these two, install, uninstall, pause and resume add or remove one file, the native extension. Restart the client afterwards.
 
 ### Uninstalling AgEnFK
 
@@ -241,7 +242,7 @@ This removes:
 - All slash commands and skills from Claude Code, Opencode, and Gemini CLI
 - MCP server configuration from all editors (Claude Code, Opencode, Cursor, Codex CLI, Gemini CLI)
 - Cursor workflow rules (`agenfk.mdc`)
-- The pi native extension (`~/.pi/agent/extensions/agenfk.ts`)
+- The native extension for pi (`~/.pi/agent/extensions/agenfk.ts`) and Oh My Pi (`~/.omp/agent/extensions/agenfk.ts`)
 - Workflow rules from all scopes (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`)
 - The AgEnFK PreToolUse hook from `~/.claude/settings.json`
 - The `~/.agenfk-system` framework files
@@ -535,7 +536,7 @@ In short: **JIRA manages the sprint. AgEnFK manages the agent.**
 
 ### Does AgEnFK work with any AI coding platform?
 
-AgEnFK supports three clients with **mechanical** enforcement — Claude Code (via PreToolUse hooks), [pi](https://pi.dev) (via a native in-process extension) and Antigravity CLI (via its plugin's PreToolUse hooks) — plus Opencode, Google Gemini CLI, and OpenAI Codex CLI (all fully supported via the `agenfk` CLI + workflow rules, with MCP as an opt-in extra), and Cursor (experimental, via instructional `.mdc` rules). See the [Supported Platforms](#supported-platforms) table for details.
+AgEnFK supports four clients with **mechanical** enforcement — Claude Code (via PreToolUse hooks), [pi](https://pi.dev) and [Oh My Pi](https://omp.sh) (via a native in-process extension) and Antigravity CLI (via its plugin's PreToolUse hooks) — plus Opencode, Google Gemini CLI, and OpenAI Codex CLI (all fully supported via the `agenfk` CLI + workflow rules, with MCP as an opt-in extra), and Cursor (experimental, via instructional `.mdc` rules). See the [Supported Platforms](#supported-platforms) table for details.
 
 ---
 

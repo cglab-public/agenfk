@@ -407,16 +407,18 @@ async function run() {
         return removed;
     });
 
-    // 6a-pi. pi native extension
-    await step('pi extension', shouldRun('pi'), async () => {
-        console.log(`${GREEN}[6a] Removing pi extension...${NC}`);
-        const dest = path.join(os.homedir(), '.pi', 'agent', 'extensions', 'agenfk.ts');
+    // 6a-pi. The native extension, in pi's folder and in omp's (GH-455)
+    const removeNativeExtension = async (client) => {
+        console.log(`${GREEN}[6a] Removing ${client} extension...${NC}`);
+        const dest = path.join(os.homedir(), `.${client}`, 'agent', 'extensions', 'agenfk.ts');
         if (await rmIfExists(dest)) {
             console.log(`  Removed: ${dest}`);
             return true;
         }
         return false;
-    });
+    };
+    await step('pi extension', shouldRun('pi'), () => removeNativeExtension('pi'));
+    await step('omp extension', shouldRun('omp'), () => removeNativeExtension('omp'));
 
     // 6b. MCP config — Cursor
     await step('Cursor MCP config', shouldRun('cursor'), async () => {

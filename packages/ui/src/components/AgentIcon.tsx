@@ -70,6 +70,12 @@ const MARKS: Record<string, Mark> = {
       </>
     ),
   },
+  omp: {
+    // From oh-my-pi's own site/public/favicon.svg (MIT), scaled from its 64-unit
+    // box; the middle stop of its gradient, since a mark here has one colour.
+    color: '#9362F4',
+    node: <path transform="translate(-3.9 -5.1) scale(.489)" d="M10 14h45v9h-9v33h-9V23h-9v22h-9V23h-9z" />,
+  },
   // Not an agent, so not a brand: a shell prompt, stroked rather than filled.
   shell: {
     color: '#7C8496',

@@ -80,6 +80,7 @@ async function run() {
     // `agenfk config set`, the desktop's settings and hub setup create too.
     const firstInstall = !existsSync(path.join(os.homedir(), '.local', 'bin', os.platform() === 'win32' ? 'agenfk.cmd' : 'agenfk'));
     let installedVersion = '';
+    let scopedClientMissing = false;
     try { installedVersion = JSON.parse(readFileSync(path.join(rootDir, 'package.json'), 'utf8')).version || ''; } catch { /* unversioned tree */ }
     detail(`${BLUE}=== AgenFK Framework Installation ===${NC}`);
     const onlyPlatform = process.argv.find(arg => arg.startsWith('--only='))?.split('=')[1];
@@ -1436,26 +1437,35 @@ async function run() {
         }
     }
 
-    // 12e. Install pi native extension (https://pi.dev). pi auto-loads single
-    // .ts files from ~/.pi/agent/extensions/ via jiti — no build, no node_modules.
-    // The extension delegates decisions to ~/.agenfk/bin/*.mjs (installed above).
-    if (shouldRun('pi')) {
-        if (!onlyPlatform) detail(`${GREEN}[12e/14] Installing pi extension (~/.pi/agent/extensions)...${NC}`);
-        const piHome = path.join(os.homedir(), '.pi');
-        const piInstalled = runTool('pi', ['--version'], { stdio: 'ignore' }).status === 0;
-        if (existsSync(piHome) || piInstalled) {
-            const piExtDir = path.join(piHome, 'agent', 'extensions');
-            await fs.mkdir(piExtDir, { recursive: true });
-            const piExtSource = path.join(rootDir, 'bin', 'agenfk-pi-extension.ts');
-            if (existsSync(piExtSource)) {
-                await fs.copyFile(piExtSource, path.join(piExtDir, 'agenfk.ts'));
-                detail(`  Installed pi extension: ${path.join(piExtDir, 'agenfk.ts')}`);
-                detail(`  pi enforcement is native (pre-edit gatekeeper + mcp-enforcer + PR-sizing reminder with deterministic model detection). Restart pi to load it.`);
+    // 12e. Install the native extension for pi (https://pi.dev) and for omp (Oh My
+    // Pi, a pi fork - GH-455). Both auto-load single .ts files from their own
+    // agent/extensions folder - no build, no node_modules - and omp never reads
+    // ~/.pi. The extension delegates decisions to ~/.agenfk/bin/*.mjs (installed above).
+    const installNativeExtension = async (client) => {
+        const clientHome = path.join(os.homedir(), `.${client}`);
+        const extDir = path.join(clientHome, 'agent', 'extensions');
+        if (!onlyPlatform) detail(`${GREEN}[12e/14] Installing ${client} extension (~/.${client}/agent/extensions)...${NC}`);
+        const detected = existsSync(clientHome) || runTool(client, ['--version'], { stdio: 'ignore' }).status === 0;
+        if (!detected) {
+            // Asked for by name, so say it instead of the closing "installed".
+            if (onlyPlatform) {
+                warn(`${client} not found on this machine: nothing was installed for it.`);
+                scopedClientMissing = true;
+            } else {
+                detail(`  ${client} not found. Skipping ${client} extension installation.`);
             }
-        } else if (!onlyPlatform) {
-            detail(`  pi not found. Skipping pi extension installation.`);
+            return;
         }
-    }
+        await fs.mkdir(extDir, { recursive: true });
+        const extSource = path.join(rootDir, 'bin', 'agenfk-pi-extension.ts');
+        if (existsSync(extSource)) {
+            await fs.copyFile(extSource, path.join(extDir, 'agenfk.ts'));
+            detail(`  Installed ${client} extension: ${path.join(extDir, 'agenfk.ts')}`);
+            detail(`  ${client} enforcement is native (pre-edit gatekeeper + mcp-enforcer + PR-sizing reminder). Restart ${client} to load it.`);
+        }
+    };
+    if (shouldRun('pi')) await installNativeExtension('pi');
+    if (shouldRun('omp')) await installNativeExtension('omp');
 
     // 7 (deferred). Configure Claude Code MCP via official CLI
     if (withMcp && shouldRun('claude')) {
@@ -1850,7 +1860,7 @@ async function run() {
             say(`  Restart your AI editor to load the rules and hooks. Check the install any time: ${BLUE}agenfk health${NC}`);
             say(`  Anonymous usage data is collected (no paths or project content). Opt out: ${BLUE}agenfk config set telemetry false${NC}`);
         }
-    } else {
+    } else if (!scopedClientMissing) {
         say(`${GREEN}✓ ${onlyPlatform} integration installed - restart ${onlyPlatform} to pick it up${NC}`);
     }
 }
