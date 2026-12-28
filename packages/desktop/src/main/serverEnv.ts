@@ -39,6 +39,19 @@ const realFs: FsReader = {
  * home directory. Never cwd-relative, and never below the filesystem root.
  */
 export function resolveDbPath(opts: ResolveDbPathOptions = {}): string {
+  return serverDbFile(configuredDbPath(opts));
+}
+
+/**
+ * The server's initStorage opens `.sqlite` for a legacy `.json` dbPath. Compare
+ * and open the same file it does, or a configured data.json reads as another
+ * database and a second server is forked onto data.sqlite.
+ */
+function serverDbFile(p: string): string {
+  return p.endsWith('.json') ? p.replace(/\.json$/, '.sqlite') : p;
+}
+
+function configuredDbPath(opts: ResolveDbPathOptions): string {
   const {
     env = process.env,
     homedir = os.homedir(),
