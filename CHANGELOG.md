@@ -2,6 +2,23 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.13] — 2026-12-27
+
+Beta, cumulative over 2.2.0-beta.12: everything in 2.2.0-beta.1 to 2.2.0-beta.12, plus the changes below.
+
+**Airlock: enforce for one project (#432, #470)**
+
+- **An org that observes can hold one project to `enforce`.** Set it in the project's override, on the hub (Admin, Airlock, Projects) or in the board's Airlock settings. It covers the sandbox's network, its tool calls and the commands the server runs for its cards.
+- **It only tightens.** `enforce` is the only value, and an org that is off stays off. The org's choice of models still applies.
+- **What cannot be told is refused.** When a project's repository cannot be read, or no server answers and the repository is not known, commands and launches are refused, not observed.
+- **Older installations keep to the org's mode.** An installation older than 2.2.0-beta.13 ignores the setting. The hub page names each one, with its version.
+
+**Hub: service tokens from the command line (#432, #471)**
+
+- **`agenfk hub admin service-tokens create`, `list` and `revoke`.** A hub admin makes a token for a short-lived machine, with no deploy and no hub restart. The machine then runs `agenfk hub sync --readonly` without joining the hub.
+- **Safe by default.** A token can only read the org's Airlock policy and flows unless `events:ingest` is asked for. `--expires-in-days` gives it an end date, and `--token-only` prints the token alone, to pipe into a secret store. A revoked or expired token is refused on its next request.
+- **Accountable.** The list shows who made each token and when it was last used, never its value. Each create and revoke is in the audit log. The hub needs this version too.
+
 ## [2.2.0-beta.12] — 2026-12-27
 
 Beta, cumulative over 2.2.0-beta.11: everything in 2.2.0-beta.1 to 2.2.0-beta.11, plus the changes below.
