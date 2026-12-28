@@ -6,7 +6,7 @@
  * run recorder and Airlock read.
  */
 import { removeTestDb, testDbPath } from './helpers/testDb';
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import express from 'express';
 import * as fs from 'fs';
@@ -41,6 +41,8 @@ afterAll(async () => {
   await new Promise<void>(r => __server.close(() => r()));
   await removeTestDb(TEST_DB, closeStorage);
 });
+// Before too: files on one worker share a HOME, and a gatekeeper test may have left the shared note.
+beforeEach(wipe);
 afterEach(wipe);
 
 describe('POST /active-work', () => {

@@ -72,33 +72,141 @@ function normalizePath(p) {
     return p;
 }
 
-// A project's .agenfk holds project.json (shared settings) or local.json (this
-// machine's id, CGLAB-625) - either marks it, since project.json is optional.
-function marksProject(dir) {
-    return fs.existsSync(path.join(dir, '.agenfk', 'project.json')) || fs.existsSync(path.join(dir, '.agenfk', 'local.json'));
+/*
+ * Which project a path belongs to — the same answer as @agenfk/core's
+ * resolveProjectIdentity, which the CLI's `agenfk gatekeeper` uses. This hook is
+ * copied to ~/.agenfk/bin and cannot import core, so the rule is restated here;
+ * gatekeeper-hook-project-scope.test.ts checks the two agree.
+ */
+
+/**
+ * A small regular file's text, or null — core's readSmallFile. A marker counts
+ * only when it can be read: a directory, an oversized or an unreadable
+ * local.json used to stop the walk short of the real project and leave the
+ * edit without an id. A FIFO here would also block a sync read for ever.
+ */
+function readSmallFile(file) {
+    try {
+        const st = fs.statSync(file);
+        if (!st.isFile() || st.size > 64 * 1024) return null;
+        return fs.readFileSync(file, 'utf8');
+    } catch {
+        return null;
+    }
 }
 
-// Walk up from filePath looking for a project marker
-function isInsideAgenFKProject(filePath) {
-    if (!filePath) return false;
-    const normalized = normalizePath(filePath);
-    let dir = path.isAbsolute(normalized) ? path.dirname(normalized) : path.dirname(path.resolve(normalized));
-    const root = path.parse(dir).root;
-    while (dir !== root) {
-        if (marksProject(dir)) return true;
-        dir = path.dirname(dir);
+/** The id a local.json (or a legacy project.json) names, or null — core's readLocalProjectFile. */
+function readProjectId(raw) {
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return null; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const id = parsed.projectId;
+    return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
+/**
+ * The nearest dir at or above `startDir` whose .agenfk holds local.json (this
+ * machine's id, CGLAB-625) or project.json (shared settings, optional), and the
+ * id it names — core's nearest(). The id comes from local.json, else from a
+ * legacy projectId still in project.json.
+ */
+function nearestProject(startDir) {
+    for (let dir = path.resolve(startDir); ; dir = path.dirname(dir)) {
+        const local = readSmallFile(path.join(dir, '.agenfk', 'local.json'));
+        const shared = readSmallFile(path.join(dir, '.agenfk', 'project.json'));
+        if (local !== null || shared !== null) {
+            const projectId = (local !== null ? readProjectId(local) : null)
+                ?? (shared !== null ? readProjectId(shared) : null);
+            return { root: dir, projectId };
+        }
+        if (path.dirname(dir) === dir) return null;
     }
-    return false;
+}
+
+/** Inside a linked worktree: its top and the main checkout, read from the `.git` file. */
+function linkedWorktreeOf(startDir) {
+    for (let cur = path.resolve(startDir); ; cur = path.dirname(cur)) {
+        const dotGit = path.join(cur, '.git');
+        let st = null;
+        try { st = fs.lstatSync(dotGit); } catch { /* none here */ }
+        if (st && !st.isFile()) return null; // a main checkout's .git directory
+        if (st?.isFile()) {
+            let text = null;
+            try { text = st.size <= 4096 ? fs.readFileSync(dotGit, 'utf8') : null; } catch { /* unreadable */ }
+            const m = text ? /^gitdir:\s*(.+?)\s*$/m.exec(text) : null;
+            if (!m) return null;
+            const gitDir = path.resolve(cur, m[1]);
+            const common = path.dirname(path.dirname(gitDir));
+            if (path.basename(path.dirname(gitDir)) !== 'worktrees' || path.basename(common) !== '.git') return null;
+            let config = null;
+            try { config = fs.readFileSync(path.join(common, 'config'), 'utf8'); } catch { /* none */ }
+            if (config && /^\s*bare\s*=\s*true\s*$/mi.test(config)) return null;
+            return { top: cur, main: path.dirname(common) };
+        }
+        if (path.dirname(cur) === cur) return null;
+    }
+}
+
+const within = (p, dir) => p === dir || p.startsWith(dir + path.sep);
+
+/**
+ * The project the edited file belongs to: null outside any project, else
+ * { root, projectId } — projectId null for a project this machine has not linked.
+ * A linked worktree carries no local.json (it is git-ignored), so its id comes
+ * from the main checkout's matching directory, as in core.
+ */
+export function findAgenFKProject(filePath) {
+    if (!filePath) return null;
+    const normalized = normalizePath(filePath);
+    const startDir = path.dirname(path.isAbsolute(normalized) ? normalized : path.resolve(normalized));
+    const found = nearestProject(startDir);
+    const wt = linkedWorktreeOf(startDir);
+    const ownMarker = !!found && !!wt && within(found.root, wt.top);
+    if (!wt || (ownMarker && found.projectId)) return found;
+    const there = nearestProject(path.join(wt.main, path.relative(wt.top, ownMarker ? found.root : startDir)));
+    if (there?.projectId && within(there.root, wt.main)) {
+        return { root: path.join(wt.top, path.relative(wt.main, there.root)), projectId: there.projectId };
+    }
+    return found;
+}
+
+/**
+ * Why an edit in a project this machine has not linked is refused, and how to
+ * link it — the CLI's wording (requireCwdProject), worktree case included. These
+ * lines are run verbatim by an agent; gatekeeper-hook-block-message.test.ts
+ * checks them against the CLI.
+ */
+function notLinkedReason(project, filePath, toolName) {
+    const wt = linkedWorktreeOf(path.dirname(path.resolve(normalizePath(filePath))));
+    const head = `AgenFK WORKFLOW VIOLATION: No task can authorize ${toolName} here: `;
+    const tail = '\n\nThen create and start a task, and retry your change.';
+    // An id the server does not have: a teammate's, committed before CGLAB-625, or a deleted project's.
+    const unknown = project.projectId && `${project.root} names project ${project.projectId}, which this machine's AgEnFK server does not have.`;
+    if (wt) {
+        const inMain = path.join(wt.main, path.relative(wt.top, project.root));
+        const why = unknown || `this is a git worktree of ${wt.main}, which is not linked to an AgEnFK project on this machine.`;
+        // An id in this worktree's own project.json wins over the main checkout's, until init's removal of it gets here.
+        const own = unknown && nearestProject(project.root)?.projectId
+            ? "\n  3. Commit the .agenfk/project.json change init makes there, and merge it into this worktree's branch: its copy still names the old id."
+            : '';
+        return `${head}${why}\n\nLink the main checkout:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      cd "${inMain}" && agenfk init --project <id>${own}${tail}`;
+    }
+    const why = unknown || `${project.root} is an AgEnFK project not linked on this machine: its .agenfk/local.json is missing or names no projectId.`;
+    return `${head}${why}\n\nFrom inside the project's directory:\n  1. Find its id:  agenfk list-projects\n  2. Link it:      agenfk init --project <id>   (or create a project with agenfk init <name>)${tail}`;
 }
 
 // Statuses that are never considered "active coding" regardless of flow name.
 const INACTIVE_STATUSES = new Set(['TODO', 'DONE', 'BLOCKED', 'PAUSED', 'IDEAS', 'ARCHIVED', 'TRASHED']);
 
-async function checkInProgress() {
+// Only the edited file's project counts. Asking for every project's items let an
+// active task in repo A authorize edits in repo B — the hooks are global, so one
+// open task anywhere switched enforcement off everywhere. A project this machine
+// has not linked never gets here: main() blocks it first.
+async function checkInProgress(projectId) {
     return new Promise((resolve) => {
-        // Fetch all items without a status filter so custom coding-step names
-        // (e.g. 'create_unit_tests' in a TDD flow) are recognised as active.
-        const req = http.get(`${API_URL}/items`, { timeout: 2000 }, (res) => {
+        // No status filter, so custom coding-step names (e.g. 'create_unit_tests'
+        // in a TDD flow) are recognised as active.
+        const req = http.get(`${API_URL}/items?projectId=${encodeURIComponent(projectId)}`, { timeout: 2000 }, (res) => {
             if (res.statusCode !== 200) {
                 resolve(true); // Graceful skip on API issues
                 return;
@@ -109,8 +217,12 @@ async function checkInProgress() {
             res.on('end', () => {
                 try {
                     const items = JSON.parse(data);
-                    const hasActive = Array.isArray(items) && items.some(
-                        i => !INACTIVE_STATUSES.has((i.status ?? '').toUpperCase())
+                    // Filtered here as well: the hook is copied to ~/.agenfk/bin and
+                    // may outlive the server it was installed with, and a server
+                    // that ignores ?projectId= must not reopen the leak.
+                    const hasActive = Array.isArray(items) && items.some(i =>
+                        i.projectId === projectId &&
+                        !INACTIVE_STATUSES.has((i.status ?? '').toUpperCase())
                     );
                     resolve(hasActive);
                 } catch (e) {
@@ -161,6 +273,26 @@ function agyFilePath(input) {
     return path.isAbsolute(normalizePath(raw)) ? raw : path.resolve(cwd, raw);
 }
 
+/**
+ * Whether the server says it has no such project. Only its own answer counts: any
+ * other failure leaves the usual message. Asked only once an edit is refused, so
+ * it changes the wording and never the decision.
+ */
+async function isUnknownProject(projectId) {
+    return new Promise((resolve) => {
+        const req = http.get(`${API_URL}/projects/${encodeURIComponent(projectId)}`, { timeout: 2000 }, (res) => {
+            let data = '';
+            res.on('data', (chunk) => data += chunk);
+            res.on('end', () => {
+                try { resolve(res.statusCode === 404 && JSON.parse(data).error === 'Project not found'); } catch { resolve(false); }
+            });
+            res.on('error', () => resolve(false));
+        });
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => { req.destroy(); resolve(false); });
+    });
+}
+
 async function main() {
     const toolIntent = await getToolIntent();
     const agy = isAgyPayload(toolIntent);
@@ -173,7 +305,8 @@ async function main() {
         : (toolIntent?.tool_input?.file_path || toolIntent?.tool_input?.notebook_path || null);
 
     // Only enforce workflow for files inside an AgenFK-managed project directory
-    if (!isInsideAgenFKProject(filePath)) {
+    const project = findAgenFKProject(filePath);
+    if (!project) {
         pass();
     }
 
@@ -187,11 +320,17 @@ async function main() {
         fs.unlinkSync(skipFlagPath); // Stale flag — clean up and enforce normally
     }
 
-    const hasInProgress = await checkInProgress();
+    const toolName = (agy ? toolIntent?.toolCall?.name : (toolIntent?.tool_name || toolIntent?.tool)) || 'unknown tool';
+
+    if (!project.projectId) {
+        process.stdout.write(JSON.stringify({ decision: agy ? 'deny' : 'block', reason: notLinkedReason(project, filePath, toolName) }));
+        process.exit(0);
+    }
+
+    const hasInProgress = await checkInProgress(project.projectId);
 
     if (!hasInProgress) {
-        const toolName = (agy ? toolIntent?.toolCall?.name : (toolIntent?.tool_name || toolIntent?.tool)) || 'unknown tool';
-        const reason = `AgenFK WORKFLOW VIOLATION: No task is actively being worked on while attempting to use ${toolName}.\n\nBefore modifying files you must have a task in an active coding step (e.g. IN_PROGRESS, create_unit_tests, or your flow's first working step).\n\n  1. Create a task:  agenfk create item --type TASK --title "<title>"\n  2. Start it:       agenfk verify <id>  (advances from TODO to the coding step)\n\nThen retry your change.`;
+        const reason = await isUnknownProject(project.projectId) ? notLinkedReason(project, filePath, toolName) : `AgenFK WORKFLOW VIOLATION: No task is actively being worked on in this file's project while attempting to use ${toolName}.\n\nBefore modifying files you must have a task OF THIS PROJECT in an active coding step (e.g. IN_PROGRESS, create_unit_tests, or your flow's first working step) — an active task in another project does not count.\n\nFrom inside the project's directory (so the task is filed in this project):\n  1. Create a task:  agenfk create task "<title>"\n  2. Start it:       agenfk verify <id> --evidence "<your plan>"  (advances from TODO to the coding step)\n\nThen retry your change.`;
 
         process.stdout.write(JSON.stringify({
             decision: agy ? 'deny' : 'block',

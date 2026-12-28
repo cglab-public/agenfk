@@ -34,7 +34,7 @@ let elsewhere: string;
 let server: http.Server;
 let apiUrl: string;
 /** What GET /items answers: an active item, or none. */
-let items: Array<{ id: string; status: string }> = [];
+let items: Array<{ id: string; status: string; projectId?: string }> = [];
 
 beforeAll(async () => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hooks-home-'));
@@ -116,10 +116,20 @@ describe('GH-451 agenfk-gatekeeper under agy', () => {
   });
 
   it('says nothing (no opinion, not allow) when a card is active', async () => {
-    items = [{ id: 'c1', status: 'IN_PROGRESS' }];
+    items = [{ id: 'c1', status: 'IN_PROGRESS', projectId: 'p' }];
     const r = await runHook(GATEKEEPER, agyCall('write_file', { Path: file(), Content: 'x' }));
     expect(r.status).toBe(0);
     expect(r.stdout).toBe('');
+  });
+
+  it('denies an edit in a project this machine has not linked, in the shape agy honours', async () => {
+    items = [{ id: 'c1', status: 'IN_PROGRESS', projectId: 'p' }];
+    const unlinked = path.join(elsewhere, 'unlinked');
+    fs.mkdirSync(path.join(unlinked, '.agenfk'), { recursive: true });
+    fs.writeFileSync(path.join(unlinked, '.agenfk', 'project.json'), '{}');
+    const r = await runHook(GATEKEEPER, agyCall('write_file', { Path: path.join(unlinked, 'a.ts'), Content: 'x' }));
+    expect(parse(r.stdout)).toEqual({ decision: 'deny', reason: expect.stringContaining('not linked on this machine') });
+    expect(parse(r.stdout).reason).toContain('write_file');
   });
 
   it('says nothing for a file outside any project', async () => {
@@ -145,7 +155,7 @@ describe('GH-451 agenfk-gatekeeper under agy', () => {
     items = [];
     const r = await runHook(GATEKEEPER, { tool_name: 'Write', tool_input: { file_path: file() } }, []);
     expect(parse(r.stdout)).toEqual({ decision: 'block', reason: expect.stringContaining('WORKFLOW VIOLATION') });
-    items = [{ id: 'c1', status: 'IN_PROGRESS' }];
+    items = [{ id: 'c1', status: 'IN_PROGRESS', projectId: 'p' }];
     const ok = await runHook(GATEKEEPER, { tool_name: 'Write', tool_input: { file_path: file() } }, []);
     expect(ok.stdout).toBe('');
   });
