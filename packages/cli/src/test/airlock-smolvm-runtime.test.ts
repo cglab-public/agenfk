@@ -4401,7 +4401,8 @@ describe.skipIf(!smolvmHere || !baseImageArchive)('omp in a real machine (GH-455
       put('skills/new/SKILL.md', 'NEW-SKILL');
       expect(await run([`ls -d ${agent}/extensions 2>/dev/null`, `cat ${agent}/skills/new/SKILL.md`])).toBe('NEW-SKILL');
       // On the host's own folder (homeAccess): omp runs, and what the host's omp would run stays unwritable.
-      fs.rmSync(path.join(agent, 'agent.db'));
+      // omp opens this one: empty is a new database to it.
+      put('agent.db', '');
       fs.mkdirSync(path.join(root, 'natives'));
       const open = await run([
         'node stub.cjs & S=$!; sleep 1',
