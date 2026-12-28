@@ -2,6 +2,33 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-rc.1] — 2026-12-28
+
+First release candidate for 2.2.0: everything in 2.2.0-beta.1 to 2.2.0-beta.14, plus the changes below. Only fixes go
+in from here to 2.2.0.
+
+**Check these when you upgrade**
+
+- **An expired or revoked hub sign-in stops the CLI.** `agenfk` commands print `Unauthenticated` on stderr and exit 4,
+  and change nothing, until you run `agenfk hub login`. `hub`, `up`, `upgrade` and the other install commands still
+  run. An unreachable hub stops nothing, and queued events are sent after the next sign-in.
+- **The hub adds columns, a table and two indexes at its first start.** Do not deploy it while the hub's database is
+  being replicated to another one.
+
+**Hub: developers join by signing in (#457, by Eduardo Pin)**
+
+- **Join mode is Off by default,** and then a hub works as before: an admin invites people and approves machines. With
+  Automatic, the first Entra or Google sign-in creates a viewer, gated by the Entra app role or the Workspace domains.
+- **`agenfk hub login` signs a developer in through the browser** when joining is Automatic. The key belongs to that
+  person and machine, expires after 30 days (configurable), and stops when the person is deactivated.
+- **Such a key cannot choose the first verify command of a repository.** An admin, or a machine an admin approved, does.
+- **The CLI and the installer find the hub** from a managed file or a DNS record on the git email domain. A hub found
+  in DNS is used only after you confirm it.
+- **A sign-in is bound to the provider's identity, not to the email.** The Entra tenant must be a real tenant id.
+- **A refused sign-in shows a readable page** with the reason.
+- **Entra can use an AWS web identity token instead of a client secret,** with `AGENFK_HUB_ENTRA_ASSERTION`.
+- **Device-code logins work on a hub with more than one process.**
+
 ## [2.2.0-beta.14] — 2026-12-28
 
 Beta, cumulative over 2.2.0-beta.13: everything in 2.2.0-beta.1 to 2.2.0-beta.13, plus the changes below.
