@@ -97,6 +97,19 @@ describePosix('the org turns its policy off while the session runs', () => {
   });
 });
 
+describePosix('the project\'s override enforces while the org observes', () => {
+  it('the launch is enforced without the flag, and says why; the org\'s own enforce needs no saying', async () => {
+    const stored = (mode: string) => ({ policy: policy(mode), revision: 3 });
+    const project = deps({ fetchPolicy: vi.fn(async () => view({ effective: policy('enforce'), hub: stored('observe') }) as any) });
+    await launch(project.d, { requireEnforce: undefined });
+    expect(project.runtime.launch.mock.calls[0][0]).toMatchObject({ network: { mode: 'enforce' } });
+    expect(project.log.join('\n')).toMatch(/policy enforce, set for this project \(the organization's is observe\)/);
+    const org = deps({ fetchPolicy: vi.fn(async () => view({ effective: policy('enforce'), hub: stored('enforce') }) as any) });
+    await launch(org.d, { requireEnforce: undefined });
+    expect(org.log.join('\n')).not.toMatch(/set for this project/);
+  });
+});
+
 describePosix('it refuses to start, with a reason a script can read', () => {
   const refused = async (over: Partial<LaunchDeps>, opts: Partial<LaunchOptions> = {}) => {
     const t = deps(over);

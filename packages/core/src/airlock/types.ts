@@ -90,8 +90,13 @@ export interface AirlockPolicy {
 export const AIRLOCK_HOME_ACCESS = Object.freeze(['protect-credentials', 'home-read-only', 'home-read-write'] as const);
 export type AirlockHomeAccess = (typeof AIRLOCK_HOME_ACCESS)[number];
 
+/** The first agenfk that applies an override's `mode` (GH-432); an older one drops it, and stays in the org's mode. */
+export const AIRLOCK_PROJECT_MODE_SINCE = '2.2.0-beta.13';
+
 /** Adds to the org's host lists (a deny always outranks an allow); each rule set, and a machine image, wins over the org's. */
 export interface AirlockProjectOverride {
+  /** Holds the project to enforce while the org observes (GH-432). Never loosens, and an org that is off stays off. */
+  mode?: 'enforce';
   hosts?: AirlockHostLists;
   rules?: Partial<AirlockRules>;
   /** The project's own machine image, over the org's. */

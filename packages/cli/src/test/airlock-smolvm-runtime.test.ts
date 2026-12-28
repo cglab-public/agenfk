@@ -1303,6 +1303,50 @@ describePosix('a network policy changed while the session runs (story review 2)'
     expect(fs.readFileSync(path.join(stateDir, 'machines', machineNameOf(workspace), 'network.json'), 'utf8')).toContain('b.example');
   });
 
+  // GH-432: the adapters read this copy while the server cannot answer. The host's file is the org's.
+  describe('the machine\'s copy of the policy state says the mode the machine is held to', () => {
+    const file = () => path.join(home, '.agenfk', 'airlock-state.json');
+    const write = (mode: string, revision = 3) => { fs.mkdirSync(path.dirname(file()), { recursive: true }); fs.writeFileSync(file(), JSON.stringify({ mode, revision })); };
+    const start = async (network: 'enforce' | 'observe') => {
+      const r = runtime({ policyFollowMs: 5 });
+      const launched = await r.rt.launch(policySpec({}, network), cmd());
+      const given = () => r.smolvm.copied.filter((c) => c.dest.endsWith('airlock-state.json')).map((c) => JSON.parse(c.content!));
+      const end = async () => { r.sp.children[0].finish(0); await launched.exited; };
+      return { ...r, given, end };
+    };
+
+    it('a project that enforces while the org observes; an org that is off, or observes, is given as it is', async () => {
+      for (const [org, network, mode] of [['observe', 'enforce', 'enforce'], ['off', 'enforce', 'off'], ['observe', 'observe', 'observe']] as const) {
+        write(org);
+        const m = await start(network);
+        expect(m.given()[0], `${org}/${network}`).toEqual({ mode, revision: 3 });
+        await m.end();
+      }
+    });
+
+    it('a copy being read stays whole while another launcher sharing the machine writes its own', async () => {
+      write('observe');
+      const m = await start('enforce');
+      const own = path.dirname(m.smolvm.calls.filter((c) => c.args[1] === 'cp' && c.args.at(-1)!.endsWith('airlock-state.json'))[0].args.at(-2)!);
+      const fd = fs.openSync(path.join(own, 'airlock-state.json'), 'r');
+      write('observe', 4);
+      await vi.waitFor(() => expect(m.given().at(-1)).toEqual({ mode: 'enforce', revision: 4 }));
+      expect(JSON.parse(fs.readFileSync(fd, 'utf8'))).toEqual({ mode: 'enforce', revision: 3 });
+      fs.closeSync(fd);
+      await m.end();
+    });
+
+    it('the org turns to observe while the session runs: enforce until the session\'s own policy does too', async () => {
+      write('enforce');
+      const m = await start('enforce');
+      write('observe', 4);
+      await vi.waitFor(() => expect(m.given().at(-1)).toEqual({ mode: 'enforce', revision: 4 }));
+      await m.rt.updateNetwork(workspace, async () => policySpec({}, 'observe'));
+      await vi.waitFor(() => expect(m.given().at(-1)).toEqual({ mode: 'observe', revision: 4 }));
+      await m.end();
+    });
+  });
+
   // GH-432: a launch may require enforce while the org observes; the machine is shared.
   describe('a session in the machine requires enforce', () => {
     const strict = (over: Partial<SandboxSpec> = {}): SandboxSpec => ({ ...policySpec({}), requireEnforce: true, ...over });

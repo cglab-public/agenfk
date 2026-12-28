@@ -635,7 +635,10 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
     const p = normalizeAirlockPolicy(v?.effective);
     return opts.requireEnforce ? enforcedAirlockPolicy(p) : p;
   };
+  // As the server answers it: the project's override applied.
   const orgMode = normalizeAirlockPolicy(view?.effective).mode;
+  const stored = (view?.hub ?? view?.local) as { policy?: { mode?: unknown } } | null | undefined;
+  const projectEnforces = orgMode === 'enforce' && stored?.policy?.mode === 'observe';
   if (opts.requireEnforce) requireEnforceable(view, orgMode, opts.maxPolicyAgeHours ?? MAX_POLICY_AGE_HOURS);
   const policy = policyOf(view);
   if (orgMode === 'off') {
@@ -862,7 +865,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
       );
     }
     for (const s of spec.skipped) d.warn(`Airlock: "${s.entry}" left out of the sandbox (${s.reason}).`);
-    d.log(`Airlock: launching ${client} in the sandbox (${d.runtime.id}; policy ${policy.mode}${orgMode === policy.mode ? '' : `, required by this launch (the organization's is ${orgMode})`}, ${view.source ?? 'local'} revision ${view.revision ?? 0}; inference ${endpoint.host}).`);
+    d.log(`Airlock: launching ${client} in the sandbox (${d.runtime.id}; policy ${policy.mode}${projectEnforces ? `, set for this project (the organization's is observe)` : orgMode === policy.mode ? '' : `, required by this launch (the organization's is ${orgMode})`}, ${view.source ?? 'local'} revision ${view.revision ?? 0}; inference ${endpoint.host}).`);
     d.log(`Airlock: machine image ${machineImage.image} (${IMAGE_SOURCE[machineImage.source]}).`);
 
     const post = d.postProxyDecisions;

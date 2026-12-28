@@ -70,7 +70,7 @@ import { Server } from "socket.io";
 import { readGitStatus } from './gitStatus.js';
 import { createGitMemo, fenceOf, gitStateMayHaveMoved, isReadOnlyGit, noteChildProcess, rawGitRunner, type GitMemo, type GitRunner } from './gitMemo';
 import { buildHerdrSnapshot, realHerdrDeps } from './herdrRoutes.js';
-import { resolveAirlockPolicy, registerAirlockRoutes, reconcileAirlockStateFile, AIRLOCK_BODY_LIMIT } from './airlock/routes.js';
+import { airlockModeOfProject, registerAirlockRoutes, reconcileAirlockStateFile, AIRLOCK_BODY_LIMIT } from './airlock/routes.js';
 import { ensureAirlockReportToken, airlockReportTokenReader } from './airlock/reportToken.js';
 import { airlockCoverageMiddleware, coverWritesIn } from './airlock/coverage.js';
 import { airlockRepoPins } from './airlock/repoPins.js';
@@ -154,7 +154,8 @@ app.use(airlockCoverageMiddleware({ storage: () => storage, reportToken: airlock
 // setup) run through `agenfk airlock exec`, in the sandbox, while the policy enforces.
 const airlockRunDeps: AirlockRunDeps = {
   storage: () => storage,
-  effectiveMode: async () => (await resolveAirlockPolicy(storage, hubClient.isEnabled)).effective.mode,
+  // The card's project's, which may enforce while the org observes (GH-432).
+  effectiveMode: (projectId) => airlockModeOfProject(storage, hubClient.isEnabled, projectId, airlockProjectRepo),
   // The CLI beside this server (an installed copy is a repo-shaped tree). The
   // variable is for tests and development checkouts only.
   cliPath: () => process.env.AGENFK_AIRLOCK_EXEC_CLI || path.resolve(__dirname, '..', '..', 'cli', 'bin', 'agenfk.js'),

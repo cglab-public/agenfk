@@ -134,6 +134,8 @@ export interface AirlockPolicyDto {
 }
 /** Adds to the policy's host lists; each rule it sets wins over the policy's. */
 export interface AirlockProjectOverrideDto {
+  /** Holds the project to enforce while the policy observes (GH-432). */
+  mode?: 'enforce';
   hosts?: AirlockHostListsDto;
   rules?: Partial<AirlockPolicyDto['rules']>;
   /** The project's own machine image, over the policy's. */

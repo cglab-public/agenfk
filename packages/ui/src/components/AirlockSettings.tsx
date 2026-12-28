@@ -71,6 +71,7 @@ type RuleKey = keyof AirlockPolicyDto['rules'];
 
 interface OverrideDraft {
   key: string;
+  mode: '' | 'enforce';
   allow: string;
   deny: string;
   /** Only the rules the override sets; the rest are the policy's. */
@@ -100,6 +101,7 @@ const HOME_ACCESS: Array<{ value: HomeAccess; label: string }> = [
 
 const overrideDraftOf = (key: string, o: AirlockProjectOverrideDto): OverrideDraft => ({
   key,
+  mode: o.mode ?? '',
   allow: allowTextOf(o.hosts),
   deny: denyTextOf(o.hosts),
   rules: { ...o.rules },
@@ -115,6 +117,7 @@ const projectsOf = (overrides: OverrideDraft[]): Record<string, AirlockProjectOv
     const rules = { ...o.rules };
     const image = o.image.trim();
     out[o.key.trim()] = {
+      ...(o.mode ? { mode: o.mode } : {}),
       ...(hasHostEntries(hosts) ? { hosts } : {}),
       ...(Object.keys(rules).length ? { rules } : {}),
       ...(image ? { machineImage: image } : {}),
@@ -291,6 +294,7 @@ function OverrideRows({
       <p className={HELP}>
         For one repository (host/owner/repo, a git remote, or owner/repo on GitHub) or one project (project:&lt;id&gt;). Its hosts are added to the
         policy&apos;s lists, and a host the policy denies stays denied; each rule it sets replaces the policy&apos;s, to loosen or tighten it.
+        It can enforce for that project while the policy observes; while the policy is off, it stays off.
       </p>
       <p className={HELP}>
         A repository is matched without its case, port or .git ending, so ssh and https remotes of one repository name the same one. A
@@ -323,6 +327,16 @@ function OverrideRows({
               <p className="text-[12px] text-ink-tertiary">Added denied hosts</p>
               <HostListEditor label={`Denied hosts, override ${n}`} value={o.deny} readOnly={readOnly} blocking onChange={v => edit(i, { deny: v })} />
             </div>
+            <label className="mt-2 flex items-center justify-between gap-2 text-[12px] text-ink-secondary">
+              <span>This project&apos;s mode</span>
+              <select
+                aria-label={`Mode, override ${n}`} value={o.mode} disabled={readOnly}
+                onChange={e => edit(i, { mode: e.target.value as OverrideDraft['mode'] })} className={clsx(CHOICE, 'shrink-0')}
+              >
+                <option value="">As the policy says</option>
+                <option value="enforce">Enforce</option>
+              </select>
+            </label>
             <input
               aria-label={`Machine image, override ${n}`} placeholder="machine image (the policy's when empty)" value={o.image}
               readOnly={readOnly} onChange={e => edit(i, { image: e.target.value })} className={clsx(FIELD, 'mt-2 font-mono')}
@@ -348,7 +362,7 @@ function OverrideRows({
         );
       })}
       {!readOnly && (
-        <button type="button" className={clsx(SECONDARY_BUTTON, 'mt-2')} onClick={() => onChange([...overrides, { key: '', allow: '', deny: '', rules: {}, image: '' }])}>
+        <button type="button" className={clsx(SECONDARY_BUTTON, 'mt-2')} onClick={() => onChange([...overrides, { key: '', mode: '', allow: '', deny: '', rules: {}, image: '' }])}>
           Add a project override
         </button>
       )}

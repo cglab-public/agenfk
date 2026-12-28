@@ -393,6 +393,20 @@ describe('Airlock panel: per-project overrides (PO-2)', () => {
     });
   });
 
+  it('holds a project to enforce, and leaves it to the policy again (GH-432)', async () => {
+    vi.mocked(api.getAirlockPolicy).mockResolvedValue(withOverrides() as never);
+    renderPanel();
+    await modeReady();
+    const mode = screen.getByLabelText('Mode, override 1') as HTMLSelectElement;
+    expect(mode.value).toBe('');
+    expect([...mode.options].map(o => o.value)).toEqual(['', 'enforce']);
+    fireEvent.change(mode, { target: { value: 'enforce' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save policy' }));
+    await waitFor(() => expect(api.saveAirlockPolicy).toHaveBeenCalledTimes(1));
+    const body = vi.mocked(api.saveAirlockPolicy).mock.calls[0][0] as any;
+    expect(body.policy.projects['github.com/acme/api']).toEqual({ mode: 'enforce', hosts: { allow: ['pypi.org'], deny: [] }, rules: { cloudMutation: 'deny' } });
+  });
+
   it('shows and saves a project\'s own machine image, trimmed (CGLAB-696)', async () => {
     vi.mocked(api.getAirlockPolicy).mockResolvedValue(withOverrides() as never);
     renderPanel();

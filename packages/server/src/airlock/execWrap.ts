@@ -28,8 +28,8 @@ export const AIRLOCK_REFUSED_EXIT = 125;
 
 export interface AirlockRunDeps {
   storage: () => StorageProvider;
-  /** The effective policy's mode (the hub's on a hub-joined installation). */
-  effectiveMode: () => Promise<AirlockMode>;
+  /** The mode of the card's project (the hub's policy on a hub-joined installation); null: the org's. */
+  effectiveMode: (projectId: string | null) => Promise<AirlockMode>;
   /** The agenfk CLI script (bin/agenfk.js) exec is run from. */
   cliPath: () => string;
   /** This server's own address, for exec to read the policy from (never rediscovered); null before it listens. */
@@ -72,6 +72,11 @@ export interface AirlockCommandOpts {
   projectId?: string | null;
 }
 
+const projectOf = async (deps: AirlockRunDeps, itemId: string | null | undefined): Promise<string | null> => {
+  const item = itemId ? await deps.storage().getItem(itemId) : null;
+  return typeof item?.projectId === 'string' && item.projectId ? item.projectId : null;
+};
+
 export async function airlockCommandFor(
   deps: AirlockRunDeps,
   itemId: string | null | undefined,
@@ -97,7 +102,7 @@ export async function airlockCommandFor(
     if (!coverage.covered) return plain;
     let mode: AirlockMode;
     try {
-      mode = await deps.effectiveMode();
+      mode = await deps.effectiveMode(opts?.projectId || await projectOf(deps, itemId));
     } catch (e) {
       return refuse(`An Airlock sandbox touched this card, and the Airlock policy could not be read (${(e as Error)?.message ?? e}).`);
     }
@@ -118,8 +123,7 @@ export async function airlockCommandFor(
   let projectId: string | null = typeof opts?.projectId === 'string' && opts.projectId ? opts.projectId : null;
   if (!projectId && itemId) {
     try {
-      const item: any = await deps.storage().getItem(itemId);
-      projectId = typeof item?.projectId === 'string' && item.projectId ? item.projectId : null;
+      projectId = await projectOf(deps, itemId);
     } catch (e) {
       return refuse(`${reasonPrefix}, and its project could not be read (${(e as Error)?.message ?? e}).`);
     }
@@ -168,7 +172,7 @@ export async function airlockHooksOff(deps: AirlockRunDeps, itemId: string | nul
   try {
     const { covered, enforced } = await airlockTreeCoverage(deps.storage(), itemId);
     if (!covered || enforced) return covered;
-    return (await deps.effectiveMode()) === 'enforce';
+    return (await deps.effectiveMode(await projectOf(deps, itemId))) === 'enforce';
   } catch {
     return true;
   }
