@@ -2,6 +2,111 @@
 
 All notable changes to AgEnFK are documented here.
 
+## [2.2.0-beta.14] — 2026-12-28
+
+Beta, cumulative over 2.2.0-beta.13: everything in 2.2.0-beta.1 to 2.2.0-beta.13, plus the changes below.
+
+**Check these when you upgrade**
+
+- **An active card only unlocks edits in its own project (#259, by Henrique Futema).** One active card used to
+  unlock edits in every repository on the machine. Work across two repositories now needs an active card in each.
+- **Edits in a repository not linked on this machine are refused.** Link a fresh clone with
+  `agenfk init --project <id>` (`agenfk list-projects` lists the ids). `agenfk gatekeeper` refuses there too. When the
+  repository names a project this machine's server does not have, the message says so and how to link it.
+- **An Airlock policy that names only `pi` no longer covers Oh My Pi (omp).** omp is now its own client: add `omp` to
+  the policy, or leave the client out, to keep it covered.
+
+**Oh My Pi (omp) support (#455, #472)**
+
+- **omp is a supported platform.** `agenfk integration install omp` installs the extension, and the installer finds omp
+  by itself. Usage, model, reviews and PRs are recorded as `omp`, no longer as `pi`, and a subagent's usage goes to the
+  card of the session that started it.
+- **`agenfk airlock omp` runs omp in the sandbox.** Its stored logins stay on the host, so a provider signed in to with
+  `/login` needs its key as an environment variable there. The session cannot change the extension that gates it.
+- **The Airlock image includes omp 19.8.6.** The image is about 330 MB larger.
+- **A refused `agenfk review record` lists the omp session's helper logs,** so the reviewer's is easy to find.
+- **The Airlock filters on the board and the hub list omp and Antigravity CLI.** The hub needs this version.
+
+**CLI (by Eduardo Pin)**
+
+- **`agenfk delete` and `agenfk move` refuse an ambiguous short id (#387).** They acted on the first match. Both now
+  list the matching items, change nothing and exit 1. A short id that matches nothing also exits 1.
+- **More commands take the 8-character id (#388):** `pause-work`, `worktree`, `branch`, `pr`, `review` and
+  `tokens --item`, archived cards included.
+
+**Desktop (by Eduardo Pin)**
+
+- **The app looks for its server on the configured port (#359).** It reads `AGENFK_PORT`, then `PORT`, and checks 16
+  ports from there. It does not start a second server when it cannot tell whether a running one uses its database.
+
+**Tests (by Eduardo Pin)**
+
+- Git in the tests no longer reads the developer's own configuration (#408), and the dependency guard covers the
+  advisories of `cross-spawn`, `engine.io`, `ws` and `node-forge` (#426).
+
+## [2.2.0-beta.13] — 2026-12-27
+
+Beta, cumulative over 2.2.0-beta.12: everything in 2.2.0-beta.1 to 2.2.0-beta.12, plus the changes below.
+
+**Airlock: enforce for one project (#432, #470)**
+
+- **An org that observes can hold one project to `enforce`.** Set it in the project's override, on the hub (Admin, Airlock, Projects) or in the board's Airlock settings. It covers the sandbox's network, its tool calls and the commands the server runs for its cards.
+- **It only tightens.** `enforce` is the only value, and an org that is off stays off. The org's choice of models still applies.
+- **What cannot be told is refused.** When a project's repository cannot be read, or no server answers and the repository is not known, commands and launches are refused, not observed.
+- **Older installations keep to the org's mode.** An installation older than 2.2.0-beta.13 ignores the setting. The hub page names each one, with its version.
+
+**Hub: service tokens from the command line (#432, #471)**
+
+- **`agenfk hub admin service-tokens create`, `list` and `revoke`.** A hub admin makes a token for a short-lived machine, with no deploy and no hub restart. The machine then runs `agenfk hub sync --readonly` without joining the hub.
+- **Safe by default.** A token can only read the org's Airlock policy and flows unless `events:ingest` is asked for. `--expires-in-days` gives it an end date, and `--token-only` prints the token alone, to pipe into a secret store. A revoked or expired token is refused on its next request.
+- **Accountable.** The list shows who made each token and when it was last used, never its value. Each create and revoke is in the audit log. The hub needs this version too.
+
+## [2.2.0-beta.12] — 2026-12-27
+
+Beta, cumulative over 2.2.0-beta.11: everything in 2.2.0-beta.1 to 2.2.0-beta.11, plus the changes below.
+
+**Airlock & Antigravity (agy)**
+
+- **agy can read files in the sandbox (#451, #468).** The agy version in the Airlock image reads a hook answer of `{}` as a refusal with no reason, so every tool call was blocked. The gatekeeper and enforcer hooks now print nothing when they have no objection. Their refusals, with reasons, are unchanged.
+
+**Airlock: enforce for one launch (#432, #469)**
+
+- **`agenfk airlock --require-enforce <client>`.** Holds this launch to `enforce` while the organization's policy observes, for every model, or refuses to start it. Its network, its tool calls and the commands the server runs for its cards are all enforced.
+- **A refusal a script can read.** Exit code 125, and a last line of JSON on stderr: `{"airlock":"refused","reason":"...","message":"..."}`. The reasons are `no-server`, `server-too-old`, `no-policy`, `policy-off`, `policy-too-old`, `sandbox-unavailable` and `launch-refused`. It needs the AgEnFK server running, on this version.
+- **Synced rules have an age limit.** With the flag, rules from `agenfk hub sync --readonly` last checked more than 24 hours ago are refused. `--max-policy-age <hours>` changes the limit. The sync now records each check, also when the hub answers that nothing changed.
+- **It does not share its sandbox.** A session with the flag and one without it cannot run in the same repository at once: the second launch is refused until the first ends.
+
+**CLI**
+
+- **Copy a card's id from the terminal board (#458, #467).** Press `c` on a card in `agenfk ui --terminal` to copy its id.
+
+## [2.2.0-beta.11] — 2026-12-23
+
+Beta, cumulative over 2.2.0-beta.10: everything in 2.2.0-beta.1 to 2.2.0-beta.10, plus the changes below.
+
+**Usage: Antigravity (agy) subagents**
+
+- **Subagent usage is charged to the right card (#411, #466).** An agy subagent's turns go to the card it has claimed, else to the first card it claims later, else to the card its spawner was on. Before, turns before the first claim, and every turn of a subagent that claimed nothing, were on no card.
+- **Subagents in agy worktrees count for their spawner's project (#411, #466).** They used to match any project whose root contains the home directory.
+- **Stored history is corrected once (#466).** The first server start after the upgrade moves stored agy turns onto their cards and projects. It never moves a turn off a card. The hub is not sent closed cards again, so its totals for those can stay too low.
+
+**Board**
+
+- **Open parent cards show their usage (#466).** The Usage tab of an open epic or story adds its own usage and its sub-cards'. Before, a parent showed a total only after it closed. The API is `GET /items/:id/usage`.
+
+**Security**
+
+- **es-toolkit 1.54.0 (#466).** The version that mermaid uses moves from 1.49.0 to 1.54.0 (high-severity advisory GHSA-mc5p-3gj7-h877).
+
+## [2.2.0-beta.10] — 2026-12-23
+
+Beta, cumulative over 2.2.0-beta.9: everything in 2.2.0-beta.1 to 2.2.0-beta.9, plus the changes below.
+
+**CLI & Airlock**
+
+- **Mount `~/.gemini/config` for Airlock `agy` sessions (#464).** `STATE.agy` now mounts `~/.gemini/config` alongside `~/.gemini/antigravity-cli` so Antigravity CLI can create project state under `~/.gemini/config/projects/` inside read-only microVMs while keeping host-code paths (`hooks.json`, `plugins`, `skills`, `mcp_config.json`) in `denyWrite`.
+- **Drain stdout before exiting `agenfk verify --headless` (#464).** `verify --headless --json` now flushes stdout before calling `process.exit`, preventing >64 KB JSON payloads from being truncated when piped.
+
 ## [2.2.0-beta.9] — 2026-12-21
 
 Beta, cumulative over 2.2.0-beta.8: everything in 2.2.0-beta.1 to 2.2.0-beta.8, plus the changes below.

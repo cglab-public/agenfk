@@ -824,7 +824,9 @@ const SCHEMA_PG = `
     label TEXT,
     created_at TEXT NOT NULL,
     created_by_email TEXT,
-    revoked_at TEXT
+    revoked_at TEXT,
+    expires_at TEXT,
+    last_used_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_service_tokens_org ON service_tokens(org_id);
 `;
@@ -1286,6 +1288,15 @@ async function migrate(adapter: HubDb): Promise<void> {
     await adapter.exec("ALTER TABLE flows ADD COLUMN org_available INTEGER NOT NULL DEFAULT 0");
     // One-time backfill: the flow currently set as org default is implicitly available.
     await adapter.exec("UPDATE flows SET org_available = 1 WHERE id IN (SELECT flow_id FROM flow_assignments WHERE scope = 'org')");
+  }
+
+  // service_tokens.expires_at / last_used_at — tokens an admin manages (GH-432).
+  const stCols = await adapter.all<{ column_name: string }>(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='service_tokens'",
+  );
+  const stHave = new Set(stCols.map(c => c.column_name));
+  for (const col of ['expires_at', 'last_used_at']) {
+    if (!stHave.has(col)) await adapter.exec(`ALTER TABLE service_tokens ADD COLUMN ${col} TEXT`);
   }
 
   // repo_settings.producer_mode — RFC-002 Amendment 1 (GH #289). See the

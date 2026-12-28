@@ -253,7 +253,7 @@ export function buildAgyHooksConfig(existingConfig, airlockHookCommand) {
 // ~/.gemini/config/plugins/agenfk-plugin: rules/AGENTS.md and hooks.json, each verified to load
 // against agy 1.5.30 (skills come from ~/.agents/skills, which agy also reads). These hooks run
 // the same scripts as Claude Code's, with `--client agy` so
-// they answer in agy's protocol (`deny` / `{}`; agy ignores Claude's `block`).
+// they answer in agy's protocol (`deny`, or silence for no objection; agy ignores Claude's `block`).
 //
 // Matchers are regexes over agy's tool names. agy's edit tools are edit_file and write_file, and
 // older builds' write_to_file / replace_file_content / multi_replace_file_content.

@@ -15,7 +15,7 @@ export interface BoardControllerIO {
   write: (frame: string) => void;
   size: () => { width: number; height: number };
   fetchItem: (id: string) => Promise<any>;
-  /** open / project / refresh / quit: the caller's business. */
+  /** open / copy / project / refresh / quit: the caller's business. */
   onEffect: (effect: BoardEffect) => void;
 }
 

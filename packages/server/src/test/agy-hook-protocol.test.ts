@@ -7,7 +7,9 @@
  *    `view_file{AbsolutePath}`, `replace_file_content{TargetFile}`).
  *  - Only `{"decision":"deny","reason":...}` blocks. `{"decision":"block"}` - what the Claude hooks
  *    print - is not a decision agy knows, so it fails open and the call runs.
- *  - `{}` passes the call through without auto-approving it (`allow` would skip the user's prompt).
+ *  - A PreToolUse hook with no objection prints nothing. The agy pinned in the Airlock image (1.5.23)
+ *    denies the call, with an empty reason, when a hook answers `{}`; silence passes it through there
+ *    and on 1.6.4, and does not auto-approve it (`allow` would skip the user's prompt).
  *  - A hook runs from the directory holding its hooks.json, so the agent's directory is `cwd` in the
  *    payload, never the hook process's own cwd.
  *  - PostToolUse output cannot add context, only replace the tool's result; a PreInvocation hook can
@@ -32,7 +34,7 @@ let elsewhere: string;
 let server: http.Server;
 let apiUrl: string;
 /** What GET /items answers: an active item, or none. */
-let items: Array<{ id: string; status: string }> = [];
+let items: Array<{ id: string; status: string; projectId?: string }> = [];
 
 beforeAll(async () => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hooks-home-'));
@@ -113,17 +115,28 @@ describe('GH-451 agenfk-gatekeeper under agy', () => {
     expect(parse(r.stdout)?.decision).toBe('deny');
   });
 
-  it('answers {} (no opinion, not allow) when a card is active', async () => {
-    items = [{ id: 'c1', status: 'IN_PROGRESS' }];
+  it('says nothing (no opinion, not allow) when a card is active', async () => {
+    items = [{ id: 'c1', status: 'IN_PROGRESS', projectId: 'p' }];
     const r = await runHook(GATEKEEPER, agyCall('write_file', { Path: file(), Content: 'x' }));
     expect(r.status).toBe(0);
-    expect(parse(r.stdout)).toEqual({});
+    expect(r.stdout).toBe('');
   });
 
-  it('answers {} for a file outside any project', async () => {
+  it('denies an edit in a project this machine has not linked, in the shape agy honours', async () => {
+    items = [{ id: 'c1', status: 'IN_PROGRESS', projectId: 'p' }];
+    const unlinked = path.join(elsewhere, 'unlinked');
+    fs.mkdirSync(path.join(unlinked, '.agenfk'), { recursive: true });
+    fs.writeFileSync(path.join(unlinked, '.agenfk', 'project.json'), '{}');
+    const r = await runHook(GATEKEEPER, agyCall('write_file', { Path: path.join(unlinked, 'a.ts'), Content: 'x' }));
+    expect(parse(r.stdout)).toEqual({ decision: 'deny', reason: expect.stringContaining('not linked on this machine') });
+    expect(parse(r.stdout).reason).toContain('write_file');
+  });
+
+  it('says nothing for a file outside any project', async () => {
     items = [];
     const r = await runHook(GATEKEEPER, agyCall('write_file', { Path: path.join(elsewhere, 'b.ts'), Content: 'x' }));
-    expect(parse(r.stdout)).toEqual({});
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
   });
 
   it('resolves a relative path against the payload cwd, not the hook process cwd', async () => {
@@ -142,7 +155,7 @@ describe('GH-451 agenfk-gatekeeper under agy', () => {
     items = [];
     const r = await runHook(GATEKEEPER, { tool_name: 'Write', tool_input: { file_path: file() } }, []);
     expect(parse(r.stdout)).toEqual({ decision: 'block', reason: expect.stringContaining('WORKFLOW VIOLATION') });
-    items = [{ id: 'c1', status: 'IN_PROGRESS' }];
+    items = [{ id: 'c1', status: 'IN_PROGRESS', projectId: 'p' }];
     const ok = await runHook(GATEKEEPER, { tool_name: 'Write', tool_input: { file_path: file() } }, []);
     expect(ok.stdout).toBe('');
   });
@@ -170,16 +183,21 @@ describe('GH-451 agenfk-mcp-enforcer under agy', () => {
     expect(parse(r.stdout)?.decision).toBe('deny');
   });
 
-  it('answers {} for curl to the server from outside a project', async () => {
+  it('says nothing for curl to the server from outside a project', async () => {
     const r = await runHook(ENFORCER, agyCall('run_command', { CommandLine: 'curl http://localhost:3000/items' }, { cwd: elsewhere }));
-    expect(parse(r.stdout)).toEqual({});
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
   });
 
-  it('answers {} for an ordinary command and for the agenfk CLI', async () => {
-    for (const cmd of ['ls -la', 'agenfk list --json']) {
-      const r = await runHook(ENFORCER, agyCall('run_command', { CommandLine: cmd }));
-      expect(parse(r.stdout)).toEqual({});
-    }
+  it.each([
+    ['run_command', { CommandLine: 'ls -la' }],
+    ['run_command', { CommandLine: 'agenfk list --json' }],
+    ['read_file', { Path: '/w/src/a.ts' }],
+    ['view_file', { AbsolutePath: '/w/src/a.ts' }],
+  ])('says nothing for an ordinary %s %o', async (tool, args) => {
+    const r = await runHook(ENFORCER, agyCall(tool, args));
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
   });
 
   it('keeps the Claude Code answer unchanged', async () => {

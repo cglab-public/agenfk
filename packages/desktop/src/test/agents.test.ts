@@ -20,7 +20,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import {
-  AGENT_IDS, resolveAgentCommand, listAgents, canResume, canDictateSessionId, resolveShellCommand,
+  AGENT_IDS, resolveAgentCommand, listAgents, canResume, canDictateSessionId, resolveShellCommand, printCommandFor,
 } from '../main/agents';
 import { platform, accountShell } from '../main/platform';
 
@@ -54,7 +54,8 @@ describe('what belongs in the agent list', () => {
     // The bundle directory drops the vendor suffix: claude-code ships
     // clauderules/, gemini ships geminirules/. One entry, not a second map —
     // parallel lists are exactly what this whole change removes.
-    const bundleFor = (id: string) => id.replace(/-code$|-cli$/, '');
+    // omp is a pi fork and loads pi's extension file, from its own folder (GH-455).
+    const bundleFor = (id: string) => (id === 'omp' ? 'pi' : id.replace(/-code$|-cli$/, ''));
     for (const id of AGENT_IDS) {
       if (id === 'shell') continue;
       const stem = bundleFor(id);
@@ -68,7 +69,7 @@ describe('what belongs in the agent list', () => {
   });
 
   it('offers the agents AgEnFK ships an integration for', () => {
-    for (const id of ['claude-code', 'codex', 'gemini', 'pi']) {
+    for (const id of ['claude-code', 'codex', 'gemini', 'pi', 'omp']) {
       expect(AGENT_IDS).toContain(id);
     }
   });
@@ -306,6 +307,15 @@ describe('resuming a conversation', () => {
       .toEqual(['--session-id', UUID]);
   });
 
+  it('resumes omp with the id it was created with', () => {
+    // Run against omp 19.8.6: a second launch with the same --session-id carried on
+    // the first one's conversation, in the same session file.
+    for (const resume of [true, false]) {
+      expect(resolveAgentCommand('omp', { agentSessionId: UUID, resume }).args).toEqual(['--session-id', UUID]);
+    }
+    expect(canDictateSessionId('omp')).toBe(true);
+  });
+
   it('never hands pi a flag that takes no argument', () => {
     // The specific failure: a valueless flag followed by a uuid turns the uuid
     // into a positional argument, which for an agent CLI means a prompt.
@@ -401,6 +411,16 @@ describe('starting a session on a prompt', () => {
   it('separates the message with -- for pi, which takes it last', () => {
     const { args } = resolveAgentCommand('pi', { prompt: 'Work on AgEnFK task a1' });
     expect(args.slice(-2)).toEqual(['--', 'Work on AgEnFK task a1']);
+  });
+
+  it('starts omp on a prompt, after -- so a leading dash is not an option', () => {
+    expect(resolveAgentCommand('omp', { prompt: '--weird title', autoApprove: true }))
+      .toEqual({ file: 'omp', args: ['--auto-approve', '--', '--weird title'] });
+    expect(resolveAgentCommand('omp').args).toEqual([]);
+  });
+
+  it('asks omp one question without a terminal', () => {
+    expect(printCommandFor('omp', '- split this')).toEqual({ file: 'omp', args: ['--print', '--', '- split this'] });
   });
 
   it('keeps the prompt after the flags, wherever they came from', () => {

@@ -2,12 +2,12 @@ import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import { harnessActor, resolveFromOptions } from './harnessModel.js';
 import axios from 'axios';
-import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS } from '@agenfk/core';
+import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS, ompSessionRoots } from '@agenfk/core';
 import { findUpdateNotice } from './updateNotice.js';
 import { recordActiveWork, gatekeeperSessionId, reportSessionCard } from './activeWork.js';
-import { resolveItemIdPrefix } from './resolveItemId.js';
+import { resolveItemIdPrefix, isItemIdPrefix } from './resolveItemId.js';
 import { TelemetryClient, getApiUrl, readServerPort, DEFAULT_API_PORT, setTelemetryEnabled } from '@agenfk/telemetry';
-import { checkClaudeCodeEnforcement, checkPiEnforcement } from './enforcement.js';
+import { checkClaudeCodeEnforcement, checkOmpEnforcement, checkPiEnforcement } from './enforcement.js';
 import { execSync, execFileSync, spawn, spawnSync } from 'child_process';
 import { runTool } from './runTool.js';
 import { claudeMcpServerCommand, installedAgenfkBin } from './mcpCommand.js';
@@ -20,7 +20,7 @@ import path from 'path';
 import os from 'os';
 import { stageJsonMigration } from './db-migration.js';
 import { followValidateRun } from './verifyRun.js';
-import { subagentTranscripts } from './reviewTranscripts.js';
+import { ompSubagentTranscripts, subagentTranscripts } from './reviewTranscripts.js';
 import { buildPrBody, prRegisterComment, readDisabledChecks, type GateEvent, type CustomCheckRow, type TreeWarningRow } from './humanGates.js';
 import { registryFlowToLocal } from './registryFlowFile.js';
 import { ghPrCreateArgs } from './prArgs.js';
@@ -29,7 +29,7 @@ import { registerHubCommands } from './commands/hub.js';
 import { HUB_ADMIN_SKILL } from './hubAdmin/skill.js';
 import { registerAirlockCommands } from './commands/airlock.js';
 import { registerCiCommands } from './commands/ci.js';
-import { runHeadlessVerify, formatHeadlessVerifyText, HEADLESS_STEP_ROLES } from './commands/verifyHeadless.js';
+import { runHeadlessVerify, formatHeadlessVerifyText, writeAndExit, HEADLESS_STEP_ROLES } from './commands/verifyHeadless.js';
 import { toonEncode } from './toon.js';
 import { releaseHint } from './releaseHint.js';
 import { ensureLocalIgnored, stripLegacyProjectId, readLegacyProjectId, projectFileTracked, writeLocalProjectId, LOCAL_FILE_REL } from './localProject.js';
@@ -47,6 +47,23 @@ program.option('--toon', 'Emit token-optimized TOON instead of JSON on read comm
 function structuredOutput(data: unknown): string {
   return program.opts().toon ? toonEncode(data) : JSON.stringify(data, null, 2);
 }
+
+/**
+ * Resolve an <id> argument the way `get` does (resolveItemIdPrefix): a full id
+ * is taken as-is, a unique prefix becomes the full id. An unknown or ambiguous
+ * prefix prints why - the ambiguous one with its candidates - and exits 1, so
+ * the command sends nothing that names an item. Returns null in that case.
+ * A value that cannot be a UUID prefix goes straight through without the list
+ * lookup (isItemIdPrefix): the per-item routes match it exactly.
+ */
+async function resolveItemIdOrExit(id: string): Promise<string | null> {
+  if (!isItemIdPrefix(id)) return id;
+  // Archived cards too: their full ids work, and one can make a prefix ambiguous.
+  const { data: allItems } = await axios.get(`${API_URL}/items`, { params: { includeArchived: 'true' } });
+  const resolved = resolveItemIdPrefix(allItems, id);
+  if (!resolved.ok) { console.error(chalk.red(resolved.error)); process.exit(1); return null; }
+  return resolved.id;
+}
 const INTEGRATION_ALIASES: Record<string, string> = {
   claude: 'claude',
   'claude-code': 'claude',
@@ -56,6 +73,8 @@ const INTEGRATION_ALIASES: Record<string, string> = {
   gemini: 'gemini',
   'gemini-cli': 'gemini',
   pi: 'pi',
+  omp: 'omp',
+  'oh-my-pi': 'omp',
   agy: 'agy',
   antigravity: 'agy',
 };
@@ -79,6 +98,7 @@ const INTEGRATION_LABELS: Record<string, string> = {
    * from the installer so the next divergence fails instead of misleading.
    */
   pi: 'Pi',
+  omp: 'Oh My Pi',
   agy: 'Antigravity CLI',
 };
 
@@ -1908,25 +1928,38 @@ function findProjectId(startDir: string): string | null {
 }
 
 /**
+ * Why `dir` cannot be used as a project on this machine, or null when it can (or
+ * lies in no project at all): a linked worktree of a checkout not linked here, or
+ * a project whose local.json names no id. Shared by requireCwdProject and
+ * `agenfk gatekeeper`, so the two refuse in the same words.
+ */
+function unlinkedProjectMessage(found: ReturnType<typeof cwdProject>, dir: string): string | null {
+  if (found?.projectId) return null;
+  const worktree = linkedWorktreeOf(dir);
+  if (worktree) {
+    // Never `init` here: it would write local.json (and maybe .gitignore) into a card's tree.
+    return `this is a git worktree of ${worktree.main}, which is not linked to an AgEnFK project on this machine. Link the main checkout (cd ${inMainCheckout(worktree, dir)} && agenfk init --project <id>), or pass --project <id> where the command takes one.`;
+  }
+  if (found) {
+    return `${found.root} is an AgEnFK project not linked on this machine: its .agenfk/local.json is missing or names no projectId. Link it with agenfk init --project <id> (agenfk list-projects lists them), or create a project with agenfk init <name>.`;
+  }
+  return null;
+}
+
+/**
  * The current project, or null after saying why on stderr and exiting 1: for
  * commands that cannot run without one.
  */
 function requireCwdProject(): { projectId: string; root: string } | null {
   const found = cwdProject(process.cwd());
-  const worktree = !found?.projectId ? linkedWorktreeOf(process.cwd()) : null;
-  if (worktree) {
-    // Never `init` here: it would write local.json (and maybe .gitignore) into a card's tree.
-    console.error(chalk.red(`Error: this is a git worktree of ${worktree.main}, which is not linked to an AgEnFK project on this machine. Link the main checkout (cd ${inMainCheckout(worktree, process.cwd())} && agenfk init --project <id>), or pass --project <id> where the command takes one.`));
+  const unlinked = unlinkedProjectMessage(found, process.cwd());
+  if (unlinked) {
+    console.error(chalk.red(`Error: ${unlinked}`));
     process.exit(1);
     return null;
   }
-  if (!found) {
+  if (!found?.projectId) {
     console.error(chalk.red('Error: No AgEnFK project found. No .agenfk/local.json or .agenfk/project.json exists in this directory or any parent — run agenfk init to initialize one, or cd into an initialized project.'));
-    process.exit(1);
-    return null;
-  }
-  if (!found.projectId) {
-    console.error(chalk.red(`Error: ${found.root} is an AgEnFK project not linked on this machine: its .agenfk/local.json is missing or names no projectId. Link it with agenfk init --project <id> (agenfk list-projects lists them), or create a project with agenfk init <name>.`));
     process.exit(1);
     return null;
   }
@@ -2188,16 +2221,9 @@ program
   .description('Delete an item')
   .action(async (id) => {
     try {
-      let targetId = id;
-      if (id.length < 36) {
-        const { data: allItems } = await axios.get(`${API_URL}/items`);
-        const found = allItems.filter((i: any) => i.id.startsWith(id));
-        if (found.length === 0) {
-           console.error(chalk.red(`Item starting with ${id} not found.`));
-           return;
-        }
-        targetId = found[0].id;
-      }
+      // An ambiguous prefix is refused, never resolved to its first match: this deletes.
+      const targetId = await resolveItemIdOrExit(id);
+      if (!targetId) return;
 
       await axios.delete(`${API_URL}/items/${targetId}`);
       console.log(chalk.green(`Deleted item ${targetId}`));
@@ -2211,16 +2237,9 @@ program
   .description('Move an item and all its children to another project')
   .action(async (id, targetProjectId) => {
     try {
-      let targetId = id;
-      if (id.length < 36) {
-        const { data: allItems } = await axios.get(`${API_URL}/items`);
-        const found = allItems.filter((i: any) => i.id.startsWith(id));
-        if (found.length === 0) {
-          console.error(chalk.red(`Item starting with ${id} not found.`));
-          return;
-        }
-        targetId = found[0].id;
-      }
+      // An ambiguous prefix is refused, never resolved to its first match: this moves a subtree.
+      const targetId = await resolveItemIdOrExit(id);
+      if (!targetId) return;
 
       const { data } = await axios.post(`${API_URL}/items/${targetId}/move`, { targetProjectId });
       const { item, movedCount } = data;
@@ -2240,6 +2259,10 @@ program
   .option('--git-diff <diff>', 'Captured git diff to restore context')
   .action(async (id, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(id);
+      if (!resolvedId) return;
+      id = resolvedId;
       const payload: Record<string, unknown> = {
         summary: options.summary,
         resumeInstructions: options.resumeInstructions,
@@ -2704,31 +2727,34 @@ program
       console.log('Checking Claude Code enforcement... ' + chalk.gray('N/A (Claude Code not detected)'));
     }
 
-    const piDir = path.join(os.homedir(), '.pi');
-    if (fs.existsSync(piDir)) {
-      process.stdout.write('Checking pi enforcement... ');
-      const result = checkPiEnforcement(
-        fs.existsSync(path.join(piDir, 'agent', 'extensions', 'agenfk.ts')),
-        // The extension delegates every decision to these, and its runner
-        // swallows a spawn failure rather than break the host — so missing
-        // scripts mean pi allows every edit, silently.
-        script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
-      );
-      if (result.ok) {
-        console.log(chalk.green('OK'));
+    // pi and its fork omp (GH-455) carry the same extension, each in its own folder.
+    for (const [client, check] of [['pi', checkPiEnforcement], ['omp', checkOmpEnforcement]] as const) {
+      const clientDir = path.join(os.homedir(), `.${client}`);
+      if (fs.existsSync(clientDir)) {
+        process.stdout.write(`Checking ${client} enforcement... `);
+        const result = check(
+          fs.existsSync(path.join(clientDir, 'agent', 'extensions', 'agenfk.ts')),
+          // The extension delegates every decision to these, and its runner
+          // swallows a spawn failure rather than break the host — so missing
+          // scripts mean it allows every edit, silently.
+          script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
+        );
+        if (result.ok) {
+          console.log(chalk.green('OK'));
+        } else {
+          console.log(chalk.red('INCOMPLETE'));
+          if (result.missing.length) {
+            console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
+          }
+          if (result.missingBinaries.length) {
+            console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
+          }
+          console.log(chalk.gray(`   - Fix: ${result.hint}`));
+          issues++;
+        }
       } else {
-        console.log(chalk.red('INCOMPLETE'));
-        if (result.missing.length) {
-          console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
-        }
-        if (result.missingBinaries.length) {
-          console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
-        }
-        console.log(chalk.gray(`   - Fix: ${result.hint}`));
-        issues++;
+        console.log(`Checking ${client} enforcement... ` + chalk.gray(`N/A (${client} not detected)`));
       }
-    } else {
-      console.log('Checking pi enforcement... ' + chalk.gray('N/A (pi not detected)'));
     }
 
     // 4. Skills Check
@@ -4155,7 +4181,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.opened hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4188,7 +4214,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.updated hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4222,7 +4248,12 @@ program
   .action(async (options) => {
     try {
       const params: Record<string, string | number> = {};
-      if (options.item) params.itemId = options.item;
+      if (options.item) {
+        // The token-events store filters by the EXACT item id: resolve a short one like `get`.
+        const itemId = await resolveItemIdOrExit(options.item);
+        if (!itemId) return;
+        params.itemId = itemId;
+      }
       if (options.project) params.projectId = options.project;
       if (options.client) params.client = options.client;
       if (options.since) params.since = options.since;
@@ -4402,8 +4433,20 @@ program
   .option('--session <id>', 'Harness session id to key the active-work note on (defaults to AGENFK_SESSION_ID, then CLAUDE_CODE_SESSION_ID, then AGENFK_PI_SESSION_ID)')
   .action(async (options) => {
     try {
+      const here = cwdProject(process.cwd());
+      if (here && !here.projectId) {
+        const msg = `❌ WORKFLOW BREACH: ${unlinkedProjectMessage(here, process.cwd())}`;
+        if (options.json) {
+          console.log(JSON.stringify({ authorized: false, notLinked: true, message: msg, task: null }));
+        } else {
+          console.log(chalk.red(msg));
+        }
+        process.exit(1);
+        return;
+      }
+
       const { data: items } = await axios.get(`${API_URL}/items`);
-      const projectId = findProjectId(process.cwd());
+      const projectId = here?.projectId ?? null;
       const projectItems = projectId ? items.filter((i: any) => i.projectId === projectId) : items;
 
       // Cross-project diagnostic: if an explicit --item-id resolves ONLY to an
@@ -4559,7 +4602,7 @@ const reviewCmd = program
 
 reviewCmd
   .command('record <id>')
-  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions, ~/.codex/sessions or ~/.gemini/antigravity-cli/brain), so the reviewer must not be the author. MCP: record_review.')
+  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions, ~/.omp/agent/sessions, ~/.codex/sessions or ~/.gemini/antigravity-cli/brain), so the reviewer must not be the author. MCP: record_review.')
   .requiredOption('--transcript <path>', 'The REVIEWER\'s session log, e.g. a Claude Code sub-agent\'s <session>/subagents/agent-<id>.jsonl')
   .option('--range <from..to>', 'The commits the review covered. Leave it out (or pass auto) and the server uses where the card began, up to HEAD - uncommitted work included')
   .requiredOption('--findings <json>', 'JSON list of { "title", "state": "fixed"|"rejected", "severity"?: "HIGH"|"MEDIUM"|"LOW", "reason"? } ([] when nothing was found)')
@@ -4579,6 +4622,10 @@ reviewCmd
     }
     const verifyToken = fs.readFileSync(tokenPath, 'utf8').trim();
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(id);
+      if (!resolvedId) return;
+      id = resolvedId;
       const { data } = await axios.post(`${API_URL}/items/${id}/review-records`,
         { transcript: options.transcript, range: options.range ?? 'auto', findings, ...(options.lens ? { lenses: options.lens } : {}) },
         { headers: { 'x-agenfk-internal': verifyToken } });
@@ -4590,8 +4637,11 @@ reviewCmd
       console.error(chalk.red(`❌ ${error}`));
       // CGLAB-457: refused over the transcript - list this session's sub-agent logs to choose from. Never pick one.
       const session = process.env.CLAUDE_CODE_SESSION_ID;
-      if (session && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
-        const candidates = subagentTranscripts(os.homedir(), session);
+      // omp first: it sets this in every shell, also when Claude Code started omp.
+      const own = process.env.PI_SESSION_FILE;
+      const ompFile = own && ompSessionRoots(os.homedir()).some(root => own.startsWith(root + path.sep)) ? own : null;
+      if ((ompFile || session) && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
+        const candidates = ompFile ? ompSubagentTranscripts(ompFile) : subagentTranscripts(os.homedir(), session!);
         if (candidates.length) {
           console.error(chalk.yellow("This session's sub-agent transcripts, newest first - pass the reviewer's as --transcript:"));
           for (const c of candidates) console.error(`  ${c.path}${c.prompt ? `\n      "${c.prompt}"` : ''}`);
@@ -4607,6 +4657,10 @@ reviewCmd
   .option('--json', 'Print the whole brief as JSON')
   .action(async (id, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(id);
+      if (!resolvedId) return;
+      id = resolvedId;
       const { data } = await axios.get(`${API_URL}/items/${id}/review-brief`);
       console.log(options.json ? JSON.stringify(data, null, 2) : data.text);
     } catch (e: any) {
@@ -4653,19 +4707,23 @@ program
           json: Boolean(options.json),
         });
         if (options.json) {
-          console.log(JSON.stringify(result, null, 2));
-        } else {
-          const text = formatHeadlessVerifyText(result);
-          if (result.passed) console.log(chalk.green(text));
-          else console.error(chalk.red(text));
+          await writeAndExit(process.stdout, JSON.stringify(result, null, 2), result.exitCode);
+          return;
         }
-        process.exit(result.exitCode);
+        const text = formatHeadlessVerifyText(result);
+        if (result.passed) {
+          await writeAndExit(process.stdout, chalk.green(text), result.exitCode);
+        } else {
+          await writeAndExit(process.stderr, chalk.red(text), result.exitCode);
+        }
         return;
       } catch (e: any) {
         const msg = e?.message || String(e);
-        if (options.json) console.log(JSON.stringify({ passed: false, exitCode: 1, error: msg }));
-        else console.error(chalk.red(`Error: ${msg}`));
-        process.exit(1);
+        if (options.json) {
+          await writeAndExit(process.stdout, JSON.stringify({ passed: false, exitCode: 1, error: msg }), 1);
+        } else {
+          await writeAndExit(process.stderr, chalk.red(`Error: ${msg}`), 1);
+        }
         return;
       }
     }
@@ -4892,6 +4950,10 @@ branchCmd
   .option('--name <name>', 'Branch name to use verbatim (no prefix is added or stripped; surrounding whitespace is trimmed)')
   .action(async (itemId, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (item.parentId) {
         console.error(chalk.red(`❌ Branches are tracked on top-level items only. Item [${itemId.substring(0, 8)}] is a child of [${item.parentId.substring(0, 8)}]. Run this command on the parent item instead.`));
@@ -5012,6 +5074,10 @@ worktreeCmd
   .option('--root <path>', 'Directory that holds all worktrees (default: ~/.agenfk/worktrees)')
   .action(async (itemId, options) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data } = await axios.post(`${API_URL}/items/${itemId}/worktree`, {
         root: options.root,
       });
@@ -5029,6 +5095,10 @@ worktreeCmd
   .description("Show the item's worktree and whether its directory is still there")
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data } = await axios.get(`${API_URL}/items/${itemId}/worktree`);
       // 686fdbf6: a tree the card chose is where it runs, whatever it carries.
       if (data.chosen) {
@@ -5054,6 +5124,10 @@ worktreeCmd
   .description("Remove the item's worktree directory (the branch and its commits are kept)")
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data } = await axios.delete(`${API_URL}/items/${itemId}/worktree`);
       console.log(data.removed
         ? chalk.green(`✅ Worktree removed for [${itemId.substring(0, 8)}]. The branch and its commits are untouched.`)
@@ -5069,6 +5143,10 @@ branchCmd
   .description('Push the item\'s tracked branch to remote (no-op if no remote configured)')
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.branchName) {
         console.error(chalk.yellow(`⚠ No branch linked to item [${itemId.substring(0, 8)}]. Run 'agenfk branch create' first.`));
@@ -5100,6 +5178,10 @@ branchCmd
   .description('Show the branch linked to an item and whether it has been pushed to remote')
   .action(async (itemId) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.branchName) {
         console.log(chalk.yellow(`No branch linked to item [${itemId.substring(0, 8)}].`));
@@ -5126,6 +5208,10 @@ branchCmd
   .description('Link an existing local git branch to an item')
   .action(async (itemId, branchName) => {
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (item.parentId) {
         console.error(chalk.red(`❌ Branches are tracked on top-level items only. Item [${itemId.substring(0, 8)}] is a child of [${item.parentId.substring(0, 8)}]. Run this command on the parent item instead.`));
@@ -5217,7 +5303,7 @@ prCmd
   .option('--draft', 'Create as a draft PR')
   .option('--base <branch>', 'Target branch of the PR (passed to gh pr create --base). Defaults to gh\'s own detection. Use this when the item branch was cut from a non-default base, e.g. beta.')
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (e.g. claude-opus-4-8, glm-5.2) — recorded on the pr.opened hub event. Never copy an example; report your own model.')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, omp, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (itemId, options) => {
     if (!checkGhCli()) {
@@ -5225,6 +5311,10 @@ prCmd
       process.exit(1);
     }
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (item.parentId) {
         console.error(chalk.red(`❌ PRs are tracked on top-level items only. Item [${itemId.substring(0, 8)}] is a child of [${item.parentId.substring(0, 8)}]. Run this command on the parent item instead.`));
@@ -5324,6 +5414,10 @@ prCmd
       process.exit(1);
     }
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.prNumber && !item.prUrl) {
         console.log(chalk.yellow(`No PR linked to item [${itemId.substring(0, 8)}]. Run 'agenfk pr create' first.`));
@@ -5362,6 +5456,10 @@ prCmd
       process.exit(1);
     }
     try {
+      // Resolve a short id like `get`: the per-item routes match the EXACT id.
+      const resolvedId = await resolveItemIdOrExit(itemId);
+      if (!resolvedId) return;
+      itemId = resolvedId;
       const { data: item } = await axios.get(`${API_URL}/items/${itemId}`);
       if (!item.prNumber && !item.prUrl) {
         console.log(chalk.yellow(`No PR linked to item [${itemId.substring(0, 8)}]. Run 'agenfk pr create' first.`));

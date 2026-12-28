@@ -346,4 +346,47 @@ export function registerPeopleCommands(admin: Command): void {
       const r = await adminRequest('DELETE', `/v1/admin/ci-tokens/${enc(prefix)}`);
       emit(r, opts, d => console.log(d.revoked ? chalk.green(`✓ Revoked CI token ${prefix}.`) : chalk.yellow(`No live CI token starts with ${prefix}; nothing was revoked.`)));
     }));
+
+  // ── Service tokens ───────────────────────────────────────────────────────
+  const svc = admin.command('service-tokens').description('Tokens for short-lived machines, e.g. for `agenfk hub sync --readonly`');
+  covers('GET /v1/admin/service-tokens', 'POST /v1/admin/service-tokens', 'DELETE /v1/admin/service-tokens/:tokenHashPreview');
+
+  svc.command('list').description('List service tokens').option('--json', 'Print as JSON')
+    .action(adminAction(async (opts: Json) => {
+      const { tokens } = await adminRequest<{ tokens: any[] }>('GET', '/v1/admin/service-tokens');
+      emit(tokens, opts, rows => printTable(rows, {
+        PREFIX: r => r.tokenHashPreview, LABEL: r => r.label, SCOPES: r => r.scopes.join(','), BY: r => r.createdByEmail,
+        CREATED: r => r.createdAt, LAST_USED: r => r.lastUsedAt, EXPIRES: r => r.expiresAt, REVOKED: r => r.revokedAt,
+      }, 'No service tokens.'));
+    }));
+
+  svc.command('create').description('Issue a service token')
+    .requiredOption('--label <label>', 'What the token is for')
+    .option('--scope <scope...>', 'readonly:sync (read the org\'s policy and flows) or events:ingest', ['readonly:sync'])
+    .option('--expires-in-days <days>', 'Stop working after this many days (default: never)')
+    .option('--token-only', 'Print the token alone, to pipe into a secret store')
+    .option('--json', 'Print as JSON')
+    .action(adminAction(async (opts: Json & { label: string; scope: string[]; expiresInDays?: string; tokenOnly?: boolean }) => {
+      if (opts.tokenOnly && opts.json) throw new AdminCliError('Use --token-only or --json, not both.');
+      if (opts.expiresInDays !== undefined && !/^\d+$/.test(opts.expiresInDays)) throw new AdminCliError('--expires-in-days takes a whole number of days.');
+      const r = await adminRequest('POST', '/v1/admin/service-tokens', {
+        body: { label: opts.label, scopes: opts.scope, ...(opts.expiresInDays === undefined ? {} : { expiresInDays: Number(opts.expiresInDays) }) },
+      });
+      if (opts.tokenOnly) {
+        process.stdout.write(r.token);
+        return;
+      }
+      emit(r, opts, d => {
+        console.log(chalk.green(`✓ Service token ${d.label} (${d.scopes.join(', ')}; ${d.expiresAt ? `expires ${d.expiresAt}` : 'no expiry'}), shown once; store it now:`));
+        console.log(`  ${d.token}`);
+      });
+    }));
+
+  svc.command('revoke <prefix>').description('Revoke the service token whose hash starts with <prefix>')
+    .option('--yes', 'Confirm').option('--json', 'Print as JSON')
+    .action(adminAction(async (prefix: string, opts: Json & { yes?: boolean }) => {
+      requireYes(opts, `revoke service token ${prefix}`);
+      const r = await adminRequest('DELETE', `/v1/admin/service-tokens/${enc(prefix)}`);
+      emit(r, opts, d => console.log(d.revoked ? chalk.green(`✓ Revoked service token ${prefix}.`) : chalk.yellow(`No live service token starts with ${prefix}; nothing was revoked.`)));
+    }));
 }

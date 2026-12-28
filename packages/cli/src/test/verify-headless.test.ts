@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { execFileSync, spawnSync } from 'child_process';
-import { runHeadlessVerify, type HeadlessContext, type HeadlessVerifyResult } from '../commands/verifyHeadless';
+import { runHeadlessVerify, writeAndExit, type HeadlessContext, type HeadlessVerifyResult } from '../commands/verifyHeadless';
 import { EXEC_CANNOT_SANDBOX } from '../airlock/exec';
 
 function git(cwd: string, args: string[]): string {
@@ -1248,6 +1248,31 @@ describe('agenfk verify --headless', () => {
       expect(check?.blocking).toBe(false);
       expect(check?.meta?.output).toBe('line1\nline2');
       expect(check?.meta?.exitCode).toBe(1);
+    });
+
+    it('waits for stdout write callback before exiting verify --headless --json (prevents >64KB pipe truncation)', async () => {
+      let flushed = false;
+      let exitCodeSeen: number | null = null;
+      const chunks: string[] = [];
+      const slowStream = {
+        write(chunk: string, cb?: () => void) {
+          chunks.push(chunk);
+          setTimeout(() => {
+            flushed = true;
+            cb?.();
+          }, 15);
+          return false;
+        },
+      };
+
+      const done = writeAndExit(slowStream, '{"passed":true}', 0, (code) => {
+        expect(flushed).toBe(true);
+        exitCodeSeen = code;
+      });
+      expect(exitCodeSeen).toBeNull();
+      await done;
+      expect(exitCodeSeen).toBe(0);
+      expect(chunks.join('')).toBe('{"passed":true}\n');
     });
   });
 });

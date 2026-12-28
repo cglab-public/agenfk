@@ -53,6 +53,8 @@ export interface ReadonlySyncSnapshot {
   revision: number;
   iocRevision: number;
   syncedAt: string;
+  /** When the hub last answered, a "not modified" included (this machine's clock). Absent from a cache an older agenfk wrote. */
+  checkedAt?: string;
   airlock: {
     policy: AirlockPolicy | null;
     revision: number;
@@ -75,6 +77,7 @@ export interface ReadonlyPolicyView {
     etag: string | null;
     iocRevision: number;
     syncedAt: string;
+    checkedAt?: string;
   };
 }
 
@@ -204,6 +207,7 @@ export function readonlyCacheToPolicyView(snapshot: ReadonlySyncSnapshot): Reado
       etag: snapshot.etag,
       iocRevision: snapshot.iocRevision,
       syncedAt: snapshot.syncedAt,
+      ...(snapshot.checkedAt ? { checkedAt: snapshot.checkedAt } : {}),
     },
   };
 }

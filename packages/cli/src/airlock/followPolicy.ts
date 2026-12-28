@@ -2,7 +2,8 @@
  * CGLAB-696 story review 2 (LIFE-2): the policy is followed while a session or a command runs, not
  * only read at its launch. Asked again every policyPollMs; the machine is handed what the server
  * says (its own record decides what is newer, so a launcher whose answer came late changes nothing).
- * The server not answering, or turning the policy off, leaves the session as it is. A policy that no
+ * The server not answering, or turning the policy off, leaves the session as it is (one that requires
+ * enforce follows the turned-off policy's hosts, enforced). A policy that no
  * longer admits the session - its inference host denied - or a machine that cannot follow it (one
  * an older AgEnFK started) ends the session: the machine is held to the new policy first where it
  * can be, then the session is sent SIGTERM, and SIGKILL once killGraceMs has passed.
@@ -32,6 +33,8 @@ export interface Followed {
   /** The machine's network under `view` for a session it no longer admits (no inference host). */
   networkOnlyFor(view: PolicyView): SandboxSpec;
   session: { kill(signal: NodeJS.Signals): boolean; exited: Promise<unknown> };
+  /** GH-432: the policy turned off holds the session still, enforced (specFor does that). */
+  requireEnforce?: boolean;
   /** The home folder the session was started with (homeAccess): mounts cannot be taken back while it runs. */
   homeMount?: 'ro' | 'rw';
 }
@@ -59,7 +62,7 @@ export function followPolicy(d: FollowDeps, f: Followed): { stop(): Promise<void
     const next = async (): Promise<SandboxSpec | null> => {
       let view: PolicyView;
       try { view = await d.fetchPolicy(f.project); } catch { return null; }
-      if (stopped || normalizeAirlockPolicy(view?.effective).mode === 'off') return null;
+      if (stopped || (!f.requireEnforce && normalizeAirlockPolicy(view?.effective).mode === 'off')) return null;
       try {
         const spec = f.specFor(view);
         // Narrower than the session's mounts: a session holding what it may no longer have is ended

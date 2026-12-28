@@ -19,6 +19,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { ompParentSessionIds, ompSessionRoots } from '@agenfk/core';
 
 export interface DetectedModel {
   /** The model id as the harness records it, e.g. `deepseek/deepseek-v4.1-flash`. */
@@ -232,6 +233,42 @@ function piModelOf(rs: any[]): string | null {
   return model;
 }
 
+/** omp: pi's layout, one sessions folder per profile. Its subagents are not the session running here. */
+function ompCandidates(home: string, now: number, env: NodeJS.ProcessEnv): Candidate[] {
+  const candidates: Candidate[] = [];
+  for (const root of ompSessionRoots(home, env)) {
+    for (const { file, mtimeMs } of freshFiles(root, now)) {
+      if (ompParentSessionIds(file).length) continue;
+      const session = records(file, SESSION_HEAD_RECORDS).find(r => r?.type === 'session' && typeof r.cwd === 'string');
+      if (session) candidates.push({ file, cwds: [canonicalPath(session.cwd)], mtimeMs, harness: 'omp', readModel: ompModelOf });
+    }
+  }
+  return candidates;
+}
+
+/**
+ * omp: the last model_change. Each is a switch of the session's own model,
+ * whatever role it names (a side call's model, such as a title's, is in
+ * model_usage instead). omp writes `<provider>/<id>`; only the id is reported,
+ * for the reason piCandidates gives.
+ */
+function ompModelOf(rs: any[]): string | null {
+  let model: string | null = null;
+  for (const r of rs) {
+    if (r?.type !== 'model_change' || typeof r.model !== 'string') continue;
+    model = r.model.slice(r.model.indexOf('/') + 1) || model;
+  }
+  return model;
+}
+
+/** The harness whose own session log PI_SESSION_FILE names: pi's and omp's shells both set it. */
+function piSessionFile(home: string, env: NodeJS.ProcessEnv): { file: string; harness: 'pi' | 'omp' } | null {
+  const file = env.PI_SESSION_FILE;
+  if (typeof file !== 'string' || !file.endsWith('.jsonl') || !isFile(file)) return null;
+  if (file.startsWith(path.join(home, '.pi', 'agent', 'sessions') + path.sep)) return { file, harness: 'pi' };
+  return ompSessionRoots(home, env).some(root => file.startsWith(root + path.sep)) ? { file, harness: 'omp' } : null;
+}
+
 /** Claude Code: the last real model on a non-sidechain assistant turn. */
 function claudeModelOf(rs: any[]): string | null {
   let model: string | null = null;
@@ -322,17 +359,17 @@ function fromEnvironment(home: string, env: NodeJS.ProcessEnv, now: number): Env
 }
 
 function fromPiEnvironment(home: string, env: NodeJS.ProcessEnv, now: number): EnvVerdict {
-  const file = env.PI_SESSION_FILE;
   const direct = typeof env.PI_MODEL === 'string' && env.PI_MODEL ? env.PI_MODEL : null;
-  // Only a log pi itself would have written: its own sessions directory, its
-  // own extension. The variable can be set by anything in the shell.
-  const sessionsRoot = path.join(home, '.pi', 'agent', 'sessions') + path.sep;
-  const named = typeof file === 'string' && file.endsWith('.jsonl') && file.startsWith(sessionsRoot) && isFile(file);
+  // Only a log pi (or omp) itself would have written: its own sessions directory,
+  // its own extension. The variable can be set by anything in the shell.
+  const named = piSessionFile(home, env);
   if (!named && !direct) return undefined;
   if (named) {
-    if (now - mtime(file!) > MAX_SESSION_AGE_MS) return null;
-    const model = piModelOf(records(file!));
-    if (model) return bounded({ model, harness: 'pi', source: file! });
+    if (now - mtime(named.file) > MAX_SESSION_AGE_MS) return null;
+    const model = (named.harness === 'omp' ? ompModelOf : piModelOf)(records(named.file));
+    if (model) return bounded({ model, harness: named.harness, source: named.file });
+    // omp exports no PI_MODEL: one here comes from a pi that omp was started from.
+    if (named.harness === 'omp') return null;
   }
   // The file has no model_change yet (or no file was named): pi also exports
   // the model in force, which is the direct answer the file only derives.
@@ -438,7 +475,7 @@ export function detectHarnessModel(
   try {
     const verdict = fromEnvironment(home, env, now);
     if (verdict !== undefined) return verdict;
-    const best = pick([...piCandidates(home, now), ...claudeCandidates(home, now, env)], canonicalPath(cwd), now);
+    const best = pick([...piCandidates(home, now), ...ompCandidates(home, now, env), ...claudeCandidates(home, now, env)], canonicalPath(cwd), now);
     if (!best) return null;
     const model = best.readModel(records(best.file));
     return model ? { model, harness: best.harness, source: best.file } : null;
@@ -543,17 +580,17 @@ export function resolveFromOptions(
  * the harness exports to every tool shell, never from a flag an agent fills in.
  *   - pi: PI_SESSION_FILE, under pi's own sessions folder; the id is the
  *     session header's, which is what a transcript check reads back.
+ *   - omp: the same variable, under omp's folders. A subagent has its own file and id.
  *   - Claude Code: CLAUDE_CODE_SESSION_ID. A sub-agent inherits it, so a
  *     verify from a sub-agent counts as its parent session's - the cautious
  *     direction for an author identity.
  * Null when neither names a session.
  */
 export function harnessActor(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): { client: string; sessionId: string } | null {
-  const file = env.PI_SESSION_FILE;
-  const piRoot = path.join(home, '.pi', 'agent', 'sessions') + path.sep;
-  if (typeof file === 'string' && file.endsWith('.jsonl') && file.startsWith(piRoot) && isFile(file)) {
-    const header = records(file, 5).find(r => r && r.type === 'session' && typeof r.id === 'string');
-    if (header) return { client: 'pi', sessionId: header.id };
+  const named = piSessionFile(home, env);
+  if (named) {
+    const header = records(named.file, 5).find(r => r && r.type === 'session' && typeof r.id === 'string');
+    if (header) return { client: named.harness, sessionId: header.id };
   }
   const id = env.CLAUDE_CODE_SESSION_ID;
   if (typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id)) return { client: 'claude-code', sessionId: id };

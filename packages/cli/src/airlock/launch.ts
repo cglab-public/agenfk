@@ -1,5 +1,5 @@
 /**
- * Airlock layer 2 (GH-294, L2-2): `agenfk airlock pi …` and
+ * Airlock layer 2 (GH-294, L2-2): `agenfk airlock pi …`, `… omp …` and
  * `agenfk airlock opencode …` start the client inside the sandbox.
  *
  *   1. The runtime says whether this machine can sandbox at all (Windows is
@@ -20,7 +20,7 @@
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { normalizeAirlockPolicy, mintAirlockSessionMarker, airlockLaunchNonce, airlockMarkerProject, type AirlockClient } from '@agenfk/core';
+import { enforcedAirlockPolicy, normalizeAirlockPolicy, mintAirlockSessionMarker, airlockLaunchNonce, airlockMarkerProject, type AirlockClient } from '@agenfk/core';
 import { buildSandboxSpec, writeRootHolding, sharedTempDir, ENV_NAME, type SandboxSpec } from './spec';
 import type { AirlockRuntime } from './runtime';
 import { startServerRelay, type ServerRelay, type ServerRelayOptions } from './serverRelay';
@@ -30,8 +30,17 @@ import { followPolicy } from './followPolicy';
 import { readTomlTables, overrideValue, type TomlTables } from './codexConfig';
 import { cachedToken, tokenErrorMessage, type CachedToken, type TokenProvider, type TokenSource } from './tokenSource';
 
+/** Why a launch that requires enforce did not start, for a script to read (GH-432). Stable: add, never rename. */
+export type AirlockRefusal =
+  | 'no-server' | 'server-too-old' | 'no-policy' | 'policy-off' | 'policy-too-old' | 'sandbox-unavailable'
+  /** Anything else: its message says what. */
+  | 'launch-refused';
+
+/** How old the rules of a read-only hub sync may be for a launch that requires enforce. */
+export const MAX_POLICY_AGE_HOURS = 24;
+
 export class AirlockLaunchError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly reason: AirlockRefusal = 'launch-refused') {
     super(message);
     this.name = 'AirlockLaunchError';
   }
@@ -131,6 +140,10 @@ export interface LaunchOptions {
    * stand-in for a token the host holds - or 'mount' - the machine's own copy of the login file.
    */
   login?: 'host-held' | 'mount';
+  /** GH-432: hold this session to enforce though the policy observes, or refuse to start it. */
+  requireEnforce?: boolean;
+  /** With requireEnforce: how long ago a read-only hub sync may have checked its rules (default MAX_POLICY_AGE_HOURS). */
+  maxPolicyAgeHours?: number;
 }
 
 /** Built-in providers: where they are served, and the env vars they take a key from. */
@@ -166,7 +179,8 @@ function argValue(args: string[], names: string[]): string | null {
 }
 
 interface SessionModel { provider: string | null; id: string | null }
-interface Endpoint { url: string; keyEnv: string | null }
+interface Endpoint { /** Null: only the key is named; the provider's own host is used. */
+  url: string | null; keyEnv: string | null }
 
 /** What a client's own configuration says about its session (and, for Claude Code and Codex, its login). */
 interface ClientSession {
@@ -191,6 +205,7 @@ interface ClientSession {
   /** Settings of the client's that are no secret, which the guest needs as the host has them. */
   clientEnv?: Record<string, string>;
   claudeConfigDir?: string;
+  ompDirs?: { root: string; agentDir: string };
   codexHome?: string;
   warnings?: string[];
 }
@@ -240,6 +255,67 @@ function piSession(args: string[], d: LaunchDeps): ClientSession {
       const key = str(p.apiKey);
       return { url, keyEnv: key && ENV_NAME.test(key) ? key : null };
     },
+  };
+}
+
+/** A YAML file as an object ({} when missing); refused, by name, when it is not YAML: the session's model is in it. */
+function readYaml(d: LaunchDeps, file: string): Record<string, any> {
+  const text = d.readText?.(file) ?? null;
+  if (text === null) return {};
+  const { load } = require('js-yaml') as { load(text: string): unknown };
+  try {
+    return obj(load(text));
+  } catch (e) {
+    throw new AirlockLaunchError(`${file} is not valid YAML (${(e as Error).message.split('\n')[0]}), so the model this session uses is unknown. Nothing was launched.`);
+  }
+}
+
+/** omp's folders, as omp finds them: a profile's (which ignores PI_CODING_AGENT_DIR), one the user moved, or ~/.omp/agent. */
+function ompDirsOf(args: string[], d: LaunchDeps): { root: string; agentDir: string; env: Record<string, string> } {
+  const env: Record<string, string> = {};
+  const config = str(d.env.PI_CONFIG_DIR);
+  if (config && !/^[\w-][\w.-]*$|^\.[\w-][\w.-]*$/.test(config)) throw new AirlockLaunchError(`PI_CONFIG_DIR is ${config}: Airlock takes the name of one folder in your home folder. Nothing was launched.`);
+  if (config) env.PI_CONFIG_DIR = config;
+  const root = path.join(d.home, config ?? '.omp');
+  // OMP_PROFILE wins over PI_PROFILE even when it is empty.
+  const fromEnv = str(d.env.OMP_PROFILE !== undefined ? d.env.OMP_PROFILE : d.env.PI_PROFILE);
+  const profile = argValue(args, ['--profile']) ?? fromEnv;
+  if (profile && !/^[\w-][\w.-]*$/.test(profile)) throw new AirlockLaunchError(`"${profile}" is not the name of an omp profile. Nothing was launched.`);
+  if (fromEnv) env.OMP_PROFILE = fromEnv;
+  if (profile && profile !== 'default') return { root, agentDir: path.join(root, 'profiles', profile, 'agent'), env };
+  const moved = dirFromEnv(d, 'PI_CODING_AGENT_DIR');
+  if (moved) env.PI_CODING_AGENT_DIR = moved;
+  return { root, agentDir: moved ?? path.join(root, 'agent'), env };
+}
+
+/** omp's model selector (`provider/id`, a list, a thinking level after it, or `@role`) as the model it starts on. */
+function ompModelOf(selector: string | null, roles: Record<string, any>): SessionModel {
+  let first = selector?.split(',')[0].trim() ?? '';
+  if (first.startsWith('@')) first = str(roles[first.slice(1)])?.split(',')[0].trim() ?? '';
+  first = first.replace(/:(off|auto|minimal|low|medium|high|xhigh|max)$/, '');
+  return first ? split(first) : { provider: null, id: null };
+}
+
+function ompSession(args: string[], d: LaunchDeps): ClientSession {
+  const dirs = ompDirsOf(args, d);
+  // The first name that is there, as omp takes them; the project's roles win over the person's.
+  const own = (name: string, names: string[]) => obj(names.map((ext) => readYaml(d, path.join(dirs.agentDir, name + ext))).find((c) => Object.keys(c).length));
+  const roles = { ...obj(own('config', ['.yml', '.yaml']).modelRoles), ...obj(readYaml(d, path.join(d.cwd, '.omp', 'config.yml')).modelRoles) };
+  const providers = obj(own('models', ['.yml', '.yaml', '.json']).providers);
+  const model = ompModelOf(argValue(args, ['--model']) ?? str(roles.default), roles);
+  const flagProvider = argValue(args, ['--provider']);
+  return {
+    model: flagProvider && !model.provider ? { provider: flagProvider, id: model.id } : model,
+    endpoint: (provider) => {
+      const p = obj(providers[provider]);
+      const declared = Array.isArray(p.models) ? p.models.map(obj).find((m) => m.id === model.id) : undefined;
+      const key = str(p.apiKey);
+      const keyEnv = key && ENV_NAME.test(key) ? key : null;
+      const url = str(declared?.baseUrl) ?? str(p.baseUrl);
+      return url || keyEnv ? { url, keyEnv } : null;
+    },
+    clientEnv: dirs.env,
+    ompDirs: { root: dirs.root, agentDir: dirs.agentDir },
   };
 }
 
@@ -559,22 +635,44 @@ const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 const IMAGE_SOURCE: Record<MachineImageSource, string> = { policy: 'the policy\'s', base: 'AgEnFK base' };
 
+/** Throws, with a reason, when a launch that requires enforce could not be held to it (GH-432). */
+function requireEnforceable(view: PolicyView, orgMode: string, maxAgeHours: number): void {
+  const refuse = (why: string, reason: AirlockRefusal): never => {
+    throw new AirlockLaunchError(`--require-enforce: ${why} Nothing was launched.`, reason);
+  };
+  const caps = Array.isArray(view?.capabilities) ? (view.capabilities as unknown[]) : null;
+  const synced = view?.readonlySync as { checkedAt?: unknown; syncedAt?: unknown } | undefined;
+  // The rules read from the sync's cache: no server is there to judge the session's tool calls.
+  if (!caps && synced) refuse('no AgEnFK server is running, and it judges the session\'s tool calls. Start it (agenfk up) and retry.', 'no-server');
+  if (!caps?.includes('require-enforce')) refuse('the AgEnFK server running is older than this agenfk and cannot hold one session to enforce. Restart it on this version (agenfk restart) and retry.', 'server-too-old');
+  if (orgMode === 'off') {
+    if (!view.hub && !view.local) refuse('there is no Airlock policy here. Sync the organization\'s (agenfk hub sync --readonly), join its hub, or make one on the board (agenfk airlock edit).', 'no-policy');
+    refuse('the Airlock policy is off.', 'policy-off');
+  }
+  if (synced) {
+    const at = Date.parse(String(synced.checkedAt ?? synced.syncedAt ?? ''));
+    if (!(Date.now() - at <= maxAgeHours * 3_600_000)) {
+      refuse(`the synced policy was last checked ${Number.isNaN(at) ? 'at an unknown time' : `at ${new Date(at).toISOString()}`}, more than ${maxAgeHours} hours ago. Run agenfk hub sync --readonly and retry.`, 'policy-too-old');
+    }
+  }
+}
+
 export async function runAirlockLaunch(client: AirlockClient, clientArgs: string[], opts: LaunchOptions, d: LaunchDeps): Promise<number> {
   // The runtime first (CGLAB-696: the pinned smolvm, installed when missing): a launch is Airlock in use.
   if (d.ensureRuntime) {
     try {
       await d.ensureRuntime();
     } catch (e) {
-      throw new AirlockLaunchError(`${(e as Error)?.message ?? e} Nothing was launched.`);
+      throw new AirlockLaunchError(`${(e as Error)?.message ?? e} Nothing was launched.`, 'sandbox-unavailable');
     }
   }
   const ready = await d.runtime.check();
-  if (!ready.ok) throw new AirlockLaunchError(ready.reason);
+  if (!ready.ok) throw new AirlockLaunchError(ready.reason, 'sandbox-unavailable');
   ready.warnings.forEach((w) => d.warn(w));
 
   // One project for the policy and the marker (PO-1): the server judges the
   // sandbox's tool calls under the project the launch is signed for.
-  const launchNonce = airlockLaunchNonce(d.projectId?.() ?? null);
+  const launchNonce = airlockLaunchNonce(d.projectId?.() ?? null, undefined, { requireEnforce: opts.requireEnforce });
   const launchProject = airlockMarkerProject(launchNonce);
   const root = d.projectRoot?.() ?? null;
   if (launchProject && root && d.ensureProjectRoot) {
@@ -591,10 +689,22 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
   } catch (e) {
     throw new AirlockLaunchError(
       `The AgEnFK server did not give the Airlock policy (${(e as Error)?.message ?? e}), so nothing was launched. Start it (agenfk up), or upgrade it if it predates Airlock, and retry.`,
+      // An answer with a status is a server's.
+      (e as { response?: unknown })?.response ? 'no-policy' : 'no-server',
     );
   }
-  const policy = normalizeAirlockPolicy(view?.effective);
-  if (policy.mode === 'off') {
+  // The session's policy: at launch, and each time it is read again while the session runs.
+  const policyOf = (v: PolicyView) => {
+    const p = normalizeAirlockPolicy(v?.effective);
+    return opts.requireEnforce ? enforcedAirlockPolicy(p) : p;
+  };
+  // As the server answers it: the project's override applied.
+  const orgMode = normalizeAirlockPolicy(view?.effective).mode;
+  const stored = (view?.hub ?? view?.local) as { policy?: { mode?: unknown } } | null | undefined;
+  const projectEnforces = orgMode === 'enforce' && stored?.policy?.mode === 'observe';
+  if (opts.requireEnforce) requireEnforceable(view, orgMode, opts.maxPolicyAgeHours ?? MAX_POLICY_AGE_HOURS);
+  const policy = policyOf(view);
+  if (orgMode === 'off') {
     throw new AirlockLaunchError(
       'The Airlock policy is off, so there is nothing to hold this session to and nothing was launched. ' +
       (view?.hubManaged ? 'Your organization\'s hub manages it: ask an org admin.' : 'Turn it on on the board (agenfk airlock edit).'),
@@ -639,6 +749,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
 
   const SESSIONS: Record<AirlockClient, () => ClientSession> = {
     pi: () => piSession(clientArgs, d),
+    omp: () => ompSession(clientArgs, d),
     opencode: () => opencodeSession(clientArgs, d),
     claude: () => claudeSession(clientArgs, d, login),
     codex: () => codexSession(clientArgs, d, login),
@@ -650,12 +761,12 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
   if (!provider) {
     throw new AirlockLaunchError(
       `Could not tell which model this ${client} session uses, so its inference host is unknown. ` +
-      `Pass it, e.g. agenfk airlock ${client} ${client === 'pi' ? '--model' : '-m'} <provider>/<model>.`,
+      `Pass it, e.g. agenfk airlock ${client} ${client === 'pi' || client === 'omp' ? '--model' : '-m'} <provider>/<model>.`,
     );
   }
   const custom = session.endpoint(provider);
   const builtin = PROVIDERS[provider];
-  const endpoint = custom ? hostOf(custom.url) : session.host ? { host: session.host, tls: true } : builtin ? { host: builtin.host, tls: true } : null;
+  const endpoint = custom?.url ? hostOf(custom.url) : session.host ? { host: session.host, tls: true } : builtin ? { host: builtin.host, tls: true } : null;
   if (!endpoint) {
     throw new AirlockLaunchError(
       `Could not find the inference host for provider "${provider}": it is not a built-in provider and ${client}'s own configuration gives no endpoint for it.`,
@@ -668,7 +779,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
   }
   const keyNames = [...new Set([
     ...(custom?.keyEnv ? [custom.keyEnv] : []),
-    ...(session.keys ?? (!custom && builtin ? builtin.keys : [])),
+    ...(session.keys ?? (!custom?.url && builtin ? builtin.keys : [])),
     ...opts.keyEnv,
   ])].filter((n) => !!d.env[n]);
 
@@ -706,6 +817,9 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
   if (client === 'pi' && !maskedEnv.length && !policy.homeAccess) {
     d.warn('pi\'s auth.json (its /login logins and saved keys) is not readable inside the Airlock sandbox; keys in models.json are. For a provider you logged into, give pi its key as an env var (it is masked: the agent sees a stand-in, the proxy sends the real one to the inference host), or with --key-env NAME.');
   }
+  if (client === 'omp' && !maskedEnv.length && !policy.homeAccess) {
+    d.warn('omp\'s logins (its agent.db) stay on this machine and never enter the sandbox; keys written in models.yml do. For a provider you logged into, give omp its key as an env var (it is masked: the agent sees a stand-in, the proxy sends the real one to the inference host), or with --key-env NAME.');
+  }
 
   let serverOrigin: string;
   let directServerPort: number;
@@ -734,6 +848,17 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
     throw new AirlockLaunchError(
       `Could not make ${airlockDir} a private (0700) directory (${(e as Error)?.message ?? e}), so nothing was launched: the sandbox can only hide it from the agent if it exists at launch. Fix its ownership or permissions and retry.`,
     );
+  }
+
+  // omp's sessions are shared with the host, so they are read there (usage, the card). A missing folder is not mounted.
+  // On a read-only home its natives folder is covered by the machine's own, which needs one to cover.
+  if (session.ompDirs) {
+    const needed = [path.join(session.ompDirs.agentDir, 'sessions'), ...(policy.homeAccess === 'home-read-only' ? [path.join(session.ompDirs.root, 'natives')] : [])];
+    for (const dir of needed.filter((p) => !d.exists(p))) {
+      try { d.ensurePrivateDir(dir); } catch (e) {
+        throw new AirlockLaunchError(`Could not make omp's folder ${dir} (${(e as Error)?.message ?? e}), so nothing was launched.`);
+      }
+    }
   }
 
   // SX-1: the sandbox reaches the AgEnFK server only through a relay in this
@@ -785,6 +910,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
         runtimePackageDir: d.runtimePackageDir,
         ...(agentDir && agentDir !== path.join(d.home, '.pi', 'agent') ? { piAgentDir: agentDir } : {}),
         // GH-356: Claude Code / Codex - their dirs, login, own hosts and the model the per-call hook reports.
+        ...(session.ompDirs ? { ompDirs: session.ompDirs } : {}),
         ...(session.claudeConfigDir ? { claudeConfigDir: session.claudeConfigDir } : {}),
         ...(session.codexHome ? { codexHome: session.codexHome } : {}),
         ...(client === 'claude' || client === 'codex' ? { loginMode: login } : {}),
@@ -798,6 +924,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
       // The folder the client starts in: its project config there is the host's to run next, too (review).
       built.launchDir = path.resolve(d.cwd);
       built.machineImage = machineImage.image;
+      if (opts.requireEnforce) built.requireEnforce = true;
       // A key that cannot be masked reaches the session as it is, as the warning above says.
       if (keyNames.length && !endpoint.tls) built.plainEnv = keyNames;
       return built;
@@ -817,7 +944,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
       );
     }
     for (const s of spec.skipped) d.warn(`Airlock: "${s.entry}" left out of the sandbox (${s.reason}).`);
-    d.log(`Airlock: launching ${client} in the sandbox (${d.runtime.id}; policy ${policy.mode}, ${view.source ?? 'local'} revision ${view.revision ?? 0}; inference ${endpoint.host}).`);
+    d.log(`Airlock: launching ${client} in the sandbox (${d.runtime.id}; policy ${policy.mode}${projectEnforces ? `, set for this project (the organization's is observe)` : orgMode === policy.mode ? '' : `, required by this launch (the organization's is ${orgMode})`}, ${view.source ?? 'local'} revision ${view.revision ?? 0}; inference ${endpoint.host}).`);
     d.log(`Airlock: machine image ${machineImage.image} (${IMAGE_SOURCE[machineImage.source]}).`);
 
     const post = d.postProxyDecisions;
@@ -844,15 +971,16 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
       spec,
       { file, args: session.argsOverride ?? [...(session.argsBefore ?? []), ...clientArgs], cwd: path.resolve(d.cwd) },
       Object.keys(hooks).length ? hooks : undefined,
-    );
+    ).catch((e) => { throw new AirlockLaunchError((e as Error)?.message ?? String(e), 'sandbox-unavailable'); });
     const offs = SIGNALS.map((sig) => d.onSignal(sig, () => { launched.kill(sig); }));
     const following = followPolicy(d, {
       project: launchProject ?? null,
       workspace,
-      specFor: (v) => specFor(normalizeAirlockPolicy(v?.effective)),
-      networkOnlyFor: (v) => specFor(normalizeAirlockPolicy(v?.effective), []),
+      specFor: (v) => specFor(policyOf(v)),
+      networkOnlyFor: (v) => specFor(policyOf(v), []),
       session: launched,
       homeMount: spec.filesystem.homeMount,
+      requireEnforce: opts.requireEnforce,
     });
     try {
       const exit = await launched.exited;

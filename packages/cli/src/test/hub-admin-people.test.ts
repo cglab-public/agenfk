@@ -263,6 +263,38 @@ describe('API keys, invites and CI tokens', () => {
     expect(after.find((x: any) => x.label === 'gha').revokedAt).not.toBeNull();
   });
 
+  it('creates, lists and revokes a service token a machine syncs with (GH-432)', async () => {
+    const sync = async (t: string) => (await supertest(hub.server).get('/v1/readonly/sync').set('Authorization', `Bearer ${t}`)).status;
+    const created = await hub.json(['hub', 'admin', 'service-tokens', 'create', '--label', 'lab-scout', '--expires-in-days', '30']);
+    expect(created.scopes).toEqual(['readonly:sync']);
+    expect(await sync(created.token)).toBe(200);
+    hub.clear();
+    await hub.run(['hub', 'admin', 'service-tokens', 'list']);
+    expect(hub.out()).toMatch(/lab-scout\s+readonly:sync\s+admin@x/);
+    expect(hub.out()).not.toContain(created.token);
+    const [t] = await hub.json(['hub', 'admin', 'service-tokens', 'list']);
+    await expect(hub.run(['hub', 'admin', 'service-tokens', 'revoke', t.tokenHashPreview])).rejects.toThrow(/exit 1/);
+    expect(await sync(created.token)).toBe(200);
+    await hub.run(['hub', 'admin', 'service-tokens', 'revoke', t.tokenHashPreview, '--yes']);
+    expect(await sync(created.token)).toBe(401);
+  });
+
+  it('--token-only puts the service token alone on stdout, for a pipe into a secret store', async () => {
+    const wrote: string[] = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((c: unknown) => { wrote.push(String(c)); return true; }) as any);
+    hub.clear();
+    try { await hub.run(['hub', 'admin', 'service-tokens', 'create', '--label', 'piped', '--token-only']); } finally { spy.mockRestore(); }
+    expect(wrote.join('')).toMatch(/^svc_[0-9a-f]{64}$/);
+    expect(hub.out()).not.toContain(wrote.join(''));
+  });
+
+  it('refuses a service token without a label, with an expiry that is no number of days, or in two formats at once', async () => {
+    for (const args of [[], ['--label', 'x', '--expires-in-days', 'soon'], ['--label', 'x', '--token-only', '--json']]) {
+      await expect(hub.run(['hub', 'admin', 'service-tokens', 'create', ...args]), args.join(' ')).rejects.toThrow(/exit 1|required/);
+    }
+    expect(await hub.json(['hub', 'admin', 'service-tokens', 'list'])).toEqual([]);
+  });
+
   it('revoking a CI token prefix that matches nothing says nothing was revoked', async () => {
     hub.clear();
     await hub.run(['hub', 'admin', 'ci-tokens', 'revoke', 'deadbeef', '--yes']);

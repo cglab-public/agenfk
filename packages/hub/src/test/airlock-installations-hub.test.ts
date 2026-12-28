@@ -118,6 +118,21 @@ describe.each<Backend>(['sqlite', 'postgres'])('hub airlock installations (%s)',
       expect(row(r.body, 'inst-bob')).toMatchObject({ appliedRevision: 1, behind: true });
     });
 
+    it('says which installations are too old to apply a project\'s own mode, one of no known version included (GH-432)', async () => {
+      const from = (key: string, inst: string, version?: string) => supertest(__server).post('/v1/events')
+        .set({ ...bearer(key), ...(version ? { 'X-Agenfk-Version': version } : {}) }).send({ events: [event('org-a', inst, 'item.created', {}, '2026-01-27T08:00:00.000Z')] });
+      await from(keyAlice, 'inst-alice', '2.2.0-beta.12');
+      await from(keyBob, 'inst-bob');
+      let r = await list();
+      expect(row(r.body, 'inst-alice')).toMatchObject({ agenfkVersion: '2.2.0-beta.12', ignoresProjectMode: true });
+      expect(row(r.body, 'inst-bob')).toMatchObject({ agenfkVersion: null, ignoresProjectMode: true });
+      await from(keyAlice, 'inst-alice', '2.2.0-beta.13');
+      await from(keyBob, 'inst-bob', '2.2.0');
+      r = await list();
+      expect(row(r.body, 'inst-alice').ignoresProjectMode).toBe(false);
+      expect(row(r.body, 'inst-bob').ignoresProjectMode).toBe(false);
+    });
+
     it('an installation that never reported is listed with no applied revision, behind once a policy exists', async () => {
       await post(keyBob, [event('org-a', 'inst-bob', 'item.created', {}, '2026-01-27T08:00:00.000Z')]);
       expect(row((await list()).body, 'inst-bob')).toMatchObject({ appliedRevision: null, behind: false });

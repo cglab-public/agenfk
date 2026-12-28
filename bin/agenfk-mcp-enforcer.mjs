@@ -70,8 +70,8 @@ function unquoteAgyArg(value) {
 /**
  * Antigravity CLI (agy, GH-451): `{ toolCall: { name, args } }` with PascalCase args, mapped here
  * onto the Bash and Read rules below. agy blocks only on `{"decision":"deny"}` (`block` fails open
- * there) and reads `{}` as no objection. The hook runs from the directory holding its hooks.json,
- * so the agent's directory is the payload's `cwd`.
+ * there), and agy 1.5.23 (the Airlock image's) denies a call on `{}` too. The hook runs from the
+ * directory holding its hooks.json, so the agent's directory is the payload's `cwd`.
  */
 function fromAgy(intent) {
     const name = intent.toolCall?.name ?? '';
@@ -104,9 +104,8 @@ function block(reason) {
     process.exit(0);
 }
 
-/** No objection: silence for Claude Code, `{}` for agy. */
+/** No objection is silence, for every client. */
 function pass() {
-    if (agy) process.stdout.write('{}');
     process.exit(0);
 }
 

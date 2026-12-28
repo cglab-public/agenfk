@@ -1,11 +1,11 @@
 /**
- * DS-3: `agenfk airlock dataset import` - past pi and OpenCode sessions into the hub's
+ * DS-3: `agenfk airlock dataset import` - past pi, omp and OpenCode sessions into the hub's
  * Airlock dataset. Only when a person runs it (user decision 2026-10-28: never because
  * the switch was turned on), only while this installation is joined to a hub whose
  * switch is on (the server says so, and refuses otherwise), and never from inside a
  * sandbox (the server refuses that too).
  *
- * The logs are read here: pi's session JSONLs (streamed, a line past MAX_LINE_BYTES
+ * The logs are read here: pi's and omp's session JSONLs (streamed, a line past MAX_LINE_BYTES
  * skipped), and OpenCode's database read-only - its session, message and part tables,
  * nothing else in it. Both are streamed: memory holds one batch, not the archive. Each
  * call is sent whole with the model it was made with (a batch never mixes two), so the
@@ -39,9 +39,9 @@ const MAX_META_CHARS = 200;
 export const defaultOpenCodeDb = (): string => path.join(os.homedir(), '.local', 'share', 'opencode', 'opencode.db');
 
 export interface ImportCall { callId: string; tool: string; args: Record<string, unknown>; at: string }
-export interface ImportSession { client: 'pi' | 'opencode'; sessionId: string; model: string | null; calls: ImportCall[] }
+export interface ImportSession { client: 'pi' | 'omp' | 'opencode'; sessionId: string; model: string | null; calls: ImportCall[] }
 /** One call as it is read: its session and the model it was made with. */
-interface ReadCall { client: 'pi' | 'opencode'; sessionId: string; model: string | null; call: ImportCall }
+interface ReadCall { client: 'pi' | 'omp' | 'opencode'; sessionId: string; model: string | null; call: ImportCall }
 
 const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
 /** An ISO time, or null: a number that is no date (1e20) is null too, never a throw. */
@@ -54,8 +54,8 @@ const iso = (v: unknown): string | null => {
 
 const metaOrNull = (v: string | null): string | null => (v && v.length <= MAX_META_CHARS ? v : null);
 
-/** A pi session file's tool calls as they are read, each with the model selected when it was made. */
-async function* piCalls(file: string): AsyncGenerator<ReadCall> {
+/** A pi or omp session file's tool calls as they are read, each with the model selected when it was made. */
+async function* piCalls(file: string, client: 'pi' | 'omp' = 'pi'): AsyncGenerator<ReadCall> {
   let sessionId: string | null = null;
   let model: string | null = null;
   for await (const line of linesOf(file, MAX_LINE_BYTES, () => undefined)) {
@@ -67,12 +67,14 @@ async function* piCalls(file: string): AsyncGenerator<ReadCall> {
       if (r.id.length > MAX_META_CHARS) return;
       sessionId = r.id;
     } else if (r.type === 'model_change' && typeof r.modelId === 'string') model = metaOrNull(typeof r.provider === 'string' ? `${r.provider}/${r.modelId}` : r.modelId);
+    // omp's is one `provider/id`.
+    else if (r.type === 'model_change' && typeof r.model === 'string') model = metaOrNull(r.model);
     else if (sessionId && r.type === 'message' && isObject(r.message) && r.message.role === 'assistant' && Array.isArray(r.message.content)) {
       const at = iso(r.timestamp);
       if (!at) continue;
       for (const part of r.message.content) {
         if (!isObject(part) || part.type !== 'toolCall' || typeof part.id !== 'string' || typeof part.name !== 'string' || !isObject(part.arguments)) continue;
-        yield { client: 'pi', sessionId, model, call: { callId: part.id, tool: part.name, args: part.arguments, at } };
+        yield { client, sessionId, model, call: { callId: part.id, tool: part.name, args: part.arguments, at } };
       }
     }
   }
@@ -168,7 +170,7 @@ export class DatasetImportError extends Error {
 }
 
 export async function runDatasetImport(
-  opts: { piDir: string | null; openCodeDb: string | null },
+  opts: { piDir: string | null; ompDirs?: string[]; openCodeDb: string | null },
   d: DatasetImportDeps,
 ): Promise<DatasetImportResult> {
   const status = await d.status();
@@ -224,10 +226,11 @@ export async function runDatasetImport(
       );
     }
   };
-  if (opts.piDir) {
-    for (const file of sessionFiles(opts.piDir)) {
+  const logs = [...(opts.piDir ? [['pi', opts.piDir] as const] : []), ...(opts.ompDirs ?? []).map((dir) => ['omp', dir] as const)];
+  for (const [client, dir] of logs) {
+    for (const file of sessionFiles(dir)) {
       await reading(file, async () => {
-        for await (const c of piCalls(file)) await take(c);
+        for await (const c of piCalls(file, client)) await take(c);
         await flush();
       });
       lastSession = null;

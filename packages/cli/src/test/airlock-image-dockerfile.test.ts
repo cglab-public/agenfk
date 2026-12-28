@@ -100,3 +100,17 @@ describe('airlock-image/Dockerfile packages pinned Antigravity CLI (agy)', () =>
     expect(instructions).not.toContain('agy install');
   });
 });
+
+describe('airlock-image/Dockerfile packages pinned omp (GH-455)', () => {
+  const dockerfile = readDockerfile();
+
+  it('installs a pinned release of each architecture, checked by SHA-256 before it is made runnable', () => {
+    expect(dockerfile).toMatch(/^ARG OMP_VERSION=19\.8\.6$/m);
+    expect(dockerfile).toMatch(/^ARG OMP_SHA256_AMD64=db61442cb892ff15771242432255121a56adc16f8204dbe0f4fd8dc042e36d14$/m);
+    expect(dockerfile).toMatch(/^ARG OMP_SHA256_ARM64=f10129bb10f23627e532d045ea83163c5e6d02ed6d9c2579377f43488cc2f1db$/m);
+    const run = dockerfile.split(/\n(?=RUN )/).find((b) => b.includes('/usr/local/bin/omp'))!;
+    expect(run).toContain('can1357/oh-my-pi/releases/download/v${OMP_VERSION}');
+    expect(run.indexOf('sha256sum -c')).toBeGreaterThan(run.indexOf('curl'));
+    expect(run.indexOf('/usr/local/bin/omp')).toBeGreaterThan(run.indexOf('sha256sum -c'));
+  });
+});

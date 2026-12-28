@@ -1361,3 +1361,21 @@ export function formatHeadlessVerifyText(res: HeadlessVerifyResult): string {
   }
   return lines.join('\n');
 }
+
+/**
+ * Write a line to a stream and wait for the write callback to flush before exiting.
+ * Prevents Node.js `process.exit()` from truncating >64KB JSON payloads on pipes.
+ */
+export function writeAndExit(
+  stream: { write(chunk: string, cb?: () => void): unknown },
+  text: string,
+  exitCode: number,
+  exitFn: (code: number) => void = (code) => process.exit(code),
+): Promise<void> {
+  return new Promise((resolve) => {
+    stream.write(`${text}\n`, () => {
+      resolve();
+      exitFn(exitCode);
+    });
+  });
+}

@@ -43,6 +43,19 @@ describe('resolveDbPath', () => {
     expect(chosen).toBe('/home/dev/.agenfk-system/.agenfk/db.sqlite');
   });
 
+  it('opens the .sqlite file the server opens for a legacy .json dbPath', () => {
+    // initStorage remaps data.json to data.sqlite; comparing the .json name
+    // made the same database read as a different one.
+    const fromConfig = resolveDbPath({
+      env: {},
+      homedir: HOME,
+      fs: files({ [CONFIG]: JSON.stringify({ dbPath: '/data/agenfk/data.json' }) }),
+    });
+    expect(fromConfig).toBe('/data/agenfk/data.sqlite');
+    expect(resolveDbPath({ env: { AGENFK_DB_PATH: '/x/db.json' }, homedir: HOME, fs: files({}) }))
+      .toBe('/x/db.sqlite');
+  });
+
   it('defaults to the install location the CLI writes into, not just "somewhere under HOME"', () => {
     // start-services.mjs resolves <agenfk-system-root>/.agenfk/db.sqlite. If
     // this default drifts from that, the app and `agenfk list` quietly show

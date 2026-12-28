@@ -42,12 +42,13 @@ function memStorage() {
 }
 
 describe('defaultIngestionSources', () => {
-  it('reads Claude Code, Codex, pi and agy (CLI + IDE) session folders under the home directory', () => {
+  it('reads Claude Code, Codex, pi, omp and agy (CLI + IDE) session folders under the home directory', () => {
     const roots = defaultIngestionSources('/home/u', {}).map((s) => [s.client, s.rootDir]);
     expect(roots).toEqual([
       ['claude-code', path.join('/home/u', '.claude', 'projects')],
       ['codex', path.join('/home/u', '.codex', 'sessions')],
       ['pi', path.join('/home/u', '.pi', 'agent', 'sessions')],
+      ['omp', path.join('/home/u', '.omp', 'agent', 'sessions')],
       ['agy', path.join('/home/u', '.gemini', 'antigravity-cli', 'brain')],
       ['agy', path.join('/home/u', '.gemini', 'antigravity', 'brain')],
     ]);

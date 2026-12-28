@@ -131,6 +131,13 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({ item, allItems
   const parentItem = item.parentId ? allItems.find(i => i.id === item.parentId) : null;
   /* v8 ignore stop */
 
+  // GH-411: a parent is worked on through its sub-cards, so their usage gives it the tab too.
+  const hasUsage = (card: AgEnFKItem, seen = new Set<string>()): boolean => {
+    if (card.usageByStep?.length || card.cardUsage) return true;
+    seen.add(card.id);
+    return allItems.some(i => i.parentId === card.id && !seen.has(i.id) && hasUsage(i, seen));
+  };
+
   const tabs = [
     { id: 'overview', label: 'Overview', icon: <AlignLeft size={14} /> },
     { id: 'plan', label: 'Plan', icon: <FileText size={14} />, hidden: isNew || !item.implementationPlan },
@@ -143,8 +150,8 @@ export const CardDetailModal: React.FC<CardDetailModalProps> = ({ item, allItems
     // CGLAB-565: review records (CGLAB-381) are server-written; the tab shows
     // only when the card actually carries one.
     { id: 'reviews', label: 'Reviews', icon: <ShieldCheck size={14} />, badge: item.reviewRecords?.length, hidden: isNew || !item.reviewRecords?.length },
-    // GH-389: shown once the card has recorded usage (a step it left, or its close).
-    { id: 'usage', label: 'Usage', icon: <Zap size={14} />, hidden: isNew || !(item.usageByStep?.length || item.cardUsage) },
+    // GH-389: shown once the card, or one under it, has recorded usage (a step it left, or its close).
+    { id: 'usage', label: 'Usage', icon: <Zap size={14} />, hidden: isNew || !hasUsage(item) },
     { id: 'runs', label: 'Agent Runs', icon: <Zap size={14} />, badge: agentRuns.length, hidden: isNew || !agentRuns.length },
   ].filter(t => !t.hidden);
 

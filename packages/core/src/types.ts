@@ -29,6 +29,7 @@ export const TOKEN_CLIENTS = [
   'cursor',
   'opencode',
   'pi',
+  'omp',
   'agy',
 ] as const;
 
@@ -97,7 +98,7 @@ export interface TerminalSession {
   openedAt: string;
 }
 
-export const TERMINAL_AGENT_IDS = ['claude-code', 'codex', 'gemini', 'pi', 'shell'] as const;
+export const TERMINAL_AGENT_IDS = ['claude-code', 'codex', 'gemini', 'pi', 'omp', 'shell'] as const;
 export type TerminalAgentId = typeof TERMINAL_AGENT_IDS[number];
 
 export interface TokenEvent {

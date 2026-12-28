@@ -141,6 +141,22 @@ describe('agenfk hub sync --readonly & Airlock cache pickup', () => {
     ).rejects.toThrow(/Invalid Hub URL/);
   });
 
+  it('records when the hub was last asked, also when it answers that nothing changed', async () => {
+    const cacheDir = path.join(tmpDir, 'cache');
+    const sync = () => runReadonlyHubSync({ cacheDir, env: { AGENFK_HUB_URL: baseUrl, [DEFAULT_SERVICE_TOKEN_ENV]: expectedToken } });
+    const start = Date.now();
+    await sync();
+    const file = readonlySyncCachePath(cacheDir);
+    const first = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(Date.parse(first.checkedAt)).toBeGreaterThanOrEqual(start);
+    // As if that was long ago.
+    fs.writeFileSync(file, JSON.stringify({ ...first, checkedAt: '2026-01-01T00:00:00.000Z' }));
+    expect((await sync()).status).toBe('not-modified');
+    const again = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(Date.parse(again.checkedAt)).toBeGreaterThanOrEqual(start);
+    expect(again).toEqual({ ...first, checkedAt: again.checkedAt });
+  });
+
   it('syncs atomically, sends If-None-Match for 304 refresh, and refreshes when ETag changes', async () => {
     const cacheDir = path.join(tmpDir, 'cache');
 

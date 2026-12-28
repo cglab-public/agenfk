@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { priceTokens, type Project, type TokenEvent, type IngestionState, type StorageProvider, type PricesData } from '@agenfk/core';
+import { ompParentChain, priceTokens, type Project, type TokenEvent, type IngestionState, type StorageProvider, type PricesData } from '@agenfk/core';
 import { findActiveItemAt } from './attribution';
 import type { TranscriptClaim } from './parsers/claude-code';
 import { rechargeAfterClaims, recomputeStoredUsage, transcriptCardOf } from './transcriptCards';
@@ -298,7 +298,7 @@ export async function ingestOnce(opts: IngestionPollerOptions): Promise<number> 
       const newClaims = await recordClaims(opts.storage, source.client, result.claims, cards);
       const recharged = new Set<string>();
       if (opts.attributeEvents && source.ownClaims && newClaims.length) {
-        await rechargeAfterClaims(opts.storage, source.client as TokenEvent['client'], newClaims, recharged);
+        await rechargeAfterClaims(opts.storage, source.client as TokenEvent['client'], newClaims, recharged, abs);
       }
       if (opts.attributeEvents && ownClaims === undefined) ownClaims = source.ownClaims ? await source.ownClaims(abs) : false;
       // Tag every event with the source's client name (parsers may not know it).
@@ -425,7 +425,7 @@ export async function attributeTokenEvent(storage: StorageProvider, ev: TokenEve
   if (ev.sessionId) {
     const row = ev.agentId || opts.ownClaims
       ? (await transcriptCardOf(storage, ev.client, ev.sessionId, ev.agentId ?? '', ev.ts, ev.sourcePath)).card
-      : await storage.sessionCardAt(ev.client, ev.sessionId, ev.ts);
+      : await journalCardAt(storage, ev);
     if (row?.itemId) {
       ev.itemId = row.itemId;
       if (row.projectId) ev.projectId = row.projectId;
@@ -440,7 +440,18 @@ export async function attributeTokenEvent(storage: StorageProvider, ev: TokenEve
   if (itemId) ev.itemId = itemId;
 }
 
-async function findProjectForCwd(storage: StorageProvider, cwd: string | undefined): Promise<Project | null> {
+/** The card the journal had the turn's session on; an omp subagent with none of its own is on its parent's (GH-455). */
+async function journalCardAt(storage: StorageProvider, ev: TokenEvent) {
+  const own = await storage.sessionCardAt(ev.client, ev.sessionId!, ev.ts);
+  if (own || ev.client !== 'omp') return own;
+  for (const parent of ompParentChain(ev.sourcePath)) {
+    const row = await storage.sessionCardAt(ev.client, parent, ev.ts);
+    if (row) return row;
+  }
+  return null;
+}
+
+export async function findProjectForCwd(storage: StorageProvider, cwd: string | undefined): Promise<Project | null> {
   if (!cwd) return null;
   const projects = await storage.listProjects();
   let best: { project: Project; rootLength: number } | null = null;

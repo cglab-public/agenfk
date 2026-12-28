@@ -1,5 +1,6 @@
-import { airlockPolicyErrors, normalizeAirlockPolicy, type AirlockPolicy } from '@agenfk/core';
+import { AIRLOCK_PROJECT_MODE_SINCE, airlockPolicyErrors, normalizeAirlockPolicy, type AirlockPolicy } from '@agenfk/core';
 import type { DB } from '../db.js';
+import { compareSemver } from '../util/semver.js';
 import { decodeCursor, encodeCursor, listAudit } from './configAudit.js';
 
 /**
@@ -357,6 +358,10 @@ export interface AirlockInstallationView {
   refusedAt: string | null;
   /** The org has a policy and this installation has not reported applying all of it. */
   behind: boolean;
+  /** The agenfk it last reported from; null when it never did. */
+  agenfkVersion: string | null;
+  /** Too old, or of no known version, to apply a project override's `mode` (GH-432): it stays in the org's. */
+  ignoresProjectMode: boolean;
 }
 
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -373,7 +378,7 @@ export async function listAirlockInstallations(db: DB, orgId: string): Promise<{
   // LEFT JOIN + IS NULL for the hidden exclusion: a correlated NOT EXISTS on the
   // outer alias does not run on pg-mem.
   const rows = await db.all<any>(
-    `SELECT i.id, i.os_user, i.git_name, i.git_email, i.last_seen,
+    `SELECT i.id, i.os_user, i.git_name, i.git_email, i.last_seen, i.agenfk_version,
             a.applied_revision, a.applied_ioc_revision, a.applied_at, a.reported_at,
             a.refused_revision, a.refused_ioc_revision, a.refused_error, a.refused_at
        FROM installations i
@@ -405,6 +410,8 @@ export async function listAirlockInstallations(db: DB, orgId: string): Promise<{
       refusedError: r.refused_error ?? null,
       refusedAt: iso(r.refused_at ?? null),
       behind,
+      agenfkVersion: r.agenfk_version || null,
+      ignoresProjectMode: !r.agenfk_version || compareSemver(r.agenfk_version, AIRLOCK_PROJECT_MODE_SINCE) < 0,
     };
   });
   return { currentRevision: current.revision, currentIocRevision: current.iocRevision, installations };

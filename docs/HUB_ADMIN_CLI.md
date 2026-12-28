@@ -114,6 +114,9 @@ board without a command fails the build.
 | `agenfk hub admin ci-tokens list` | List CI tokens |
 | `agenfk hub admin ci-tokens create` | Issue a CI token |
 | `agenfk hub admin ci-tokens revoke <prefix>` | Revoke the CI token whose hash starts with <prefix> |
+| `agenfk hub admin service-tokens list` | List service tokens |
+| `agenfk hub admin service-tokens create` | Issue a service token |
+| `agenfk hub admin service-tokens revoke <prefix>` | Revoke the service token whose hash starts with <prefix> |
 | `agenfk hub admin flows list` | List flows |
 | `agenfk hub admin flows get <id>` | Show a flow; --out writes its definition to a file for `update` |
 | `agenfk hub admin flows default` | Show the built-in default flow |
@@ -191,3 +194,17 @@ board without a command fails the build.
 | `agenfk hub admin rollups recompute` | Rebuild the daily rollups the charts read (after a crash, or a merge that did not finish) |
 | `agenfk hub admin audit list` | Audit rows, newest first |
 | `agenfk hub admin audit export` | The audit log as CSV (the board's download) |
+
+## A token for short-lived machines
+
+A machine that lives for one job reads the org's Airlock policy and flows with a service token, without joining the hub:
+
+```bash
+# As a hub admin. The token goes straight into the secret store: not on screen, not in shell history.
+agenfk hub admin service-tokens create --label lab-scout --token-only | <your secret store, reading stdin>
+
+# On the machine, with the token in AGENFK_HUB_SERVICE_TOKEN
+agenfk hub sync --readonly --hub-url https://hub.example.com
+```
+
+`service-tokens list` shows when each was last used, never its value. `revoke` takes effect on the next request.
