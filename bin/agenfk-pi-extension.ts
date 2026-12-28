@@ -81,12 +81,26 @@ interface PiApi {
 interface BlockVerdict { decision?: string; reason?: string }
 interface ReminderResult { message?: string }
 
+/** The two programs that load this file: pi, and its fork omp (Oh My Pi). */
+export type HostHarness = 'pi' | 'omp';
+
+/**
+ * Which of the two is running this extension (GH-455). omp's extension API object also
+ * carries the libraries it bundles, which pi's does not (read from omp 19.8.6 and pi 1.4.0);
+ * omp's standalone binary is the second sign. Anything else is pi.
+ */
+export function hostHarness(api: unknown, execPath: string | undefined = process.execPath): HostHarness {
+  if (api && typeof api === 'object' && 'arktype' in api && 'zod' in api) return 'omp';
+  const binary = (execPath ?? '').split(/[\\/]/).pop() ?? '';
+  return /^omp(\.exe)?$/i.test(binary) ? 'omp' : 'pi';
+}
+
 export interface PiExtensionDeps {
   gatekeeperVerdict: (filePath: string | undefined) => BlockVerdict | null;
   enforcerVerdict: (command: string | undefined) => BlockVerdict | null;
   /** The enforcer's word on pi's `read` tool: the database files stay closed (BUG ec325925). */
   readVerdict: (filePath: string | undefined) => BlockVerdict | null;
-  prReminder: (command: string | undefined) => ReminderResult | null;
+  prReminder: (command: string | undefined, harness: HostHarness) => ReminderResult | null;
   // pi's STARTUP model from ~/.pi/agent/settings.json. LAST resort: it carries no
   // provider and goes stale on a model switch, so the sources below outrank it.
   readDefaultModel: () => string | null;
@@ -103,7 +117,7 @@ export interface PiExtensionDeps {
   /** The policy copy the server writes to ~/.agenfk/airlock-state.json, or null. */
   readAirlockState?: () => AirlockState | null;
   /**
-   * Is this pi inside the Airlock sandbox (agenfk airlock pi)? Wired, it turns
+   * Is this session inside the Airlock sandbox (agenfk airlock pi|omp)? Wired, it turns
    * on the launch gate; optional so a caller that never wires it is unaffected.
    */
   isSandboxed?: () => boolean | AirlockSandboxStatus;
@@ -113,7 +127,7 @@ export interface PiExtensionDeps {
 
 export interface AirlockSessionModel { provider: string | null; id: string | null }
 export interface AirlockRequest {
-  client: 'pi';
+  client: HostHarness;
   model: AirlockSessionModel | null;
   toolName: string;
   args: Record<string, unknown>;
@@ -210,6 +224,7 @@ export function airlockWhenUnreachable(
   state: AirlockState | null,
   model: AirlockSessionModel | null,
   now: number = Date.now(),
+  client: HostHarness = 'pi',
 ): { block: boolean; reason?: string } {
   const blocked = {
     block: true,
@@ -232,16 +247,16 @@ export function airlockWhenUnreachable(
     }
   }
   if (!state || state.mode !== 'enforce') return { block: false };
-  return airlockStateCovers(state, model) ? blocked : { block: false };
+  return airlockStateCovers(state, model, client) ? blocked : { block: false };
 }
 
-/** Does the policy in the state file cover a pi session on this model? Mirrors core's modelSelected. */
-function airlockStateCovers(state: AirlockState, model: AirlockSessionModel | null): boolean {
+/** Does the policy in the state file cover a session of this client on this model? Mirrors core's modelSelected. */
+function airlockStateCovers(state: AirlockState, model: AirlockSessionModel | null, client: HostHarness): boolean {
   if (!model?.id) return state.appliesWhenModelUnknown !== false;
   const models = Array.isArray(state.models) ? state.models : [];
   return models.length === 0 || models.some((s) =>
     !!s && typeof s === 'object' &&
-    (s.client === undefined || s.client === '*' || s.client === 'pi') &&
+    (s.client === undefined || s.client === '*' || s.client === client) &&
     airlockGlob(s.provider, model.provider) && airlockGlob(s.model, model.id));
 }
 
@@ -288,10 +303,10 @@ function processConfinement(): AirlockConfinement | null {
   return confinementResult;
 }
 
-export const airlockLaunchGateReason = (reason?: string): string =>
-  '[agenfk airlock] this pi session is covered by the Airlock policy in enforce mode but is not running ' +
+export const airlockLaunchGateReason = (reason?: string, client: HostHarness = 'pi'): string =>
+  `[agenfk airlock] this ${client} session is covered by the Airlock policy in enforce mode but is not running ` +
   `inside the Airlock sandbox, so every tool call is refused.${reason ? ` The sandbox could not be confirmed: ${reason}.` : ''} ` +
-  'Exit and relaunch it with: agenfk airlock pi';
+  `Exit and relaunch it with: agenfk airlock ${client}`;
 
 
 /** The block a verdict asks for, or null to let the call through. */
@@ -424,6 +439,45 @@ export function toolPatch(input: Record<string, unknown> | undefined | null): st
   return undefined;
 }
 
+// omp's edit modes that name their files inside one `input` string (its
+// docs/tools/edit.md): sloppy, the default ('@@:open a.ts'), hashline
+// ('[a.ts#1A2B]', and 'MV b.ts' for a move) and magic ('# a.ts').
+const SLOPPY_FILE = /^@@:open[ \t]+(.+)$/gm;
+const HASHLINE_FILE = /^(?:\[(.+)#[0-9A-Fa-f]{4}\]|MV[ \t]+(.+))[ \t]*$/gm;
+const MAGIC_FILE = /^# +(\S.*)$/gm;
+
+/** Every distinct file an omp edit script touches, or [] when its format is unknown. */
+export function editScriptTargets(input: Record<string, unknown> | undefined | null): string[] {
+  const text = input?.input;
+  if (typeof text !== 'string') return [];
+  // The first line says which format it is; the others' markers further down are content.
+  const first = text.split(/\r?\n/).find((line) => line.trim() && !PATCH_BEGIN.test(line)) ?? '';
+  const format = [SLOPPY_FILE, HASHLINE_FILE, MAGIC_FILE].find((f) => first.search(f) === 0);
+  if (!format) return [];
+  // In magic, a '# ' line inside a code fence is code, not the next file.
+  const script = format === MAGIC_FILE ? text.replace(/^\s*```[\s\S]*?(?:^\s*```.*$|$(?![\s\S]))/gm, '') : text;
+  return [...new Set([...script.matchAll(format)]
+    .map((m) => (m[1] ?? m[2]).trim().replace(/^(["'])(.*)\1$/, '$2'))
+    .filter(Boolean))];
+}
+
+/**
+ * The files to ask the gatekeeper about before a mutating tool runs. One that
+ * names no file we can read is judged by the session's folder: asking about
+ * nothing is an allow, and that is how omp's edits got through with no task
+ * (GH-455). A device that does not edit (`xd://web_search`) has no target.
+ */
+export function writeTargets(input: Record<string, unknown> | undefined | null, sessionDir: string | undefined): string[] {
+  const named = gateTargetPath(input);
+  if (named !== undefined) return [named];
+  const dir = sessionDir ?? process.cwd();
+  const files = editScriptTargets(input);
+  if (files.length) return files.map((file) => path.resolve(dir, file));
+  const device = typeof input?.path === 'string' ? /^\s*(\w+):\/\/([^/?#\s]*)/.exec(input.path) : null;
+  if (device && !(device[1] === 'xd' && GATED_WRITE_TOOLS.has(device[2]))) return [];
+  return [path.join(dir, 'unnamed-edit-target')];
+}
+
 /** The input key holding the command a tool is about to run, whatever the tool is called. */
 export function toolCommandKey(input: Record<string, unknown> | undefined | null): 'command' | 'cmd' | undefined {
   if (!input) return undefined;
@@ -516,7 +570,8 @@ export function readPiSessionModel(
         continue; // a truncated tail or malformed line must not lose the whole read
       }
       if (entry?.type === 'model_change') {
-        const found = joinModel(entry.provider, entry.modelId);
+        // omp writes one `model`, already `provider/id` (GH-455).
+        const found = joinModel(entry.provider, entry.modelId ?? entry.model);
         if (found) return found;
         continue;
       }
@@ -603,15 +658,15 @@ export function resolveModelSource(sources: {
 
 /**
  * Append the deterministically-detected model to a PR reminder so the agent
- * reports the real model id + harness=pi instead of guessing. No-ops cleanly
+ * reports the real model id + harness instead of guessing. No-ops cleanly
  * when the model is unknown.
  */
-export function composeReminder(baseMessage: string, model: string | null): string {
+export function composeReminder(baseMessage: string, model: string | null, harness: HostHarness = 'pi'): string {
   if (!model) return baseMessage;
   return (
     `${baseMessage}\n\n[agenfk] Your model is deterministically detected as "${model}". ` +
-    `When you call register_pr/update_pr_sizing, pass model = "${model}" and harness = "pi" ` +
-    `(CLI: \`agenfk pr-register … --model ${model} --harness pi\`). Do not guess the model.`
+    `When you call register_pr/update_pr_sizing, pass model = "${model}" and harness = "${harness}" ` +
+    `(CLI: \`agenfk pr-register … --model ${model} --harness ${harness}\`). Do not guess the model.`
   );
 }
 
@@ -629,7 +684,7 @@ export function composeReminder(baseMessage: string, model: string | null): stri
  */
 export function preferredModelArg(command: string, model: string | null): string | null {
   if (!command || !model) return null;
-  const reported = reportedModelArg(command);
+  const reported = reportedArg(command, '--model');
   if (reported && modelSuffix(reported) === modelSuffix(model)) return null;
   return model;
 }
@@ -646,13 +701,13 @@ function modelSuffix(id: string): string {
 }
 
 /**
- * The value of the last top-level `--model` in a command, or null when it has none.
+ * The value of the last top-level `flag` in a command, or null when it has none.
  * Scans only OUTSIDE quotes (a `--model` inside a `--body` is prose, not a flag) and
- * only up to the first top-level shell operator (a `--model` in a later pipeline
+ * only up to the first top-level shell operator (a flag in a later pipeline
  * stage belongs to that stage). The value is read as ONE shell word, so a quoted
  * value containing a space is taken whole.
  */
-function reportedModelArg(command: string): string | null {
+function reportedArg(command: string, flag: '--model' | '--harness'): string | null {
   const chars = [...command];
   const cut = topLevelOperator(command);
   let reported: string | null = null;
@@ -669,8 +724,8 @@ function reportedModelArg(command: string): string | null {
     }
     if (ch === '\\') { i += 2; continue; }
     if (ch === '"' || ch === "'") { quote = ch; i += 1; continue; }
-    if (isFlagAt(chars, i, cut, '--model')) {
-      const [value, end] = readShellWord(chars, i + '--model'.length, cut);
+    if (isFlagAt(chars, i, cut, flag)) {
+      const [value, end] = readShellWord(chars, i + flag.length, cut);
       reported = value.trim() || null; // last occurrence wins (commander semantics)
       i = end;
       continue;
@@ -751,22 +806,23 @@ function topLevelOperator(command: string): number {
  * `pr-register` / `pr-resize` command BEFORE it runs, so the agent cannot
  * misreport its model (weak harnesses guess wrong — e.g. pi/GLM reported
  * "claude-sonnet-4-5" while actually running glm-5.2). We append
- * `--model <model> --harness pi` as the LAST args of the agenfk command, so
+ * `--model <model> --harness <pi|omp>` as the LAST args of the agenfk command, so
  * commander's last-one-wins overrides any value the agent supplied. The flags
  * are inserted before the first top-level (unquoted) shell operator so a trailing
  * `| head` / `2>&1` still works, and `--body` text is never rewritten.
  *
- * No-ops (returns the command unchanged) when the model is unknown, or when the
+ * With the model unknown or already right, only a wrong `--harness` is corrected.
+ * No-ops (returns the command unchanged) when neither needs it, or when the
  * command is not a leading `agenfk pr (create|-register|-resize)` invocation.
  */
-export function injectDeterministicModel(command: string, model: string | null): string {
-  if (!command || !model) return command;
+export function injectDeterministicModel(command: string, model: string | null, harness: HostHarness = 'pi'): string {
+  if (!command) return command;
   // The model is spliced UNQUOTED into a command pi runs through a real shell, and
   // it now comes from a free-form file (~/.pi/agent/settings.json). Allowlist the
   // characters a legitimate model id uses (e.g. "@cf/zai-org/glm-5.2",
   // "claude-opus-4-8") and refuse anything else, so shell metacharacters
   // (; | & $ ` > < (), whitespace, quotes) can never reach the rewritten command.
-  if (!/^[\w.@:/-]+$/.test(model)) return command;
+  const safeModel = model && /^[\w.@:/-]+$/.test(model) ? model : null;
   // Must be the leading command (not piped-into / embedded / echoed).
   if (!/^\s*agenfk\s+pr(\s+create|-register|-resize)\b/.test(command)) return command;
 
@@ -779,9 +835,9 @@ export function injectDeterministicModel(command: string, model: string | null):
   const head = command.slice(0, cut).replace(/\s+$/, '');
   const tail = command.slice(cut); // shell operator + rest (or '')
   // Do not append a duplicate when the agent already reported this model.
-  const toInject = preferredModelArg(command, model);
-  if (!toInject) return command;
-  const injected = `${head} --model ${toInject} --harness pi`;
+  const toInject = preferredModelArg(command, safeModel);
+  if (!toInject && [null, harness].includes(reportedArg(command, '--harness'))) return command;
+  const injected = `${head}${toInject ? ` --model ${toInject}` : ''} --harness ${harness}`;
   return tail ? `${injected} ${tail.replace(/^\s+/, '')}` : injected;
 }
 
@@ -857,9 +913,9 @@ export function defaultDeps(): PiExtensionDeps {
       filePath
         ? runHookScript('agenfk-mcp-enforcer.mjs', ['--client', 'pi'], { tool: 'Read', tool_input: { file_path: filePath } })
         : null,
-    prReminder: (command) =>
+    prReminder: (command, harness) =>
       command
-        ? runHookScript('agenfk-pr-hook.mjs', ['--client', 'pi'], { args: { command } })
+        ? runHookScript('agenfk-pr-hook.mjs', ['--client', harness], { args: { command } })
         : null,
     readDefaultModel,
     readTranscriptModel,
@@ -875,6 +931,9 @@ export function defaultDeps(): PiExtensionDeps {
 // ── Extension entry point ────────────────────────────────────────────────────
 
 export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps()): void {
+  const harness = hostHarness(pi);
+  // pi's settings file says nothing about omp, whose live model is always in ctx.model.
+  const readDefaultModel = () => (harness === 'omp' ? null : deps.readDefaultModel());
   // Cache the most recent model_select id. resolveModelSource prefers the live
   // per-command env, then ctx.getModel(), then this cache, then the transcript,
   // and only then ~/.pi/agent/settings.json (deps.readDefaultModel).
@@ -883,7 +942,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     resolveModelSource({
       ctx,
       lastSelected: lastSelectedModel,
-      readDefault: deps.readDefaultModel,
+      readDefault: readDefaultModel,
       readTranscript: deps.readTranscriptModel,
       env: deps.readEnvModel,
     });
@@ -931,7 +990,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try { const m = liveModel(ctx?.getModel?.()); if (m) return m; } catch { /* next */ }
     if (lastSelectedModel) return { provider: lastSelectedProvider, id: lastSelectedModel };
     try { const t = deps.readTranscriptModel(); if (t) return splitJoinedModel(t); } catch { /* next */ }
-    try { const d = deps.readDefaultModel(); if (d) return { provider: null, id: d.trim() }; } catch { /* next */ }
+    try { const d = readDefaultModel(); if (d) return { provider: null, id: d.trim() }; } catch { /* next */ }
     return null;
   };
 
@@ -954,7 +1013,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try {
       const sessionId = sessionIdFor(ctx);
       result = ask({
-        client: 'pi',
+        client: harness,
         model,
         toolName: String(event?.toolName ?? ''),
         args: input as Record<string, unknown>,
@@ -973,7 +1032,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     // for the model it was given for, while fresh, and while the state file
     // holds nothing newer; otherwise the state file decides.
     const known = airlockLastKnown && airlockLastKnown.modelKey === modelKey ? airlockLastKnown : null;
-    const fallback = airlockWhenUnreachable(known, readState(), model);
+    const fallback = airlockWhenUnreachable(known, readState(), model, Date.now(), harness);
     return fallback.block ? { block: true, reason: fallback.reason as string } : null;
   };
 
@@ -994,7 +1053,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     const known = airlockLastKnown && airlockLastKnown.modelKey === modelKey ? airlockLastKnown : null;
     const enforcing = known && !airlockStateIsNewer(state, known)
       ? known.mode === 'enforce' && known.applies
-      : !!state && state.mode === 'enforce' && airlockStateCovers(state, model);
+      : !!state && state.mode === 'enforce' && airlockStateCovers(state, model, harness);
     if (!enforcing) return null;
     // Probed only when the gate applies: the proof is a socket, once per process.
     let status: AirlockSandboxStatus;
@@ -1002,7 +1061,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
       const s = sandboxed();
       status = typeof s === 'boolean' ? { sandboxed: s } : s;
     } catch { status = { sandboxed: false }; }
-    return status.sandboxed ? null : { block: true, reason: airlockLaunchGateReason(status.reason) };
+    return status.sandboxed ? null : { block: true, reason: airlockLaunchGateReason(status.reason, harness) };
   };
 
   // #4 — load confirmation. On session_start, prove the extension loaded and that
@@ -1022,7 +1081,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try {
       const model = modelFor(ctx);
       const suffix = model ? ` — model: ${model}` : '';
-      ctx?.ui?.notify?.(`[agenfk] extension active (pi)${suffix}`, 'info');
+      ctx?.ui?.notify?.(`[agenfk] extension active (${harness})${suffix}`, 'info');
     } catch { /* never break the host */ }
   });
 
@@ -1039,12 +1098,12 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
       const commandKey = toolCommandKey(input);
       const readPath = toolReadPath(input);
       const patch = toolPatch(input);
+      const sessionDir = typeof ctx?.cwd === 'string' && ctx.cwd ? ctx.cwd : undefined;
       if (patch !== undefined) {
         // A patch is gated by every file it touches, whatever the tool is called
         // (BUG 59d3ad7c): it names them in its text, not in a path argument.
         // An embedded session applies the patch in its own ctx.cwd, which need
         // not be this process's directory (where the hook would resolve it).
-        const sessionDir = typeof ctx?.cwd === 'string' && ctx.cwd ? ctx.cwd : undefined;
         for (const target of patchTargets(patch)) {
           const filePath = sessionDir ? path.resolve(sessionDir, target) : target;
           const v = deps.gatekeeperVerdict(filePath);
@@ -1052,8 +1111,8 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
         }
       }
       if (GATED_WRITE_TOOLS.has(String(name))) {
-        if (patch === undefined) {
-          const v = deps.gatekeeperVerdict(gateTargetPath(input as Record<string, unknown> | undefined));
+        for (const target of patch === undefined ? writeTargets(input, sessionDir) : []) {
+          const v = deps.gatekeeperVerdict(target);
           if (v && v.decision === 'block') return { block: true, reason: v.reason };
         }
       } else {
@@ -1066,7 +1125,7 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
           // so the pr.opened/pr.updated event can't carry a guessed model. Mutate
           // the key that holds the command (pi's supported way to modify tool
           // arguments), never a blank sibling the tool does not run.
-          const rewritten = injectDeterministicModel(command, modelFor(ctx));
+          const rewritten = injectDeterministicModel(command, modelFor(ctx), harness);
           if (rewritten !== command) input[commandKey] = rewritten;
           const v = deps.enforcerVerdict(command);
           if (v && v.decision === 'block') return { block: true, reason: v.reason };
@@ -1091,11 +1150,11 @@ export default function activate(pi: PiApi, deps: PiExtensionDeps = defaultDeps(
     try {
       if (event?.toolName !== 'bash') return;
       const command = event?.input?.command ?? event?.input?.cmd;
-      const r = deps.prReminder(command);
+      const r = deps.prReminder(command, harness);
       if (r && r.message) {
         const model = modelFor(ctx);
         pi.sendMessage(
-          { customType: 'agenfk-pr', content: composeReminder(r.message, model), display: true },
+          { customType: 'agenfk-pr', content: composeReminder(r.message, model, harness), display: true },
           { deliverAs: 'steer', triggerTurn: false },
         );
       }

@@ -981,8 +981,8 @@ function DecisionsCard() {
       </p>
       <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
         <DecisionFilter label="Client" value={filters.client} onChange={set('client')} options={[
-          { value: '', label: 'Any' }, { value: 'pi', label: 'pi' }, { value: 'opencode', label: 'opencode' },
-          { value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' },
+          { value: '', label: 'Any' }, { value: 'pi', label: 'pi' }, { value: 'omp', label: 'omp' }, { value: 'opencode', label: 'opencode' },
+          { value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' }, { value: 'agy', label: 'Antigravity CLI' },
         ]} />
         <DecisionFilter label="Installation" value={filters.installation} onChange={set('installation')} options={[
           { value: '', label: 'Any' },

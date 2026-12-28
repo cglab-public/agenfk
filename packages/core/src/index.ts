@@ -42,3 +42,4 @@ export * from './nonFunctionalComments';
 export * from './checkEngine';
 export * from './verifyCapture';
 export * from './reviewRecords';
+export * from './ompSessions';

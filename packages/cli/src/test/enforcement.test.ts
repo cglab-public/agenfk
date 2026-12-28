@@ -22,6 +22,7 @@ import { describe, it, expect } from 'vitest';
 import {
   checkClaudeCodeEnforcement,
   checkPiEnforcement,
+  checkOmpEnforcement,
   REQUIRED_CLAUDE_HOOKS,
 } from '../enforcement';
 
@@ -149,6 +150,31 @@ describe('pi enforcement', () => {
     const result = checkPiEnforcement(false, () => true);
     expect(result.ok).toBe(false);
     expect(result.hint).toBeTruthy();
+  });
+});
+
+describe('omp enforcement (GH-455)', () => {
+  it('passes when the extension and the scripts it calls are there', () => {
+    expect(checkOmpEnforcement(true, () => true)).toMatchObject({ ok: true, missing: [], missingBinaries: [], hint: undefined });
+  });
+
+  it('names omp\'s own path when the extension is absent, never pi\'s', () => {
+    const result = checkOmpEnforcement(false, () => true);
+    expect(result.ok).toBe(false);
+    expect(result.missing).toEqual(['~/.omp/agent/extensions/agenfk.ts']);
+  });
+
+  it('is not healthy when only the gatekeeper script is gone', () => {
+    const result = checkOmpEnforcement(true, script => script !== 'agenfk-gatekeeper.mjs');
+    expect(result.ok).toBe(false);
+    expect(result.missingBinaries).toEqual(['agenfk-gatekeeper.mjs']);
+  });
+
+  it('points at the scoped install, which writes both halves', () => {
+    // install-omp.test.ts proves that --only=omp writes the extension and the scripts.
+    for (const broken of [checkOmpEnforcement(false, () => true), checkOmpEnforcement(true, () => false)]) {
+      expect(broken.hint).toBe('agenfk integration install omp');
+    }
   });
 });
 

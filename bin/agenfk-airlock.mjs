@@ -315,7 +315,7 @@ export function decideWhenUnreachable(lastKnown, stateFile = defaultStateFile(),
 
 // ── Launch gate (layer 2) ──────────────────────────────────────────────────
 
-/** Set inside the Airlock sandbox (agenfk airlock pi|opencode) to the client's name. */
+/** Set inside the Airlock sandbox (agenfk airlock pi|omp|opencode) to the client's name. */
 export const AIRLOCK_SANDBOX_MARKER = 'AGENFK_AIRLOCK_SANDBOX';
 const DENIED = new Set(['EPERM', 'EACCES', 'EROFS']);
 

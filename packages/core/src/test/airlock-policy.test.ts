@@ -179,8 +179,8 @@ describe('engine boundaries', () => {
 });
 
 describe('Airlock clients: Claude Code, Codex and Antigravity CLI (GH-356, GH-429)', () => {
-  it('the client set is pi, opencode, claude, codex and agy, in that order, and frozen', () => {
-    expect(core.AIRLOCK_CLIENTS).toEqual(['pi', 'opencode', 'claude', 'codex', 'agy']);
+  it('the client set is pi, omp, opencode, claude, codex and agy, in that order, and frozen', () => {
+    expect(core.AIRLOCK_CLIENTS).toEqual(['pi', 'omp', 'opencode', 'claude', 'codex', 'agy']);
     expect(Object.isFrozen(core.AIRLOCK_CLIENTS)).toBe(true);
   });
 

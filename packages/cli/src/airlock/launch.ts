@@ -1,5 +1,5 @@
 /**
- * Airlock layer 2 (GH-294, L2-2): `agenfk airlock pi …` and
+ * Airlock layer 2 (GH-294, L2-2): `agenfk airlock pi …`, `… omp …` and
  * `agenfk airlock opencode …` start the client inside the sandbox.
  *
  *   1. The runtime says whether this machine can sandbox at all (Windows is
@@ -179,7 +179,8 @@ function argValue(args: string[], names: string[]): string | null {
 }
 
 interface SessionModel { provider: string | null; id: string | null }
-interface Endpoint { url: string; keyEnv: string | null }
+interface Endpoint { /** Null: only the key is named; the provider's own host is used. */
+  url: string | null; keyEnv: string | null }
 
 /** What a client's own configuration says about its session (and, for Claude Code and Codex, its login). */
 interface ClientSession {
@@ -204,6 +205,7 @@ interface ClientSession {
   /** Settings of the client's that are no secret, which the guest needs as the host has them. */
   clientEnv?: Record<string, string>;
   claudeConfigDir?: string;
+  ompDirs?: { root: string; agentDir: string };
   codexHome?: string;
   warnings?: string[];
 }
@@ -253,6 +255,67 @@ function piSession(args: string[], d: LaunchDeps): ClientSession {
       const key = str(p.apiKey);
       return { url, keyEnv: key && ENV_NAME.test(key) ? key : null };
     },
+  };
+}
+
+/** A YAML file as an object ({} when missing); refused, by name, when it is not YAML: the session's model is in it. */
+function readYaml(d: LaunchDeps, file: string): Record<string, any> {
+  const text = d.readText?.(file) ?? null;
+  if (text === null) return {};
+  const { load } = require('js-yaml') as { load(text: string): unknown };
+  try {
+    return obj(load(text));
+  } catch (e) {
+    throw new AirlockLaunchError(`${file} is not valid YAML (${(e as Error).message.split('\n')[0]}), so the model this session uses is unknown. Nothing was launched.`);
+  }
+}
+
+/** omp's folders, as omp finds them: a profile's (which ignores PI_CODING_AGENT_DIR), one the user moved, or ~/.omp/agent. */
+function ompDirsOf(args: string[], d: LaunchDeps): { root: string; agentDir: string; env: Record<string, string> } {
+  const env: Record<string, string> = {};
+  const config = str(d.env.PI_CONFIG_DIR);
+  if (config && !/^[\w-][\w.-]*$|^\.[\w-][\w.-]*$/.test(config)) throw new AirlockLaunchError(`PI_CONFIG_DIR is ${config}: Airlock takes the name of one folder in your home folder. Nothing was launched.`);
+  if (config) env.PI_CONFIG_DIR = config;
+  const root = path.join(d.home, config ?? '.omp');
+  // OMP_PROFILE wins over PI_PROFILE even when it is empty.
+  const fromEnv = str(d.env.OMP_PROFILE !== undefined ? d.env.OMP_PROFILE : d.env.PI_PROFILE);
+  const profile = argValue(args, ['--profile']) ?? fromEnv;
+  if (profile && !/^[\w-][\w.-]*$/.test(profile)) throw new AirlockLaunchError(`"${profile}" is not the name of an omp profile. Nothing was launched.`);
+  if (fromEnv) env.OMP_PROFILE = fromEnv;
+  if (profile && profile !== 'default') return { root, agentDir: path.join(root, 'profiles', profile, 'agent'), env };
+  const moved = dirFromEnv(d, 'PI_CODING_AGENT_DIR');
+  if (moved) env.PI_CODING_AGENT_DIR = moved;
+  return { root, agentDir: moved ?? path.join(root, 'agent'), env };
+}
+
+/** omp's model selector (`provider/id`, a list, a thinking level after it, or `@role`) as the model it starts on. */
+function ompModelOf(selector: string | null, roles: Record<string, any>): SessionModel {
+  let first = selector?.split(',')[0].trim() ?? '';
+  if (first.startsWith('@')) first = str(roles[first.slice(1)])?.split(',')[0].trim() ?? '';
+  first = first.replace(/:(off|auto|minimal|low|medium|high|xhigh|max)$/, '');
+  return first ? split(first) : { provider: null, id: null };
+}
+
+function ompSession(args: string[], d: LaunchDeps): ClientSession {
+  const dirs = ompDirsOf(args, d);
+  // The first name that is there, as omp takes them; the project's roles win over the person's.
+  const own = (name: string, names: string[]) => obj(names.map((ext) => readYaml(d, path.join(dirs.agentDir, name + ext))).find((c) => Object.keys(c).length));
+  const roles = { ...obj(own('config', ['.yml', '.yaml']).modelRoles), ...obj(readYaml(d, path.join(d.cwd, '.omp', 'config.yml')).modelRoles) };
+  const providers = obj(own('models', ['.yml', '.yaml', '.json']).providers);
+  const model = ompModelOf(argValue(args, ['--model']) ?? str(roles.default), roles);
+  const flagProvider = argValue(args, ['--provider']);
+  return {
+    model: flagProvider && !model.provider ? { provider: flagProvider, id: model.id } : model,
+    endpoint: (provider) => {
+      const p = obj(providers[provider]);
+      const declared = Array.isArray(p.models) ? p.models.map(obj).find((m) => m.id === model.id) : undefined;
+      const key = str(p.apiKey);
+      const keyEnv = key && ENV_NAME.test(key) ? key : null;
+      const url = str(declared?.baseUrl) ?? str(p.baseUrl);
+      return url || keyEnv ? { url, keyEnv } : null;
+    },
+    clientEnv: dirs.env,
+    ompDirs: { root: dirs.root, agentDir: dirs.agentDir },
   };
 }
 
@@ -686,6 +749,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
 
   const SESSIONS: Record<AirlockClient, () => ClientSession> = {
     pi: () => piSession(clientArgs, d),
+    omp: () => ompSession(clientArgs, d),
     opencode: () => opencodeSession(clientArgs, d),
     claude: () => claudeSession(clientArgs, d, login),
     codex: () => codexSession(clientArgs, d, login),
@@ -697,12 +761,12 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
   if (!provider) {
     throw new AirlockLaunchError(
       `Could not tell which model this ${client} session uses, so its inference host is unknown. ` +
-      `Pass it, e.g. agenfk airlock ${client} ${client === 'pi' ? '--model' : '-m'} <provider>/<model>.`,
+      `Pass it, e.g. agenfk airlock ${client} ${client === 'pi' || client === 'omp' ? '--model' : '-m'} <provider>/<model>.`,
     );
   }
   const custom = session.endpoint(provider);
   const builtin = PROVIDERS[provider];
-  const endpoint = custom ? hostOf(custom.url) : session.host ? { host: session.host, tls: true } : builtin ? { host: builtin.host, tls: true } : null;
+  const endpoint = custom?.url ? hostOf(custom.url) : session.host ? { host: session.host, tls: true } : builtin ? { host: builtin.host, tls: true } : null;
   if (!endpoint) {
     throw new AirlockLaunchError(
       `Could not find the inference host for provider "${provider}": it is not a built-in provider and ${client}'s own configuration gives no endpoint for it.`,
@@ -715,7 +779,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
   }
   const keyNames = [...new Set([
     ...(custom?.keyEnv ? [custom.keyEnv] : []),
-    ...(session.keys ?? (!custom && builtin ? builtin.keys : [])),
+    ...(session.keys ?? (!custom?.url && builtin ? builtin.keys : [])),
     ...opts.keyEnv,
   ])].filter((n) => !!d.env[n]);
 
@@ -753,6 +817,9 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
   if (client === 'pi' && !maskedEnv.length && !policy.homeAccess) {
     d.warn('pi\'s auth.json (its /login logins and saved keys) is not readable inside the Airlock sandbox; keys in models.json are. For a provider you logged into, give pi its key as an env var (it is masked: the agent sees a stand-in, the proxy sends the real one to the inference host), or with --key-env NAME.');
   }
+  if (client === 'omp' && !maskedEnv.length && !policy.homeAccess) {
+    d.warn('omp\'s logins (its agent.db) stay on this machine and never enter the sandbox; keys written in models.yml do. For a provider you logged into, give omp its key as an env var (it is masked: the agent sees a stand-in, the proxy sends the real one to the inference host), or with --key-env NAME.');
+  }
 
   let serverOrigin: string;
   let directServerPort: number;
@@ -781,6 +848,17 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
     throw new AirlockLaunchError(
       `Could not make ${airlockDir} a private (0700) directory (${(e as Error)?.message ?? e}), so nothing was launched: the sandbox can only hide it from the agent if it exists at launch. Fix its ownership or permissions and retry.`,
     );
+  }
+
+  // omp's sessions are shared with the host, so they are read there (usage, the card). A missing folder is not mounted.
+  // On a read-only home its natives folder is covered by the machine's own, which needs one to cover.
+  if (session.ompDirs) {
+    const needed = [path.join(session.ompDirs.agentDir, 'sessions'), ...(policy.homeAccess === 'home-read-only' ? [path.join(session.ompDirs.root, 'natives')] : [])];
+    for (const dir of needed.filter((p) => !d.exists(p))) {
+      try { d.ensurePrivateDir(dir); } catch (e) {
+        throw new AirlockLaunchError(`Could not make omp's folder ${dir} (${(e as Error)?.message ?? e}), so nothing was launched.`);
+      }
+    }
   }
 
   // SX-1: the sandbox reaches the AgEnFK server only through a relay in this
@@ -832,6 +910,7 @@ export async function runAirlockLaunch(client: AirlockClient, clientArgs: string
         runtimePackageDir: d.runtimePackageDir,
         ...(agentDir && agentDir !== path.join(d.home, '.pi', 'agent') ? { piAgentDir: agentDir } : {}),
         // GH-356: Claude Code / Codex - their dirs, login, own hosts and the model the per-call hook reports.
+        ...(session.ompDirs ? { ompDirs: session.ompDirs } : {}),
         ...(session.claudeConfigDir ? { claudeConfigDir: session.claudeConfigDir } : {}),
         ...(session.codexHome ? { codexHome: session.codexHome } : {}),
         ...(client === 'claude' || client === 'codex' ? { loginMode: login } : {}),

@@ -186,7 +186,7 @@ describe('UsageView', () => {
     vi.mocked(api.getItem).mockResolvedValue({ ...card, usageByStep: [] } as never);
     wrap(<UsageView itemId="i1" />);
     expect(await screen.findByText(/no usage recorded/i)).toBeDefined();
-    expect(screen.getByText(/Claude Code, Codex, pi and Antigravity/)).toBeDefined();
+    expect(screen.getByText(/Claude Code, Codex, pi, Oh My Pi and Antigravity/)).toBeDefined();
   });
 
   it('says when the totals may be missing turns, and marks the step', async () => {

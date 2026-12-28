@@ -1,5 +1,5 @@
 /**
- * Parse a pi.dev session JSONL transcript into agent-run transcript events.
+ * Parse a pi.dev (or omp, its fork) session JSONL transcript into agent-run transcript events.
  *
  * pi appends one JSON object per line to ~/.pi/agent/sessions/<project>/<id>.jsonl.
  * Relevant shapes:
@@ -37,8 +37,12 @@ function truncate(s: string): string {
 }
 
 /** One-line human summary of a tool call from its arguments. */
-function summarizeTool(name: string, args: any): string {
+export function summarizeToolCall(name: string, args: any): string {
   if (!args || typeof args !== 'object') return name;
+  if (name === 'edit' && typeof args.input === 'string') {            // omp's edit script (GH-455)
+    const files = [...args.input.matchAll(/^(?:@@:open[ \t]+(.+)|\[(.+)#[0-9A-Fa-f]{4}\])$/gm)].map((m) => (m[1] ?? m[2]).trim());
+    if (files.length) return [...new Set(files)].join(', ');
+  }
   if (typeof args.command === 'string') return args.command;          // bash
   if (typeof args.path === 'string') return args.path;                // read/write/edit
   if (typeof args.filePath === 'string') return args.filePath;
@@ -85,7 +89,7 @@ export function parsePiSessionJsonl(text: string): ParsedRunEvent[] {
         } else if (b.type === 'toolCall' && typeof b.name === 'string') {
           ev = {
             lane: 'worker', kind: 'tool', tool: b.name,
-            text: truncate(summarizeTool(b.name, b.arguments)),
+            text: truncate(summarizeToolCall(b.name, b.arguments)),
             payload: b.arguments !== undefined ? JSON.stringify(b.arguments) : undefined,
           };
         }

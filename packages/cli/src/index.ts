@@ -2,12 +2,12 @@ import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import { harnessActor, resolveFromOptions } from './harnessModel.js';
 import axios from 'axios';
-import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS } from '@agenfk/core';
+import { readProjectFile, unreadableFileCommand, readLocalProjectFile, resolveProjectIdentity, linkedWorktreeOf, writePrivateFileSync, flowContractWarnings, newestFrameworkStable, newerFrameworkStables, strongestTier, decompositionContract, decompositionRules, ItemType, Status, buildBranchName, decideGatekeeperAuthorization, detectCrossProjectItem, findDuplicateProjectRoots, compareSemver, isHubRelease, isUpgrade, parseSemver, prunableWorktrees, dispatchDriftNotice, driftTargets, VERIFY_COMMAND_FLAG, SETUP_COMMAND_FLAG, TOKEN_CLIENTS, ompSessionRoots } from '@agenfk/core';
 import { findUpdateNotice } from './updateNotice.js';
 import { recordActiveWork, gatekeeperSessionId, reportSessionCard } from './activeWork.js';
 import { resolveItemIdPrefix } from './resolveItemId.js';
 import { TelemetryClient, getApiUrl, readServerPort, DEFAULT_API_PORT, setTelemetryEnabled } from '@agenfk/telemetry';
-import { checkClaudeCodeEnforcement, checkPiEnforcement } from './enforcement.js';
+import { checkClaudeCodeEnforcement, checkOmpEnforcement, checkPiEnforcement } from './enforcement.js';
 import { execSync, execFileSync, spawn, spawnSync } from 'child_process';
 import { runTool } from './runTool.js';
 import { claudeMcpServerCommand, installedAgenfkBin } from './mcpCommand.js';
@@ -20,7 +20,7 @@ import path from 'path';
 import os from 'os';
 import { stageJsonMigration } from './db-migration.js';
 import { followValidateRun } from './verifyRun.js';
-import { subagentTranscripts } from './reviewTranscripts.js';
+import { ompSubagentTranscripts, subagentTranscripts } from './reviewTranscripts.js';
 import { buildPrBody, prRegisterComment, readDisabledChecks, type GateEvent, type CustomCheckRow, type TreeWarningRow } from './humanGates.js';
 import { registryFlowToLocal } from './registryFlowFile.js';
 import { ghPrCreateArgs } from './prArgs.js';
@@ -56,6 +56,8 @@ const INTEGRATION_ALIASES: Record<string, string> = {
   gemini: 'gemini',
   'gemini-cli': 'gemini',
   pi: 'pi',
+  omp: 'omp',
+  'oh-my-pi': 'omp',
   agy: 'agy',
   antigravity: 'agy',
 };
@@ -79,6 +81,7 @@ const INTEGRATION_LABELS: Record<string, string> = {
    * from the installer so the next divergence fails instead of misleading.
    */
   pi: 'Pi',
+  omp: 'Oh My Pi',
   agy: 'Antigravity CLI',
 };
 
@@ -2703,31 +2706,34 @@ program
       console.log('Checking Claude Code enforcement... ' + chalk.gray('N/A (Claude Code not detected)'));
     }
 
-    const piDir = path.join(os.homedir(), '.pi');
-    if (fs.existsSync(piDir)) {
-      process.stdout.write('Checking pi enforcement... ');
-      const result = checkPiEnforcement(
-        fs.existsSync(path.join(piDir, 'agent', 'extensions', 'agenfk.ts')),
-        // The extension delegates every decision to these, and its runner
-        // swallows a spawn failure rather than break the host — so missing
-        // scripts mean pi allows every edit, silently.
-        script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
-      );
-      if (result.ok) {
-        console.log(chalk.green('OK'));
+    // pi and its fork omp (GH-455) carry the same extension, each in its own folder.
+    for (const [client, check] of [['pi', checkPiEnforcement], ['omp', checkOmpEnforcement]] as const) {
+      const clientDir = path.join(os.homedir(), `.${client}`);
+      if (fs.existsSync(clientDir)) {
+        process.stdout.write(`Checking ${client} enforcement... `);
+        const result = check(
+          fs.existsSync(path.join(clientDir, 'agent', 'extensions', 'agenfk.ts')),
+          // The extension delegates every decision to these, and its runner
+          // swallows a spawn failure rather than break the host — so missing
+          // scripts mean it allows every edit, silently.
+          script => fs.existsSync(path.join(os.homedir(), '.agenfk', 'bin', script)),
+        );
+        if (result.ok) {
+          console.log(chalk.green('OK'));
+        } else {
+          console.log(chalk.red('INCOMPLETE'));
+          if (result.missing.length) {
+            console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
+          }
+          if (result.missingBinaries.length) {
+            console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
+          }
+          console.log(chalk.gray(`   - Fix: ${result.hint}`));
+          issues++;
+        }
       } else {
-        console.log(chalk.red('INCOMPLETE'));
-        if (result.missing.length) {
-          console.log(chalk.yellow(`   - Absent: ${result.missing.join(', ')}`));
-        }
-        if (result.missingBinaries.length) {
-          console.log(chalk.yellow(`   - Extension present but its scripts are gone: ${result.missingBinaries.join(', ')}`));
-        }
-        console.log(chalk.gray(`   - Fix: ${result.hint}`));
-        issues++;
+        console.log(`Checking ${client} enforcement... ` + chalk.gray(`N/A (${client} not detected)`));
       }
-    } else {
-      console.log('Checking pi enforcement... ' + chalk.gray('N/A (pi not detected)'));
     }
 
     // 4. Skills Check
@@ -4154,7 +4160,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.opened hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.opened hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4187,7 +4193,7 @@ program
   .requiredOption('--task <n>', 'Task count', (v) => parseInt(v, 10))
   .requiredOption('--bug <n>', 'Bug count', (v) => parseInt(v, 10))
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (determine it from your harness config/session log; do not copy an example); recorded on the pr.updated hub event')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (e.g. claude-code, pi, omp, cursor, codex, gemini, opencode, agy); recorded on the pr.updated hub event')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (options) => {
     try {
@@ -4558,7 +4564,7 @@ const reviewCmd = program
 
 reviewCmd
   .command('record <id>')
-  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions, ~/.codex/sessions or ~/.gemini/antigravity-cli/brain), so the reviewer must not be the author. MCP: record_review.')
+  .description('Record an independent review of a card. The server reads the reviewer\'s identity from --transcript (a session log under ~/.claude/projects, ~/.pi/agent/sessions, ~/.omp/agent/sessions, ~/.codex/sessions or ~/.gemini/antigravity-cli/brain), so the reviewer must not be the author. MCP: record_review.')
   .requiredOption('--transcript <path>', 'The REVIEWER\'s session log, e.g. a Claude Code sub-agent\'s <session>/subagents/agent-<id>.jsonl')
   .option('--range <from..to>', 'The commits the review covered. Leave it out (or pass auto) and the server uses where the card began, up to HEAD - uncommitted work included')
   .requiredOption('--findings <json>', 'JSON list of { "title", "state": "fixed"|"rejected", "severity"?: "HIGH"|"MEDIUM"|"LOW", "reason"? } ([] when nothing was found)')
@@ -4589,8 +4595,11 @@ reviewCmd
       console.error(chalk.red(`❌ ${error}`));
       // CGLAB-457: refused over the transcript - list this session's sub-agent logs to choose from. Never pick one.
       const session = process.env.CLAUDE_CODE_SESSION_ID;
-      if (session && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
-        const candidates = subagentTranscripts(os.homedir(), session);
+      // omp first: it sets this in every shell, also when Claude Code started omp.
+      const own = process.env.PI_SESSION_FILE;
+      const ompFile = own && ompSessionRoots(os.homedir()).some(root => own.startsWith(root + path.sep)) ? own : null;
+      if ((ompFile || session) && /transcript|session folder|names no session|layout|not a file/i.test(error)) {
+        const candidates = ompFile ? ompSubagentTranscripts(ompFile) : subagentTranscripts(os.homedir(), session!);
         if (candidates.length) {
           console.error(chalk.yellow("This session's sub-agent transcripts, newest first - pass the reviewer's as --transcript:"));
           for (const c of candidates) console.error(`  ${c.path}${c.prompt ? `\n      "${c.prompt}"` : ''}`);
@@ -5220,7 +5229,7 @@ prCmd
   .option('--draft', 'Create as a draft PR')
   .option('--base <branch>', 'Target branch of the PR (passed to gh pr create --base). Defaults to gh\'s own detection. Use this when the item branch was cut from a non-default base, e.g. beta.')
   .requiredOption('--model <id>', 'REQUIRED. YOUR actual model id (e.g. claude-opus-4-8, glm-5.2) — recorded on the pr.opened hub event. Never copy an example; report your own model.')
-  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
+  .requiredOption('--harness <name>', 'REQUIRED. YOUR harness/client (claude-code, pi, omp, cursor, codex, gemini, opencode, agy) — recorded on the pr.opened hub event.')
   .option('--no-detect-model', 'Do not read the harness session log; report --model exactly as given')
   .action(async (itemId, options) => {
     if (!checkGhCli()) {

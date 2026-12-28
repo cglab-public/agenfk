@@ -236,6 +236,7 @@ export function buildDirective(client, message) {
     case 'opencode':
       return { message };
     case 'pi':
+    case 'omp':
       // The pi extension reads `.message` and re-emits it via pi.sendMessage().
       return { message };
     default:
