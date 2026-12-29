@@ -1961,7 +1961,7 @@ const FlowEditorModalInner: React.FC<Props> = (props) => {
                 onClick={() => hubFlowImportInputRef.current?.click()}
                 className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-body font-semibold text-accent-ink hover:bg-accent-fill transition-colors"
               >
-                <Download size={15} />
+                <Upload size={15} />
                 Import Flow File
               </button>
               <input

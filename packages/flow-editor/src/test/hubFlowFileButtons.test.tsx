@@ -163,6 +163,19 @@ describe("hub flow file buttons — gating", () => {
   });
 });
 
+describe("hub flow file buttons — icons", () => {
+  it("Export and Import use different icons (Download vs Upload)", async () => {
+    mount([HUB_FLOW], HOST, "f1");
+    await panelLoaded("Supervised flow");
+    const exportSvg = screen.getByTestId("export-flow-btn").querySelector("svg")!;
+    const importSvg = screen.getByTestId("import-flow-btn").querySelector("svg")!;
+    expect(exportSvg.outerHTML).not.toBe(importSvg.outerHTML);
+    // Upload's arrowhead points up (m17 8-5-5-5 5), Download's down (m7 10 5 5 5-5).
+    expect(importSvg.innerHTML).toContain("m17 8-5-5-5 5");
+    expect(exportSvg.innerHTML).toContain("m7 10 5 5 5-5");
+  });
+});
+
 describe("hub flow file buttons — export", () => {
   it("downloads the versioned envelope of the selected hub flow", async () => {
     mount([HUB_FLOW], HOST, "f1");
