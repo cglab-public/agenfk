@@ -17,7 +17,7 @@
     "@agenfk/telemetry": "2.2.0-rc.1",
     "axios": "^1.21.0",
     "chalk": "^4.1.2",
-    "commander": "^15.0.0",
+    "commander": "^15.1.0",
     "inquirer": "^14.2.4",
     "js-yaml": "^4.3.2",
     "node-forge": "^1.4.1",
