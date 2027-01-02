@@ -842,6 +842,13 @@ export const KanbanBoard: React.FC = () => {
     queryClient.invalidateQueries({ queryKey: ['projects'] });
   });
 
+  // A verify run starting or finishing changes item.activeRun, which only a
+  // fresh ['items'] fetch surfaces — the card's verifying badge would
+  // otherwise wait for an unrelated items_updated.
+  useSocketEvent('verify_runs', () => {
+    queryClient.invalidateQueries({ queryKey: ['items'] });
+  });
+
   useSocketEvent('flow:updated', ({ projectId }: { projectId?: string }) => {
     console.log('%c[WS_FLOW] %cFlow updated — refreshing columns...', 'color: #04cc98; font-weight: bold', 'color: inherit');
     if (projectId) {

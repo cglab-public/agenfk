@@ -1497,38 +1497,27 @@ describe('the working dot in the sidebar', () => {
     fireEvent.click(await screen.findByRole('button', { name: /expand horizon-lab/i }));
   };
 
-  it('draws nothing when no agent is working', async () => {
-    // "If nothing is happening, do not draw anything" — the absence is the
-    // answer. Kept alongside the wrong-card test below even though that one
-    // has more discriminating power, because this is the literal ask and the
-    // one a future change is most likely to undo by accident.
+  it('draws the dot when the server lists the card as active, with no run event', async () => {
+    // The dot tracks flow (server-side active), not sessions: a card in an
+    // active flow step shows as active even with no herdr pane or recorded
+    // run for it. Waiting for a run event to light it up would reintroduce
+    // the flakiness this change removes.
     vi.mocked(api.listActiveItems).mockResolvedValue(oneCard as never);
     renderShell();
     await openTheFolder();
     await screen.findByTitle('Some work');
-    expect(screen.queryByTestId('live-dot')).toBeNull();
+    expect(screen.getByTestId('live-dot')).toBeTruthy();
   });
 
-  it('appears when a run event arrives for that card', async () => {
+  it('does not depend on run events for its state', async () => {
     vi.mocked(api.listActiveItems).mockResolvedValue(oneCard as never);
     renderShell();
     await openTheFolder();
     await screen.findByTitle('Some work');
-
-    act(() => { socketHandlers['run:event']?.({ itemId: 'i1' }); });
-    await waitFor(() => expect(screen.getByTestId('live-dot')).toBeTruthy());
-  });
-
-  it('stays dark for a card the event was not about', async () => {
-    // The whole point of the change: the dot has to mean something about THIS
-    // card, or it is the old always-on dot with extra steps.
-    vi.mocked(api.listActiveItems).mockResolvedValue(oneCard as never);
-    renderShell();
-    await openTheFolder();
-    await screen.findByTitle('Some work');
-
+    // A run event for some other card changes nothing: the dot is driven by
+    // the active-items list, not by session events.
     act(() => { socketHandlers['run:event']?.({ itemId: 'some-other-card' }); });
-    await waitFor(() => expect(screen.queryByTestId('live-dot')).toBeNull());
+    expect(screen.getByTestId('live-dot')).toBeTruthy();
   });
 
   it('leaves the step label alone, because the dot does not repeat it', async () => {
@@ -1557,35 +1546,26 @@ describe('the working dot in the sidebar', () => {
     renderShell();
     await openTheFolder();
     const row = await screen.findByTitle('Some work');
-    expect(row.textContent).not.toMatch(/an agent is working/i);
-
-    act(() => { socketHandlers['run:event']?.({ itemId: 'i1' }); });
-    await waitFor(() => expect(row.textContent).toMatch(/an agent is working/i));
+    // Present from the start, driven by flow (server-side active), not by
+    // a run event having arrived.
+    expect(row.textContent).toMatch(/an agent is working/i);
   });
 
-  it('goes out on its own when the agent stops', async () => {
+  it('stays on after a session would have expired, while the server still lists it active', async () => {
     /*
-     * The half of the feature that had no coverage at all, and the reason
-     * recency beats AgentRun.status: a wedged agent stops glowing without
-     * anyone closing a run.
-     *
-     * Driven past the TTL plus the sweep interval, because expiry is swept on
-     * a timer rather than computed on read — so the dot can linger for up to
-     * one sweep, which is inherent and worth pinning rather than hiding.
+     * Activity is flow-derived now, not session-derived: advancing past a
+     * session's TTL must not turn the dot off while the server still
+     * lists the card as active.
      */
     vi.mocked(api.listActiveItems).mockResolvedValue(oneCard as never);
     renderShell();
     await openTheFolder();
     await screen.findByTitle('Some work');
-    // Installed BEFORE the event, because the sweep interval is created by
-    // `touch()` — fake timers installed afterwards cannot drive a timer that
-    // was already scheduled with the real ones.
+    expect(screen.getByTestId('live-dot')).toBeTruthy();
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      act(() => { socketHandlers['run:event']?.({ itemId: 'i1' }); });
-      await waitFor(() => expect(screen.getByTestId('live-dot')).toBeTruthy());
       await act(async () => { vi.advanceTimersByTime(LIVE_TTL_MS + 10_000); });
-      await waitFor(() => expect(screen.queryByTestId('live-dot')).toBeNull());
+      expect(screen.getByTestId('live-dot')).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }
@@ -1671,9 +1651,9 @@ describe('right-clicking a card in the projects tree', () => {
  *  1. The row got bigger and gained a second line. The type was 11px and the
  *     branch was nowhere, which meant the one fact that tells two cards in the
  *     same step apart was invisible in the list built to scan them.
- *  2. The row carries exactly ONE dot, and it is about the AGENT, never the
- *     flow step. The app has a Sessions rail as well as this tree, and two
- *     lists repeating one status is the failure mode the design avoids.
+ *  2. The row carries exactly ONE dot, and it tracks server-side activity
+ *     (flow), not sessions: a card the server lists as active shows the
+ *     dot, with no session row needed.
  *  3. View selection moved into the sidebar as a WORK group. The tab strip is
  *     still there — retiring it is a separate card with its own test churn —
  *     so what matters here is that the new route works and that reaching it
@@ -1793,32 +1773,30 @@ describe('the projects tree row in the new drawing (CGLAB-164)', () => {
     expect(row.querySelectorAll('[data-card-state]')).toHaveLength(1);
   });
 
-  it('gives two cards in different flow steps the same dot when neither is running', async () => {
+  it('gives two cards in different flow steps the same dot', async () => {
     /*
-     * The decision the user took, deliberately, against the first version of
-     * the study: the dot does NOT carry the flow step's colour. IN_PROGRESS
-     * and REVIEW are different steps; with no agent on either card they are
-     * the same dot, because the dot is about agents.
+     * The dot follows server-side activity, not the flow step's colour:
+     * IN_PROGRESS and REVIEW are different steps, but both are active, so
+     * they carry the same dot.
      */
     await openTheFolder();
     const inProgress = await screen.findByTitle('Some work');
     const inReview = await screen.findByTitle('Other work');
     const dot = (row: HTMLElement) => row.querySelector('[data-card-state]') as HTMLElement;
-    expect(dot(inProgress).getAttribute('data-card-state')).toBe('quiet');
-    expect(dot(inReview).getAttribute('data-card-state')).toBe('quiet');
+    expect(dot(inProgress).getAttribute('data-card-state')).toBe('working');
+    expect(dot(inReview).getAttribute('data-card-state')).toBe('working');
     expect(dot(inProgress).className).toBe(dot(inReview).className);
   });
 
-  it('turns the dot to working for the card an agent is actually on', async () => {
+  it('shows the dot for every server-active card, without needing a run event', async () => {
     const row = await openTheFolder();
-    expect(row.querySelector('[data-card-state]')!.getAttribute('data-card-state')).toBe('quiet');
-
-    act(() => { socketHandlers['run:event']?.({ itemId: 'i1' }); });
-    await waitFor(() =>
-      expect(row.querySelector('[data-card-state]')!.getAttribute('data-card-state')).toBe('working'));
-    // And only that card.
+    // Server-active rows show the dot immediately, for every card.
+    expect(row.querySelector('[data-card-state]')!.getAttribute('data-card-state')).toBe('working');
     const other = await screen.findByTitle('Other work');
-    expect(other.querySelector('[data-card-state]')!.getAttribute('data-card-state')).toBe('quiet');
+    expect(other.querySelector('[data-card-state]')!.getAttribute('data-card-state')).toBe('working');
+    // A run event for one card does not change the other's state.
+    act(() => { socketHandlers['run:event']?.({ itemId: 'i1' }); });
+    expect(other.querySelector('[data-card-state]')!.getAttribute('data-card-state')).toBe('working');
   });
 });
 
