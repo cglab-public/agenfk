@@ -126,6 +126,15 @@ export function cardState(
    * of [] would have hidden behind a plausible answer.
    */
   rows: ReadonlyArray<{ itemId: string; state: SessionState }>,
+  /*
+   * OPTIONAL, and flow-derived rather than session-derived. The server's
+   * active-items list (a card in a working flow step) covers work no
+   * session row describes — CLI/pi-driven cards with no herdr pane.
+   * Without it such a card reads quiet while `agenfk list --active`
+   * calls it active. Session rows still decide first: a row saying an
+   * agent is running is the on-screen evidence for the mark.
+   */
+  active?: ReadonlySet<string>,
 ): CardState {
   if (needsPerson.has(itemId)) return 'needs-person';
 
@@ -166,6 +175,13 @@ export function cardState(
    * The cost is a lag in the other direction: a brand new run reads as quiet
    * until its row arrives. A mark that is late is recoverable; a mark that is
    * confidently wrong about something visible next to it is not.
+   *
+   * No session row, but the server calls the card active: the flow itself
+   * says work is in flight, so the dot says so too. Flow state decides
+   * here, not session state: a finished (idle) session row does not
+   * override the flow, or the dot would go quiet the moment a session
+   * ended while the card is still in an active step.
    */
+  if (active?.has(itemId)) return 'working';
   return 'quiet';
 }

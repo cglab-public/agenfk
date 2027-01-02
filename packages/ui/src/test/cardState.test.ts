@@ -350,3 +350,51 @@ describe('the one rule, spelled once', () => {
     expect(itemsNeedingAPerson(rows).size).toBe(NEEDS_A_PERSON.size);
   });
 });
+
+/**
+ * In flight in the flow, but with no session.
+ *
+ * A card in a working flow step (DISCOVERY, IN_PROGRESS, ...) is active even
+ * when nobody is running a herdr pane or a hook-recorded run for it — e.g.
+ * work driven from the CLI or a pi session. Session rows alone therefore
+ * under-report: `agenfk list --active` calls such a card active, the tree
+ * called it quiet. The server's active-items set is the flow-derived truth,
+ * distinct from both terminal liveness and session rows, and it is what the
+ * fifth argument carries.
+ */
+describe('a card in flight in the flow, with no session', () => {
+  const none = new Set<string>();
+
+  it('is working when the active set contains it, however silent it looks', () => {
+    expect(cardState('i1', none, none, [], new Set(['i1']))).toBe('working');
+  });
+
+  it('stays quiet for a card the active set is not about', () => {
+    expect(cardState('i1', none, none, [], new Set(['somebody-else']))).toBe('quiet');
+  });
+
+  it('puts needs-a-person ahead of in-flight, as it does ahead of a session', () => {
+    expect(cardState('i1', none, new Set(['i1']), [], new Set(['i1']))).toBe('needs-person');
+  });
+
+  it('agrees with a session row when both say working', () => {
+    const rows = [{ itemId: 'i1', state: 'running' as const }];
+    expect(cardState('i1', none, none, rows, new Set(['i1']))).toBe('working');
+  });
+
+  it('is working when the active set contains the card, even with an idle session row present', () => {
+    // Flow state decides, not session state: a finished (idle) session
+    // row does not make the dot go quiet while the server still calls
+    // the card active.
+    const rows = [{ itemId: 'i1', state: 'idle' as const }];
+    expect(cardState('i1', none, none, rows, new Set(['i1']))).toBe('working');
+  });
+
+  it('is working when any session row for the card is running, even with an idle row present', () => {
+    const rows = [
+      { itemId: 'i1', state: 'idle' as const },
+      { itemId: 'i1', state: 'running' as const },
+    ];
+    expect(cardState('i1', none, none, rows, new Set(['i1']))).toBe('working');
+  });
+});

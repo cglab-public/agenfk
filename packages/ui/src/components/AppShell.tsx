@@ -2574,6 +2574,14 @@ function Sidebar({ open, onToggle, drawsTitleBar, widthPx, resizable, dragging, 
    */
   const needsPerson = React.useMemo(() => itemsNeedingAPerson(sessionRows), [sessionRows]);
 
+  // Flow-derived activity, from the same query that feeds the in-flight
+  // lists: a card the server calls active counts as in flight even when
+  // no session row describes it (see cardState's fifth argument).
+  const activeIds = React.useMemo(
+    () => new Set((activeItems as AgEnFKItem[]).map((item) => item.id)),
+    [activeItems],
+  );
+
   const inFlightByProject = React.useMemo(() => {
     const byProject = new Map<string, AgEnFKItem[]>();
     for (const item of activeItems as AgEnFKItem[]) {
@@ -3396,7 +3404,7 @@ function Sidebar({ open, onToggle, drawsTitleBar, widthPx, resizable, dragging, 
                             carries per-session colour; a tree that repeated it
                             would give the same screen two colour vocabularies
                             for one fact. */}
-                        <CardStateDot state={cardState(item.id, liveItems, needsPerson, sessionRows)} />
+                        <CardStateDot state={cardState(item.id, liveItems, needsPerson, sessionRows, activeIds)} />
 
                         <span className="min-w-0">
                           {/* The TITLE gets the whole row. It used to share it
